@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Lock, Search, Clock, Globe, CornerDownLeft } from "lucide-react";
-import { inProfile, useBrowserStore, NEW_TAB_URL } from "../store/tabs";
+import { inProfile, useBrowserStore, NEW_TAB_URL, READER_HOME } from "../store/tabs";
 import { trackOverlay } from "../store/overlays";
 
 const ROW_H = 30;
@@ -16,16 +16,18 @@ interface Suggestion {
 }
 
 export default function UrlBar() {
-  const { tabs: allTabs, activeTabId, navigate, history, switchTab, isIncognito, settings } = useBrowserStore();
-  const activeTab = allTabs.find((t) => t.id === activeTabId);
-  const editableUrl = activeTab?.url === NEW_TAB_URL ? "" : activeTab?.url ?? "";
-  // "Switch to tab" suggestions stay inside the current tab space —
-  // profiles are separate browsers, incognito is a separate mode
-  const tabs = allTabs.filter(
-    (t) => !!t.incognito === isIncognito && inProfile(t, settings.activeProfileId)
-  );
-
   const [editing, setEditing] = useState(false);
+  const { navigate, switchTab } = useBrowserStore.getState();
+  const activeTabId = useBrowserStore(s => s.activeTabId);
+  const activeTab = useBrowserStore(s => s.tabs.find(t => t.id === s.activeTabId));
+  const history = useBrowserStore(s => editing ? s.history : null);
+  const allTabs = useBrowserStore(s => editing ? s.tabs : null);
+  const isIncognito = useBrowserStore(s => s.isIncognito);
+  const profileId = useBrowserStore(s => s.settings.activeProfileId);
+  const editableUrl = (activeTab?.url === NEW_TAB_URL || activeTab?.url === READER_HOME) ? "" : activeTab?.url ?? "";
+  const tabs = useMemo(() => allTabs?.filter(
+    t => !!t.incognito === isIncognito && inProfile(t, profileId)
+  ) ?? [], [allTabs, isIncognito, profileId]);
   const [value, setValue] = useState("");
   // Focus preselects the current URL — that text is NOT a query. Only after
   // the user types does the value drive matching; until then the dropdown
@@ -100,15 +102,21 @@ export default function UrlBar() {
   const frecency = useMemo(() => {
     const now = Date.now();
     const HALF_LIFE = 7 * 86_400_000;
-    const map = new Map<string, { url: string; title: string; score: number }>();
+    const map = new Map<string, { url: string; title: string; score: number; host: string; bare: string; match: string }>();
+    if (!history) return map;
     for (const h of history) {
       const w = Math.pow(0.5, (now - h.visitedAt) / HALF_LIFE);
       const cur = map.get(h.url);
       if (cur) {
         cur.score += w;
-        if (!cur.title && h.title) cur.title = h.title;
+        if (!cur.title && h.title) {
+          cur.title = h.title;
+          cur.match = h.title.toLowerCase() + "\n" + h.url.toLowerCase();
+        }
       } else {
-        map.set(h.url, { url: h.url, title: h.title, score: w });
+        const host = hostOf(h.url).toLowerCase();
+        map.set(h.url, { url: h.url, title: h.title, score: w, host,
+          bare: host.replace(/^www\./, ""), match: h.title.toLowerCase() + "\n" + h.url.toLowerCase() });
       }
     }
     return map;
@@ -119,7 +127,7 @@ export default function UrlBar() {
   const hostRank = useMemo(() => {
     const m = new Map<string, number>();
     for (const e of frecency.values()) {
-      const host = hostOf(e.url);
+      const host = e.host;
       if (!host) continue;
       m.set(host, (m.get(host) ?? 0) + e.score);
     }
@@ -147,7 +155,7 @@ export default function UrlBar() {
   const topSites = useMemo(() => {
     const byHost = new Map<string, { host: string; url: string; title: string; hostScore: number; best: number }>();
     for (const e of frecency.values()) {
-      const host = hostOf(e.url).replace(/^www\./, "");
+      const host = e.bare;
       if (!host) continue;
       const cur = byHost.get(host);
       if (cur) {
@@ -207,18 +215,17 @@ export default function UrlBar() {
     const scored: { s: Suggestion; score: number }[] = [];
     for (const e of frecency.values()) {
       if (e.url === activeTab?.url || tabUrls.has(e.url)) continue;
-      const host = hostOf(e.url).toLowerCase();
-      let boost = 0;
-      if (host.startsWith(q) || host.replace(/^www\./, "").startsWith(q)) boost = 3;
-      else if (e.title.toLowerCase().includes(q) || e.url.toLowerCase().includes(q)) boost = 1;
+      const boost = e.host.startsWith(q) || e.bare.startsWith(q) ? 3 : e.match.includes(q) ? 1 : 0;
       if (!boost) continue;
-      scored.push({
-        s: { kind: "history", label: e.title || e.url, detail: hostOf(e.url), value: e.url },
-        score: e.score * boost,
-      });
+      // Stable top four without allocating and sorting thousands of matches.
+      const score = e.score * boost;
+      if (scored.length === 4 && score <= scored[3].score) continue;
+      let i = scored.length;
+      while (i && scored[i - 1].score < score) i--;
+      scored.splice(i, 0, { score, s: { kind: "history", label: e.title || e.url, detail: e.host, value: e.url } });
+      if (scored.length > 4) scored.pop();
     }
-    scored.sort((a, b) => b.score - a.score);
-    for (const { s } of scored.slice(0, 4)) out.push(s);
+    for (const { s } of scored) out.push(s);
 
     // Web suggestions
     for (const s of webSug) {
@@ -256,6 +263,7 @@ export default function UrlBar() {
   }
 
   function pick(s: Suggestion) {
+    window.dispatchEvent(new Event("zro:show-page"));
     if (s.kind === "tab") {
       switchTab(s.value);
     } else {
@@ -307,6 +315,7 @@ export default function UrlBar() {
         pick(suggestions[selIdx]);
       } else {
         // The visible (auto-completed) text is what Enter navigates to
+        window.dispatchEvent(new Event("zro:show-page"));
         navigate(completion ?? value);
         close();
         inputRef.current?.blur();
@@ -321,7 +330,7 @@ export default function UrlBar() {
 
   function displayValue(): string {
     if (editing) return value;
-    if (!activeTab?.url || activeTab.url === NEW_TAB_URL) return "";
+    if (!activeTab?.url || activeTab.url === NEW_TAB_URL || activeTab.url === READER_HOME) return "";
     try {
       const u = new URL(activeTab.url);
       return u.hostname || activeTab.url;

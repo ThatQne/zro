@@ -10,7 +10,8 @@ import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { AnimatePresence, motion } from "framer-motion";
 import { Plus, FolderPlus } from "lucide-react";
-import { Tab, inProfile, useBrowserStore } from "../store/tabs";
+import { Tab, useBrowserStore } from "../store/tabs";
+import { getSidebarTabs } from "../store/sidebarTabs";
 import { trackOverlay } from "../store/overlays";
 import TabItem, { TabItemGhost } from "./TabItem";
 import FolderItem from "./FolderItem";
@@ -41,29 +42,27 @@ export async function openFolderMenu(e: React.MouseEvent, folderId: string) {
 }
 
 export default function Sidebar() {
-  const {
-    tabs: allTabs, folders: allFolders, activeTabId, selectedTabIds,
-    createTab, createFolder, placeTabs, clearSelection,
-    toggleFolder, isIncognito, settings,
-  } = useBrowserStore();
+  const allTabs = useBrowserStore(s => s.tabs);
+  const allFolders = useBrowserStore(s => s.folders);
+  const activeTabId = useBrowserStore(s => s.activeTabId);
+  const selectedTabIds = useBrowserStore(s => s.selectedTabIds);
+  const isIncognito = useBrowserStore(s => s.isIncognito);
+  const profileId = useBrowserStore(s => s.settings.activeProfileId);
+  const { createTab, createFolder, placeTabs, clearSelection, toggleFolder } = useBrowserStore.getState();
 
-  // Separate tab spaces: the sidebar shows ONLY the active profile's tabs
-  // AND folders (profiles are separate browsers), and incognito mode shows
-  // ONLY incognito tabs (no folders — folders are a normal-mode structure).
-  const tabs = allTabs.filter(
-    (t) => !!t.incognito === isIncognito && inProfile(t, settings.activeProfileId)
+  const { groups, looseTabs } = useMemo(
+    () => getSidebarTabs(allTabs, allFolders, profileId, isIncognito),
+    [allTabs, allFolders, profileId, isIncognito],
   );
-  const folders = isIncognito
-    ? []
-    : allFolders.filter((f) => inProfile(f, settings.activeProfileId));
 
   const [expanded, setExpanded] = useState(false);
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [activeId, setActiveId] = useState<string | null>(null);
   const dragging = useRef(false);
+  const releaseInside = useRef(false);
   const [overId, setOverId] = useState<string | null>(null);
-  const dropFolderId = overId && (folders.some(f => f.id === overId)
+  const dropFolderId = overId && (groups.some(({ folder }) => folder.id === overId)
     ? overId : allTabs.find(t => t.id === overId)?.folderId);
   // The dragged tab's REAL row width — DragStack used to hardcode 196px
   // while the actual flyout row is ~212px, leaving an uncovered strip on the
@@ -109,6 +108,7 @@ export default function Sidebar() {
       dragging.current = false;
       setActiveId(null);
       setOverId(null);
+      releaseInside.current = false;
       setExpanded(false);
     };
     // DOM blur also fires when a sibling page WebView receives focus.
@@ -129,7 +129,6 @@ export default function Sidebar() {
     };
   }, []);
 
-  const looseTabs = tabs.filter((t) => !t.folderId);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } })
@@ -170,17 +169,41 @@ export default function Sidebar() {
     clearTimeout(openTimer.current);
   }
 
+  // During a sortable drag the source row can unmount or lose pointer
+  // capture. Its synthetic leave is not evidence of leaving the flyout.
+  useEffect(() => {
+    if (!expanded) return;
+    function released(e: PointerEvent) {
+      if (!dragging.current) return;
+      const rect = flyoutRef.current?.getBoundingClientRect();
+      releaseInside.current = !!rect && e.clientX >= rect.left && e.clientX < rect.right &&
+        e.clientY >= rect.top && e.clientY < rect.bottom;
+      clearTimeout(leaveTimer.current);
+    }
+    window.addEventListener("pointerup", released, true);
+    return () => window.removeEventListener("pointerup", released, true);
+  }, [expanded]);
+
+  function finishDrag() {
+    dragging.current = false;
+    clearTimeout(leaveTimer.current);
+    clearTimeout(dwellTimer.current);
+    setActiveId(null);
+    setOverId(null);
+    if (!releaseInside.current) handleCollapse();
+  }
+
   function handleCollapse() {
     clearTimeout(openTimer.current);
     clearTimeout(leaveTimer.current);
     leaveTimer.current = setTimeout(() => {
-      if (flyoutRef.current?.matches(":hover")) return;
+      if (dragging.current || releaseInside.current || flyoutRef.current?.matches(":hover")) return;
       // Re-entry cancels this timer. Do not keep a mouseleave coordinate:
       // page webviews stop delivering pointer events to the chrome document.
       // Dragging, a native menu open, or a live editor (rename / folder
       // style / new-folder input) — stay expanded and re-check later
       const pinned = useBrowserStore.getState().sidebarPins > 0;
-      if (dragging.current || pinned || Date.now() - menuGuard.current < 2500) {
+      if (pinned || Date.now() - menuGuard.current < 2500) {
         handleCollapse();
         return;
       }
@@ -188,11 +211,11 @@ export default function Sidebar() {
     }, 150);
   }
 
-  async function onTabContextMenu(e: React.MouseEvent, tabId: string) {
+  const onTabContextMenu = useCallback(async (e: React.MouseEvent, tabId: string) => {
     menuGuard.current = Date.now();
     await openTabMenu(e, tabId);
     menuGuard.current = 0; // popup closed (or returned immediately — timeout covers that)
-  }
+  }, []);
 
   async function onFolderContextMenu(e: React.MouseEvent, folderId: string) {
     menuGuard.current = Date.now();
@@ -215,6 +238,7 @@ export default function Sidebar() {
   // all; only the real row width (for the ghost's own sizing) is captured.
   function handleDragStart({ active }: DragStartEvent) {
     dragging.current = true;
+    releaseInside.current = false;
     setActiveId(active.id as string);
     clearTimeout(leaveTimer.current);
     const r = active.rect.current.initial;
@@ -270,10 +294,7 @@ export default function Sidebar() {
   };
 
   function handleDragEnd({ active, over }: DragEndEvent) {
-    dragging.current = false;
-    clearTimeout(dwellTimer.current);
-    setActiveId(null);
-    setOverId(null);
+    finishDrag();
     const snapshot = tabsSnapshot.current;
     tabsSnapshot.current = null;
     const actStr = active.id as string;
@@ -350,8 +371,8 @@ export default function Sidebar() {
 
   const draggedTabs: Tab[] = activeId
     ? selectedTabIds.length > 1 && selectedTabIds.includes(activeId)
-      ? (selectedTabIds.map((id) => tabs.find((t) => t.id === id)).filter(Boolean) as Tab[])
-      : [tabs.find((t) => t.id === activeId)].filter(Boolean) as Tab[]
+      ? (selectedTabIds.map((id) => allTabs.find((t) => t.id === id)).filter(Boolean) as Tab[])
+      : [allTabs.find((t) => t.id === activeId)].filter(Boolean) as Tab[]
     : [];
 
   // While a multi-select drag is live, the whole bundle travels in the
@@ -395,10 +416,11 @@ export default function Sidebar() {
       >
         <ProfileStrip />
         <div style={{ flex: 1, overflowY: "auto", overflowX: "hidden", padding: "8px 4px 4px" }}>
-          {folders.map((folder) => (
+          {groups.map(({ folder, tabs }) => (
             <FolderItem
               key={folder.id}
               folder={folder}
+              folderTabs={tabs}
               expanded={false}
               onContextMenu={onTabContextMenu}
               onFolderContextMenu={onFolderContextMenu}
@@ -446,10 +468,7 @@ export default function Sidebar() {
             onDragMove={handleDragMove}
             onDragEnd={handleDragEnd}
             onDragCancel={() => {
-              dragging.current = false;
-              clearTimeout(dwellTimer.current);
-              setActiveId(null);
-              setOverId(null);
+              finishDrag();
               tabsSnapshot.current = null;
             }}
           >
@@ -473,7 +492,15 @@ export default function Sidebar() {
                 overflow: "hidden",
               }}
               onMouseEnter={() => clearTimeout(leaveTimer.current)}
-              onMouseLeave={handleCollapse}
+              onMouseMove={() => { if (!dragging.current) releaseInside.current = false; }}
+              onMouseLeave={(e) => {
+                if (dragging.current) return;
+                const r = e.currentTarget.getBoundingClientRect();
+                if (releaseInside.current && e.clientX >= r.left && e.clientX < r.right &&
+                    e.clientY >= r.top && e.clientY < r.bottom) return;
+                releaseInside.current = false;
+                handleCollapse();
+              }}
             >
               <ProfileStrip expanded />
               <RootDropZone
@@ -482,10 +509,11 @@ export default function Sidebar() {
                 savedScrollTop={listScrollTop}
               >
                 {/* Folders */}
-                {folders.map((folder) => (
+                {groups.map(({ folder, tabs }) => (
                   <FolderDropZone key={folder.id} folderId={folder.id} isOver={dropFolderId === folder.id}>
                     <FolderItem
                       folder={folder}
+                      folderTabs={tabs}
                       expanded
                       onContextMenu={onTabContextMenu}
                       onFolderContextMenu={onFolderContextMenu}
@@ -507,7 +535,7 @@ export default function Sidebar() {
                   ))}
                 </SortableContext>
 
-                {tabs.length === 0 && (
+                {looseTabs.length === 0 && groups.every(({ tabs }) => tabs.length === 0) && (
                   <div style={{ padding: "20px 8px", textAlign: "center", color: "#2a2a2a", fontSize: 11 }}>
                     No tabs open
                   </div>

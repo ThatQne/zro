@@ -9,10 +9,16 @@
   const applied = new Set();
   const watched = new Map();
   const inputs = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
-  const root = { document, location, scrollTo, addEventListener, removeEventListener, HTMLInputElement, HTMLTextAreaElement, Event };
+  // Window methods (notably addEventListener and scrollTo) require a real
+  // Window receiver, including for the top-level browsing context.
+  const root = globalThis;
+  // A SPA can finish navigation before its data has created the scroll
+  // range. Wake as soon as the page grows, instead of waiting a full tick.
+  let resize;
   const stop = () => {
     stopped = true;
     clearInterval(timer);
+    resize?.disconnect();
     for (const w of watched.values()) for (const name of inputs) {
       try { w.removeEventListener(name, stop, true); } catch (_) {}
     }
@@ -58,4 +64,14 @@
   const timer = setInterval(restore, 250);
   setTimeout(stop, 5000);
   restore();
+  if (!stopped && typeof ResizeObserver === 'function' &&
+      (Math.abs(scrollY - snapshot.y) > 1 || Math.abs(scrollX - snapshot.x) > 1)) {
+    resize = new ResizeObserver(() => {
+      restore();
+      if (Math.abs(scrollY - snapshot.y) <= 1 && Math.abs(scrollX - snapshot.x) <= 1)
+        resize.disconnect();
+    });
+    resize.observe(document.documentElement);
+    if (document.body) resize.observe(document.body);
+  }
 })

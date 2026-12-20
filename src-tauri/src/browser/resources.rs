@@ -115,7 +115,7 @@ pub fn set_background_budget(app: tauri::AppHandle, allowed: bool, release: bool
     let previous = BACKGROUND_ALLOWED.swap(allowed, Ordering::Relaxed);
     if release {
         super::tabs::release_spare(&app);
-    } else if !previous {
+    } else if allowed && !previous {
         super::tabs::ensure_spare(&app);
     }
 }

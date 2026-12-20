@@ -19,118 +19,123 @@ export interface DownloadItem {
   _lastBytes?: number;    // internal: bytes at last speed sample
 }
 
+type Command = "cancel" | "pause" | "resume";
 interface DownloadsStore {
   items: DownloadItem[];
-  /** Bumped on every new download while the panel is closed — badge pulse */
   unseen: number;
+  latestId: number | null;
+  error: string | null;
   markSeen: () => void;
   clearFinished: () => Promise<void>;
-  /** Cancel everything in flight and empty the list */
-  clearAll: () => Promise<void>;
-  /** Delete the downloaded FILE from disk and drop the row */
-  deleteFile: (id: number) => Promise<void>;
-  /** Drop a row (cancelling it first if still running); file stays on disk */
-  remove: (id: number) => Promise<void>;
-  /** Cancel / pause / resume an in-flight download */
-  control: (id: number, action: "cancel" | "pause" | "resume") => Promise<void>;
+  deleteFile: (id:number) => Promise<void>;
+  remove: (id:number) => Promise<void>;
+  control: (id:number, action:Command) => Promise<void>;
 }
 
-export const useDownloadsStore = create<DownloadsStore>()((set) => ({
-  items: [],
-  unseen: 0,
-  markSeen: () => set({ unseen: 0 }),
+let revision = 0;
+let fetching = false;
+let refreshQueued = false;
+let retry: ReturnType<typeof setTimeout> | undefined;
+const patch = (items:DownloadItem[], id:number, changes:Partial<DownloadItem>) =>
+  items.map(i => i.id === id && i.state === "active" ? {...i,...changes} : i);
+
+async function command(name:string, args:Record<string,unknown>) {
+  try { await invoke(name,args); revision++; useDownloadsStore.setState({error:null}); return true; }
+  catch(e) { useDownloadsStore.setState({error:String(e)}); return false; }
+}
+export const useDownloadsStore = create<DownloadsStore>()((set,get) => ({
+  items:[], unseen:0, latestId:null, error:null,
+  markSeen: () => set({unseen:0}),
   clearFinished: async () => {
-    await invoke("clear_downloads", { all: false }).catch(() => {});
-    set((s) => ({ items: s.items.filter((i) => i.state === "active") }));
-  },
-  clearAll: async () => {
-    await invoke("clear_downloads", { all: true }).catch(() => {});
-    set({ items: [] });
-  },
-  deleteFile: async (id) => {
-    await invoke("delete_download", { id });
-    set((s) => ({ items: s.items.filter((i) => i.id !== id) }));
-  },
-  remove: async (id) => {
-    await invoke("remove_download", { id }).catch(() => {});
-    set((s) => ({ items: s.items.filter((i) => i.id !== id) }));
-  },
-  control: async (id, action) => {
-    await invoke("control_download", { id, action }).catch(() => {});
-    if (action !== "cancel") {
-      set((s) => ({
-        items: s.items.map((i) => (i.id === id ? { ...i, paused: action === "pause" } : i)),
-      }));
+    const ids = new Set(get().items.filter(i=>i.state!=="active").map(i=>i.id));
+    if (await command("clear_downloads",{all:false})) {
+      set(s=>({items:s.items.filter(i=>!ids.has(i.id))}));
+      void refreshDownloads();
     }
+  },
+  deleteFile: async id => {
+    if (await command("delete_download",{id})) set(s=>({items:s.items.filter(i=>i.id!==id)}));
+  },
+  remove: async id => {
+    if (await command("remove_download",{id})) set(s=>({items:s.items.filter(i=>i.id!==id)}));
+  },
+  control: async (id,action) => {
+    if (!await command("control_download",{id,action})) return;
+    if (action === "cancel") void refreshDownloads();
+    else set(s=>({items:patch(s.items,id,{paused:action==="pause",speed:0,_lastTs:undefined})}));
   },
 }));
 
-// Module-level wiring — mirrors ai.ts: survives panel close and StrictMode
-async function wireDownloads() {
-  await listen<{ kind: string; item?: DownloadItem; uri?: string; path?: string; received?: number; total?: number }>(
-    "download-event",
-    (e) => {
-      const p = e.payload;
-
-      // Byte-progress tick — no full item, just update the matching active row.
-      if (p.kind === "progress") {
-        useDownloadsStore.setState((s) => {
-          const uri = p.uri || "";
-          const path = p.path || "";
-          // Destination path is unique per download, so it identifies the row
-          // exactly. Falling back to "any active row" (the old behaviour) meant
-          // two concurrent downloads fed each other's progress bars.
-          let idx = path ? s.items.findIndex((i) => i.state === "active" && i.path.toLowerCase() === path.toLowerCase()) : -1;
-          if (idx < 0 && uri) idx = s.items.findIndex((i) => i.state === "active" && i.url === uri);
-          if (idx < 0) return s;
-          const now = performance.now();
-          const items = s.items.slice();
-          const it = { ...items[idx] };
-          const rec = p.received ?? 0;
-          if (it._lastTs == null) {
-            it._lastTs = now; it._lastBytes = rec;
-          } else {
-            const dt = (now - it._lastTs) / 1000;
-            if (dt >= 0.3) {
-              it.speed = Math.max(0, (rec - (it._lastBytes ?? 0)) / dt);
-              it._lastTs = now; it._lastBytes = rec;
-            }
-          }
-          it.received = rec;
-          if (p.total && p.total > 0) it.total = p.total;
-          items[idx] = it;
-          return { items };
-        });
-        return;
+interface DownloadEvent {
+  kind:string; item?:DownloadItem; uri?:string; path?:string; received?:number; total?:number;
+}
+function order(a:DownloadItem,b:DownloadItem) { return b.started_at-a.started_at || b.id-a.id; }
+function onDownload(p:DownloadEvent) {
+  if (p.kind === "progress") {
+    useDownloadsStore.setState(s=>{
+      const path = p.path?.replace(/\//g, "\\").toLowerCase();
+      const active = s.items.filter(i=>i.state==="active" && (path ?
+        i.path.replace(/\//g, "\\").toLowerCase()===path : !!p.uri && i.url===p.uri));
+      if (active.length!==1) return s;
+      const it = active[0], now = performance.now(), rec = Math.max(0,p.received??0);
+      if (rec < (it.received??0)) return s;
+      const next: Partial<DownloadItem> = {received:rec};
+      if (p.total && p.total>0) next.total=p.total;
+      if (it._lastTs==null || now-it._lastTs>=400) {
+        if (it._lastTs!=null) next.speed=Math.max(0,(rec-(it._lastBytes??0))*1000/(now-it._lastTs));
+        next._lastTs=now; next._lastBytes=rec;
       }
+      return {items:patch(s.items,it.id,next)};
+    });
+    return;
+  }
+  const {item,kind}=p;
+  if (!item) return;
+  revision++;
+  useDownloadsStore.setState(s=>{
+    const old=s.items.find(i=>i.id===item.id);
+    if (old && old.state!=="active") return s;
+    const fresh=kind==="started" && !old;
+    const merged={...old,...item,paused:false};
+    return {items:[merged,...s.items.filter(i=>i.id!==item.id)].sort(order),
+      ...(fresh ? {unseen:s.unseen+1,latestId:item.id} : {})};
+  });
+}
 
-      // started / finished — carries a full DownloadInfo.
-      const { kind, item } = p;
-      if (!item) return;
-      useDownloadsStore.setState((s) => {
-        const prev = s.items.find((i) => i.id === item.id);
-        const rest = s.items.filter((i) => i.id !== item.id);
-        // preserve live progress fields across a "finished" replace so the row
-        // doesn't flicker; finished rows just stop updating.
-        const merged = kind === "finished" && prev
-          ? { ...item, received: prev.received, total: prev.total }
-          : item;
-        return {
-          items: [merged, ...rest].sort((a, b) => b.started_at - a.started_at),
-          unseen: kind === "started" ? s.unseen + 1 : s.unseen,
-        };
-      });
-    }
-  );
-  await refreshDownloads();
-}
+// Only live transfers need reconciliation. Never let a stale snapshot undo
+// a completion, resurrect a removed item, or lose a newer start.
 export async function refreshDownloads() {
+  if (fetching) { refreshQueued = true; return; }
+  fetching=true;
+  const before=revision;
   try {
-    const items = await invoke<DownloadItem[]>("list_downloads");
-    useDownloadsStore.setState(s => ({ items: items.map(i => {
-      const previous = s.items.find(p => p.id === i.id);
-      return {...previous, ...i};
-    }) }));
-  } catch { /* Leave the last known state on IPC failure. */ }
+    const items=await invoke<DownloadItem[]>("list_downloads");
+    if (before!==revision) { refreshQueued = true; return; }
+    useDownloadsStore.setState(s=>{
+      const old=new Map(s.items.map(i=>[i.id,i]));
+      return {items:items.map(i=>{
+        const previous=old.get(i.id);
+        if (previous && previous.state!=="active" && i.state==="active") return previous;
+        return {...previous,...i};
+      }).sort(order)};
+    });
+  } catch(e) { useDownloadsStore.setState({error:String(e)}); }
+  finally {
+    fetching=false;
+    if (refreshQueued) { refreshQueued = false; void refreshDownloads(); }
+    else schedule();
+  }
 }
-wireDownloads();
+function schedule() {
+  if (retry!==undefined) clearTimeout(retry);
+  retry=undefined;
+  if (!document.hidden && useDownloadsStore.getState().items.some(i=>i.state==="active")) {
+    retry=setTimeout(refreshDownloads,3000);
+  }
+}
+useDownloadsStore.subscribe((s,prev)=>{
+  if (s.items!==prev.items && (s.items.length!==prev.items.length || s.latestId!==prev.latestId ||
+    s.items.some((it,n)=>it.state!==prev.items[n]?.state))) schedule();
+});
+document.addEventListener("visibilitychange",()=>{ if (!document.hidden) void refreshDownloads(); else schedule(); });
+void listen<DownloadEvent>("download-event",e=>onDownload(e.payload)).then(refreshDownloads);

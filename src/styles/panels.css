@@ -1,0 +1,130 @@
+/* Native chrome surfaces. The underlying webview keeps its exact bounds. */
+.zp {
+  --blue: var(--accent); --muted:#919191; --line:rgba(255,255,255,.075); --well:rgba(255,255,255,.04);
+  display:flex; flex-direction:column; width:100%; height:100%; overflow:hidden;
+  color:inherit; background:#0c0c0c; color-scheme:dark; font:inherit; text-align:left;
+  font-variant-numeric:tabular-nums;
+}
+.zp * { min-width:0 }
+.zp svg { flex-shrink:0 }
+.zp button { cursor:pointer; transition:background-color .1s,color .1s }
+.zp :is(button,input,select,textarea):focus-visible { outline:1px solid var(--accent); outline-offset:-1px }
+.zp button:disabled { opacity:.45; cursor:default }
+.zp small,.zp-note { display:block; color:var(--muted); font-size:12px; line-height:1.5; overflow-wrap:anywhere }
+.zp .zp-error { color:#e58282; overflow-wrap:anywhere; padding:8px 0 }
+.zp-workspace {
+  display:grid; grid-template-columns:clamp(190px,18vw,225px) minmax(0,1fr); flex:1; min-height:0;
+}
+.zp-rail { background:#0f0f0f; border-right:1px solid var(--line); padding:0 12px; overflow-y:auto }
+.zp-head { height:74px; display:flex; align-items:center; gap:10px; padding:0 10px }
+.zp-head > svg { color:#888 }
+.zp h2 { font-weight:500; font-size:19px; letter-spacing:-.55px; color:#e4e4e4 }
+.zp nav { display:flex; flex-direction:column; gap:3px }
+.zp nav button { display:flex; align-items:center; width:100%; gap:11px; text-align:left; padding:9px 11px;
+  color:#aaa; border-radius:6px; font-size:13px; line-height:1.4; position:relative }
+.zp nav button svg { height:15px; width:15px; color:#888 }
+.zp nav button:hover { background:var(--well); color:#ddd }
+.zp nav button[aria-pressed=true] { background:rgba(79,128,245,.09); color:#e4e4e4 }
+.zp nav button[aria-pressed=true] svg { color:#658ff6 }
+.zp nav button[aria-pressed=true]:before { content:""; position:absolute; left:0; top:10px; bottom:10px; width:2px; border-radius:2px; background:var(--accent) }
+.zp nav small { margin-left:auto }
+.zp nav hr { border-color:var(--line); margin:12px 9px }
+.zp-main { min-height:0; display:flex; flex-direction:column; --inset:max(4vw, (100% - 880px) / 2) }
+.zp-top { display:flex; align-items:center; flex:none; min-height:74px; padding:0 var(--inset); gap:12px }
+.zp-top h2 { flex:1; font-size:22px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.zp-scroll { overflow-y:auto; min-height:0; flex:1; overscroll-behavior:contain; padding:0 var(--inset) 34px; scrollbar-gutter:stable }
+.zp-scroll::-webkit-scrollbar { width:5px }
+.zp-scroll::-webkit-scrollbar-thumb { background:#292929 }
+.zp .zp-icon { display:inline-grid; flex:none; place-items:center; width:28px; height:28px; color:#969696; border-radius:5px }
+.zp-icon svg { width:15px; height:15px }
+.zp .zp-icon:hover:not(:disabled),.zp-switch:hover:not(:disabled),.zp-entry:hover { color:#eee; background:var(--well) }
+.zp .zp-icon[aria-pressed=true] { color:var(--accent); background:rgba(79,128,245,.1) }
+.zp .zp-btn { display:inline-flex; align-self:flex-start; align-items:center; justify-content:center; gap:7px;
+  padding:6px 12px; min-height:31px; border:1px solid var(--line); border-radius:6px; background:#191919; color:#ccc; font-size:12px }
+.zp .zp-btn:hover:not(:disabled) { background:#222; color:white }
+.zp .zp-btn.primary { background:rgba(79,128,245,.12); color:#88a9ff; border-color:rgba(79,128,245,.28) }
+.zp .zp-btn.primary:hover:not(:disabled) { background:rgba(79,128,245,.22) }
+.zp .danger:hover:not(:disabled) { color:#f29797; background:rgba(200,56,56,.13) }
+.zp .zp-btn.danger { color:#e29292 }
+.zp-search { display:flex; align-items:center; gap:8px; color:#818181; border:1px solid var(--line); background:var(--well);
+  height:31px; padding:0 3px 0 10px; border-radius:6px; width:clamp(180px,22vw,286px) }
+.zp-search:focus-within { border-color:rgba(79,128,245,.55) }
+.zp-search input { flex:1; height:100%; color:#eee; outline:none !important; font-size:12px }
+.zp input::placeholder { color:#888 }
+.zp-section { padding:19px 0; border-top:1px solid var(--line); display:flex; flex-direction:column; gap:11px }
+.zp-section[data-section="Browser"] { padding-bottom:5px }
+.zp-section[data-section="Default browser"] { border:0; padding-top:5px }
+.zp h3,.zp-caption { display:flex; align-items:center; gap:8px; font-size:14px; font-weight:550; color:#e4e4e4; margin-bottom:4px }
+.zp h3 > svg { color:#888; width:15px; height:15px }
+.zp-caption { border-top:1px solid var(--line); padding:18px 8px 8px; color:#aaa; font-size:12px; font-weight:500 }
+.zp-line { display:flex; align-items:center; gap:10px; width:100%; text-align:left }
+.zp-grow { flex:1; min-width:0 }
+.zp-cut { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+.zp-entry { display:flex; align-items:center; gap:10px; padding:10px 8px; border-radius:5px }
+.zp-entry .zp-file { display:grid; place-items:center; flex:none; width:26px; height:32px }
+.zp-entry small { font-size:12px; margin-top:2px }
+.zp .zp-switch { padding:6px; border-radius:5px }
+.zp-switch i { flex:none; width:28px; padding:3px; height:16px; border-radius:12px; background:#3a3a3a }
+.zp-switch i:after { content:""; display:block; width:10px; height:10px; background:#e4e4e4; border-radius:50%; transition:transform .12s }
+.zp-switch[aria-checked=true] i { background:var(--accent) }
+.zp-switch[aria-checked=true] i:after { transform:translateX(12px); background:white }
+.zp-choice { display:flex; gap:2px; background:#111; border:1px solid var(--line); border-radius:6px; padding:2px; width:fit-content; max-width:100% }
+.zp-line > .zp-choice { width:clamp(290px,28vw,350px) }
+.zp-choice button { flex:1 0 auto; padding:4px 11px; font-size:12px; border-radius:4px; color:#949494 }
+.zp-line > .zp-choice button { flex:1; padding-inline:3px }
+.zp-choice button[aria-pressed=true] { background:rgba(79,128,245,.14); color:#86a7fa }
+.zp-choice button:hover { color:#eee }
+.zp-grid { display:flex; flex-wrap:wrap; gap:7px }
+.zp-grid button { display:flex; align-items:center; justify-content:center; gap:7px; font-size:12px; color:#888;
+  padding:6px 10px; border:1px solid var(--line); border-radius:5px }
+.zp-grid button[aria-pressed=true] { color:#ddd; background:#171717; border-color:#303030 }
+.zp-grid button[aria-pressed=true] svg { color:#6992f5 }
+.zp-grid button:hover { background:#242424 }
+.zp select,.zp input[type=date],.zp-field { padding:6px 10px; border:1px solid var(--line); background:#161616; color:#ddd; border-radius:5px; font-size:12px }
+.zp select { cursor:pointer; min-width:108px }
+.zp .zp-date { padding:8px }
+.zp .zp-date input { width:100%; color:#aaa }
+.zp .zp-date input::-webkit-calendar-picker-indicator { opacity:.6 }
+.zp-empty { display:flex; align-items:center; flex-direction:column; margin:64px 12px; gap:13px; color:var(--muted); text-align:center }
+.zp-empty svg { color:#666 }
+.zp-confirm { padding:12px; background:#171717; border-radius:6px; display:flex; flex-direction:column; gap:10px; margin:6px 0; overflow-wrap:anywhere }
+.zp-stats { display:flex; padding:15px 2px 22px; gap:35px; align-items:center }
+.zp-stats b { display:block; font-size:23px; font-weight:450; letter-spacing:-.6px }
+.zp-meter { height:4px; overflow:hidden; border-radius:5px; background:#292929; margin:7px 0 2px }
+.zp-meter i { display:block; height:100%; background:var(--accent); border-radius:5px }
+.zp-meter.busy i { animation:zp-busy 1.5s ease-in-out infinite; width:35% }
+@keyframes zp-busy { from { transform:translateX(-100%) } to { transform:translateX(300%) } }
+.zp-clear-types { display:flex; flex-wrap:wrap; align-items:center; gap:14px 24px; padding-block:5px }
+.zp-clear-types label { cursor:pointer; width:auto }
+.zp-clear-types input { accent-color:var(--accent) }
+.zp-ext-actions { display:flex; gap:4px }
+.zp-extension { padding:12px 6px; border-bottom:1px solid var(--line) }
+.zp-extension .zp-cut { margin-right:16px }
+.zp-section[data-section="Extensions"] .zp-btn { flex:initial }
+[data-panel=history] .zp-entry { padding:3px 8px; gap:16px }
+[data-panel=history] .zp-entry button.zp-line { gap:14px; min-height:30px }
+[data-panel=history] time { color:#909090; font-size:12px; width:76px; flex:none }
+[data-panel=history] .zp-domain { width:28%; margin:0; color:#888 }
+[data-panel=history] .zp-entry .zp-icon { opacity:.25 }
+[data-panel=history] .zp-entry:is(:hover,:focus-within) .zp-icon { opacity:1 }
+[data-panel=downloads] .zp-entry { padding-block:14px; border-bottom:1px solid rgba(255,255,255,.04) }
+[data-panel=downloads] .zp-entry .zp-icon { margin-left:1px }
+[data-panel=stats] .zp-meter { margin-top:4px }
+[data-panel=ai] .zp { width:clamp(410px,36vw,620px); border-left:1px solid var(--line) }
+[data-panel=shield] .zp { width:365px; height:auto; max-height:calc(100vh - 58px); background:#0f0f0f; border:1px solid #292929; border-radius:9px }
+[data-panel=shield] .zp-workspace { display:flex; flex-direction:column }
+[data-panel=shield] .zp-rail { flex:none; border:0; padding:0 6px }
+[data-panel=shield] .zp-head { height:50px }
+[data-panel=shield] .zp-head h2 { font-size:15px }
+[data-panel=shield] .zp-main { --inset:14px }
+[data-panel=shield] .zp-top { position:absolute; right:10px; top:10px; min-height:0; padding:0 }
+[data-panel=shield] .zp-scroll { padding-bottom:6px }
+[data-panel=shield] .zp-section { gap:3px; padding:8px 0 }
+[data-panel=shield] .zp-stats { justify-content:space-between; gap:10px; padding:5px 6px }
+[data-panel=shield] .zp-stats b { font-size:18px }
+@media (max-width:1050px) {
+  .zp-main { --inset:24px }
+  .zp-grid { gap:4px }
+  .zp-grid button { padding:5px 7px; gap:4px }
+}
+@media(prefers-reduced-motion:reduce){ .zp * { animation:none !important; transition:none !important } }

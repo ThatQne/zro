@@ -7174,7 +7174,7 @@ dependencies = [
 
 [[package]]
 name = "zro"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "adblock",
  "aes-gcm",
@@ -7195,6 +7195,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "turbovec",
  "url",

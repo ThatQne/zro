@@ -1,7 +1,8 @@
 import { create } from "zustand";
-import { persist, createJSONStorage } from "zustand/middleware";
+import { persist } from "zustand/middleware";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { useBrowserStore } from "./tabs";
 import { tauriStorage } from "./tauriStorage";
 
 export interface Extension {
@@ -10,6 +11,8 @@ export interface Extension {
   enabled: boolean;
   version: string;
   popup: string | null;
+  options?: string | null;
+  side_panel?: string | null;
   has_icon: boolean;
   /** Dev extension loaded from a user folder (vs a Web Store CRX we manage) */
   unpacked: boolean;
@@ -24,19 +27,12 @@ interface ExtStore {
   loading: boolean;
   error: string | null;
 
-  /** Store ids that have been auto-install-attempted this session (success
-   *  or failure) — keeps autoInstall from retrying every render. */
-  attempted: Record<string, true>;
-  /** Per-id failure reason, kept around so the UI can show why without a button. */
-  autoErrors: Record<string, string>;
   /** Ids currently mid-reload — spins the reload button. */
   reloading: Record<string, true>;
 
   refresh: () => Promise<void>;
   reload: (extId: string) => Promise<void>;
   installCrx: (extId: string) => Promise<void>;
-  /** Fire-and-forget: installs `extId` once per session, no button needed. */
-  autoInstall: (extId: string) => void;
   installUnpacked: () => Promise<void>;
   remove: (extId: string) => Promise<void>;
   setEnabled: (extId: string, enabled: boolean) => Promise<void>;
@@ -44,6 +40,27 @@ interface ExtStore {
   isInstalled: (extId: string) => boolean;
 }
 
+const currentProfile = () => useBrowserStore.getState().settings.activeProfileId || "default";
+let refreshGeneration = 0;
+
+export function launchExtension(ext: Extension, anchor: HTMLElement) {
+  if (!ext.enabled) return;
+  if (!ext.popup) {
+    const page = ext.side_panel || ext.options;
+    if (page) return useBrowserStore.getState().createTab(`chrome-extension://${ext.id}/${page}`);
+    window.dispatchEvent(new Event("zro:manage-extensions"));
+    return;
+  }
+  const r = anchor.getBoundingClientRect();
+  const profile = currentProfile();
+  return invoke("open_extension_popup", {
+    extId: ext.id, profile, popup: ext.popup, anchorX: r.left, anchorY: r.bottom + 6,
+  }).catch(error => {
+    if (profile !== currentProfile()) return;
+    window.dispatchEvent(new Event("zro:manage-extensions"));
+    useExtStore.setState({ error: String(error) });
+  });
+}
 export const useExtStore = create<ExtStore>()(
   persist(
     (set, get) => ({
@@ -52,42 +69,52 @@ export const useExtStore = create<ExtStore>()(
       icons: {},
       loading: false,
       error: null,
-      attempted: {},
-      autoErrors: {},
       reloading: {},
 
       refresh: async () => {
+        const serial = ++refreshGeneration;
+        const profile = currentProfile();
         set({ loading: true });
         try {
-          const items = await invoke<Extension[]>("list_extensions");
+          const items = await invoke<Extension[]>("list_extensions", { profile });
+          if (serial !== refreshGeneration) return;
           set({ items, loading: false, error: null });
           // Fetch any icons we don't have yet
           for (const ext of items) {
             if (ext.has_icon && !get().icons[ext.id]) {
-              invoke<string | null>("get_extension_icon", { extId: ext.id })
+              invoke<string | null>("get_extension_icon", { extId: ext.id, profile })
                 .then((icon) => {
-                  if (icon) set((s) => ({ icons: { ...s.icons, [ext.id]: icon } }));
+                  if (icon && serial === refreshGeneration) set((s) => ({ icons: { ...s.icons, [ext.id]: icon } }));
                 })
                 .catch(() => {});
             }
           }
-          // Drop pins for extensions no longer installed
-          const ids = new Set(items.map((i) => i.id));
-          set((s) => ({ pinned: s.pinned.filter((p) => ids.has(p)) }));
+          // Pins may belong to an extension still being reloaded or restored.
+          // Explicit removal below is the only operation that should drop one.
         } catch (e) {
+          if (serial !== refreshGeneration) return;
           set({ loading: false, error: String(e) });
         }
       },
 
       reload: async (extId) => {
+        const profile = currentProfile();
+        if (get().reloading[extId]) return;
         set((s) => ({ reloading: { ...s.reloading, [extId]: true }, error: null }));
         try {
-          await invoke<Extension>("reload_extension", { extId });
+          const ext = await invoke<Extension>("reload_extension", { extId, profile });
+          if (profile !== currentProfile()) return;
+          set(s => {
+            const icons = {...s.icons};
+            delete icons[extId]; delete icons[ext.id];
+            return {icons, pinned:s.pinned.map(id => id===extId ? ext.id : id)};
+          });
           await get().refresh();
         } catch (e) {
+          if (profile !== currentProfile()) return;
           set({ error: String(e) });
         } finally {
-          set((s) => {
+          if (profile === currentProfile()) set((s) => {
             const { [extId]: _drop, ...rest } = s.reloading;
             return { reloading: rest };
           });
@@ -95,55 +122,57 @@ export const useExtStore = create<ExtStore>()(
       },
 
       installCrx: async (extId) => {
+        const profile = currentProfile();
         set({ loading: true, error: null });
         try {
-          await invoke<Extension>("install_crx_extension", { extId });
+          await invoke<Extension>("install_crx_extension", { extId, profile });
           await get().refresh();
         } catch (e) {
+          if (profile !== currentProfile()) return;
           set({ loading: false, error: String(e) });
           throw e;
         }
       },
 
-      autoInstall: (extId) => {
-        const s = get();
-        if (s.attempted[extId] || s.isInstalled(extId)) return;
-        set((s) => ({ attempted: { ...s.attempted, [extId]: true } }));
-        s.installCrx(extId).catch((e) => {
-          set((s) => ({ autoErrors: { ...s.autoErrors, [extId]: String(e) } }));
-        });
-      },
-
       installUnpacked: async () => {
+        const profile = currentProfile();
         set({ loading: true, error: null });
         try {
-          await invoke<Extension | null>("install_unpacked_extension");
+          await invoke<Extension | null>("install_unpacked_extension", { profile });
           await get().refresh();
         } catch (e) {
+          if (profile !== currentProfile()) return;
           set({ loading: false, error: String(e) });
           throw e;
         }
       },
 
       remove: async (extId) => {
+        const profile = currentProfile();
         try {
-          if (!await invoke<boolean>("remove_extension", { extId })) return;
+          if (!await invoke<boolean>("remove_extension", { extId, profile }) || profile !== currentProfile()) return;
           set((s) => ({
             pinned: s.pinned.filter((p) => p !== extId),
+            icons: Object.fromEntries(Object.entries(s.icons).filter(([id]) => id !== extId)),
           }));
           await get().refresh();
         } catch (e) {
+          if (profile !== currentProfile()) return;
           set({ error: String(e) });
         }
       },
 
       setEnabled: async (extId, enabled) => {
+        const profile = currentProfile();
+        set({error:null});
         try {
-          await invoke("set_extension_enabled", { extId, enabled });
+          await invoke("set_extension_enabled", { extId, enabled, profile });
+          if (profile !== currentProfile()) return;
           set((s) => ({
             items: s.items.map((i) => (i.id === extId ? { ...i, enabled } : i)),
           }));
         } catch (e) {
+          if (profile !== currentProfile()) return;
           set({ error: String(e) });
         }
       },
@@ -159,18 +188,30 @@ export const useExtStore = create<ExtStore>()(
     }),
     {
       name: "zro-extensions",
-      storage: createJSONStorage(() => tauriStorage("zro-extensions")),
-      // Only pins persist; items/icons are refetched from WebView2 each launch
-      partialize: (s) => ({ pinned: s.pinned }),
+      storage: tauriStorage<ExtStore>("zro-extensions", (s) => ({ pinned: s.pinned })),
     }
   )
 );
 
-// Native side re-installs on launch (WebView2 persists them); refresh once the
-// window is up, and whenever the backend signals a change.
-async function wireExtensions() {
-  // Slight delay so a webview exists to talk to the profile
-  setTimeout(() => useExtStore.getState().refresh(), 1500);
-  await listen("extensions-changed", () => useExtStore.getState().refresh());
-}
-wireExtensions();
+// A named profile may not have a live webview until its first tab wakes.
+let pendingProfile: string | undefined;
+useBrowserStore.subscribe((state, prev) => {
+  const profile = state.settings.activeProfileId;
+  if (profile !== prev.settings.activeProfileId) {
+    ++refreshGeneration;
+    useExtStore.setState({items:[], icons:{}, reloading:{}, loading:true, error:null});
+    pendingProfile = profile;
+  }
+  if (pendingProfile && (profile === "default" || state.tabs.some(t => t.profileId === pendingProfile && !t.hibernated && !t.isLoading))) {
+    pendingProfile = undefined;
+    void useExtStore.getState().refresh();
+  }
+});
+window.addEventListener("zro:profile-ready", e => {
+  if (pendingProfile && pendingProfile === (e as CustomEvent).detail && pendingProfile === currentProfile()) {
+    pendingProfile = undefined;
+    void useExtStore.getState().refresh();
+  }
+});
+setTimeout(() => void useExtStore.getState().refresh(), 1500);
+void listen("extensions-changed", () => useExtStore.getState().refresh());

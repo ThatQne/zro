@@ -486,6 +486,52 @@ pub async fn load_session(app: AppHandle, name: String) -> Result<Option<String>
     }
 }
 
+const BACKUP_LIMIT: u64 = 32 * 1024 * 1024;
+
+#[tauri::command]
+pub async fn export_backup(webview: tauri::Webview, data: String) -> Result<bool, String> {
+    if webview.label() != "main" || data.len() as u64 > BACKUP_LIMIT {
+        return Err("Backup unavailable or larger than 32 MiB.".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let Some(path) = rfd::FileDialog::new().set_title("Save zro backup")
+            .set_file_name("zro-backup.json").add_filter("zro backup", &["json"]).save_file()
+        else { return Ok(false) };
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+            return Err("Save the backup as a .json file.".into());
+        }
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+        let saved = file.write_all(data.as_bytes()).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = saved.and_then(|_| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(true)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn import_backup(webview: tauri::Webview) -> Result<Option<String>, String> {
+    if webview.label() != "main" { return Err("Only the main window can import.".into()); }
+    tokio::task::spawn_blocking(|| {
+        use std::io::Read;
+        let Some(path) = rfd::FileDialog::new().set_title("Open zro backup")
+            .add_filter("zro backup", &["json"]).pick_file()
+        else { return Ok(None) };
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("Choose a regular JSON file.".into());
+        }
+        let mut data = String::new();
+        file.take(BACKUP_LIMIT + 1).read_to_string(&mut data).map_err(|e| e.to_string())?;
+        if data.len() as u64 > BACKUP_LIMIT { return Err("Backup exceeds 32 MiB.".into()); }
+        Ok(Some(data))
+    }).await.map_err(|e| e.to_string())?
+}
+
 /// Toggle WebView2 password autosave + autofill on every open tab.
 /// Credentials live in the WebView2 user-data folder, encrypted at rest via
 /// Windows DPAPI (same storage Edge uses).

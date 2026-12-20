@@ -207,6 +207,9 @@ pub(crate) fn suspend_webview_covering(
     let app = app.clone();
     let label = label.to_string();
     let _ = wv.with_webview(move |pwv| unsafe {
+        if app.state::<Mutex<BrowserState>>().lock().unwrap().playing_media.contains(&label) {
+            return;
+        }
         // The UI may have restored/switched tabs since this work was queued.
         // Never apply a stale background/minimize hide to an active page.
         if !MINIMIZED.load(std::sync::atomic::Ordering::SeqCst)
@@ -265,7 +268,7 @@ pub(crate) fn suspend_webview_covering(
                         .as_ref()
                         .map(|id| s.labels.get(id).unwrap_or(id))
                         == Some(&label);
-                    if active
+                    if s.playing_media.contains(&label) || active
                         && !MINIMIZED.load(std::sync::atomic::Ordering::SeqCst)
                         && !IDLE_ACTIVE_FROZEN.load(std::sync::atomic::Ordering::SeqCst)
                     {
@@ -468,6 +471,9 @@ pub(crate) fn thaw_active_tab(app: &AppHandle) {
     let state = app.state::<Mutex<BrowserState>>();
     let (id, layout) = {
         let mut s = state.lock().unwrap();
+        if s.active_tab_id.as_ref().is_some_and(|id| !s.labels.contains_key(id)) {
+            return;
+        }
         s.page_hidden = false; // re-open the content hole
         (s.active_tab_id.clone(), s.layout)
     };
@@ -710,8 +716,8 @@ pub async fn suspend_tab(
             let setup = (|| -> Result<_, String> {
                 let s = app.state::<Mutex<BrowserState>>();
                 let s = s.lock().unwrap();
-                if s.active_tab_id.as_deref() == Some(&id) {
-                    return Err("tab became active".into());
+                if s.active_tab_id.as_deref() == Some(&id) || s.playing_media.contains(&label) {
+                    return Err("tab is active or playing media".into());
                 }
                 drop(s);
                 let core = pwv.controller().CoreWebView2().map_err(|e| e.to_string())?;
@@ -745,7 +751,7 @@ pub async fn suspend_tab(
                     let result = if err.is_ok() && ok {
                         let state = app.state::<Mutex<BrowserState>>();
                         let mut s = state.lock().unwrap();
-                        if s.active_tab_id.as_deref() == Some(&id) {
+                        if s.active_tab_id.as_deref() == Some(&id) || s.playing_media.contains(&label) {
                             drop(s);
                             // Activation won while the completion was pending.
                             let _ = resume_core.Resume();
@@ -754,6 +760,13 @@ pub async fn suspend_tab(
                             Err("tab closed or replaced".into())
                         } else {
                             s.suspended.insert(label.clone());
+                            drop(s);
+                            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                                ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                            };
+                            if let Ok(target) = resume_core.cast::<ICoreWebView2_19>() {
+                                let _ = target.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                            }
                             Ok(())
                         }
                     } else {
@@ -817,7 +830,20 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                     if args.TryGetWebMessageAsString(&mut message).is_ok() {
                         let text = take_pwstr(message);
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if value["type"] == "zro-find" {
+                            if value["type"] == "zro-media" {
+                                let Some(playing) = value["playing"].as_bool() else { return Ok(()) };
+                                let id = {
+                                    let state = app_links.state::<Mutex<BrowserState>>();
+                                    let mut s = state.lock().unwrap();
+                                    let Some(id) = s.label_owner.get(&message_label).cloned() else { return Ok(()) };
+                                    let changed = if playing { s.playing_media.insert(message_label.clone()) }
+                                        else { s.playing_media.remove(&message_label) };
+                                    if !changed { return Ok(()) }
+                                    id
+                                };
+                                let _ = app_links.emit("page-media", serde_json::json!({ "id": id, "playing": playing }));
+                                return Ok(());
+                            } else if value["type"] == "zro-find" {
                                 if let Some(core) = sender { super::search::native_message(&core, &value); }
                                 return Ok(());
                             } else if value["type"] == "zro-image-context" {
@@ -933,12 +959,19 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                     let handler = DownloadStartingEventHandler::create(Box::new(
                         move |_sender, args| {
                             let Some(args) = args else { return Ok(()) };
+                            let mut cancelled = BOOL::default();
+                            if args.Cancel(&mut cancelled).is_ok() && cancelled.as_bool() { return Ok(()); }
                             let Ok(op) = args.DownloadOperation() else { return Ok(()) };
+                            let last_progress = std::cell::Cell::new(None::<std::time::Instant>);
                             let app_p = app_dl.clone();
                             let mut tok_b = std::mem::zeroed();
                             let prog = BytesReceivedChangedEventHandler::create(Box::new(
                                 move |sender, _| {
                                     let Some(op) = sender else { return Ok(()) };
+                                    if last_progress.get().is_some_and(|t| t.elapsed().as_millis() < 100) {
+                                        return Ok(());
+                                    }
+                                    last_progress.set(Some(std::time::Instant::now()));
                                     let mut received: i64 = 0;
                                     let _ = op.BytesReceived(&mut received);
                                     let mut total: i64 = 0;
@@ -1045,7 +1078,7 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
             // COM round trip) per request was pure overhead on request-heavy
             // sites; instead SourceChanged writes the current URL here once per
             // navigation and the request handler just reads it.
-            let top_url = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let top_url = std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::<str>::from("")));
 
             // One request handler does two jobs. A single "*" filter routes
             // every request through it (many small filters would each fire the
@@ -1146,9 +1179,9 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                                 cached
                             } else if let Some(core) = &sender {
                                 let mut s = PWSTR::null();
-                                if core.Source(&mut s).is_ok() { take_pwstr(s) } else { String::new() }
+                                if core.Source(&mut s).is_ok() { take_pwstr(s).into() } else { cached }
                             } else {
-                                String::new()
+                                cached
                             }
                         };
                         if crate::browser::shields::should_block(&url, &source, rtype) {
@@ -1289,7 +1322,7 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                             };
                             // Refresh the Shields first-party cache (always, even
                             // for an unadopted spare) before the tab-scoped emit.
-                            *top_url_src.lock().unwrap() = url.clone();
+                            *top_url_src.lock().unwrap() = std::sync::Arc::from(url.as_str());
                             if let Some(tab_id) = crate::browser::tab_of_label(&app_src, &id_src) {
                                 if url == "about:blank" && app_src.state::<Mutex<BrowserState>>()
                                     .lock().unwrap().tabs.get(&tab_id)
@@ -1556,7 +1589,7 @@ fn configure_webview(_app: &AppHandle, _wv: &tauri::Webview, _id: &str) {}
 /// storage, extensions all isolated). "default"/None = the main profile dir,
 /// untouched so existing state survives. Names are sanitized to a-z0-9- so a
 /// profile id can never traverse out of the profiles dir.
-fn profile_dir(app: &AppHandle, profile: &str) -> Option<std::path::PathBuf> {
+pub(super) fn profile_dir(app: &AppHandle, profile: &str) -> Option<std::path::PathBuf> {
     let clean: String = profile
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
@@ -1663,6 +1696,7 @@ fn spawn_webview(
             let lower = u.to_ascii_lowercase();
             let is_web = lower.starts_with("http://")
                 || lower.starts_with("https://")
+                || lower.starts_with("chrome-extension://")
                 || lower.starts_with("about:")
                 || lower.starts_with("blob:")
                 || lower.starts_with("data:")
@@ -1683,6 +1717,9 @@ fn spawn_webview(
         })
         .on_download(move |_wv, event| handle_download(&app_dl, event))
         .initialization_script(PERF_INIT_SCRIPT)
+        .initialization_script(include_str!("youtube_navigation.js"))
+        .initialization_script(include_str!("roblox_catalog.js"))
+        .initialization_script(include_str!("media_activity.js"))
         .on_page_load(move |wv, payload| {
             use tauri::webview::PageLoadEvent;
             let eurl = payload.url().to_string();
@@ -1730,19 +1767,22 @@ fn spawn_webview(
                             .remove(&tab_id)
                             .map(|t| t.elapsed().as_millis())
                     };
-                    eprintln!("[nav] loaded in {}ms {}", ms.unwrap_or(0), eurl);
+                    if app.state::<Mutex<BrowserState>>().lock().unwrap().active_tab_id.as_ref() == Some(&tab_id) {
+                        crate::browser::overlay::update_ui_region(app);
+                    }
                     let _ = wv.emit(
                         "page-loaded",
                         serde_json::json!({ "id": tab_id, "url": eurl, "loadMs": ms }),
                     );
                 }
                 PageLoadEvent::Started => {
+                    let started = std::time::Instant::now();
                     let is_active = {
                         let state = app.state::<Mutex<BrowserState>>();
                         let mut s = state.lock().unwrap();
                         s.sleep_protected.remove(&tab_id);
-                        s.nav_started
-                            .insert(tab_id.clone(), std::time::Instant::now());
+                        s.playing_media.remove(wv.label());
+                        s.nav_started.insert(tab_id.clone(), started);
                         s.active_tab_id.as_deref() == Some(tab_id.as_str())
                     };
                     // A fresh page paint can flash ABOVE the chrome before the
@@ -1758,13 +1798,12 @@ fn spawn_webview(
                             crate::browser::overlay::update_ui_region(&app2);
                             for ms in [250u64, 700, 1500, 3000] {
                                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                                let active = app2
-                                    .state::<Mutex<BrowserState>>()
-                                    .lock()
-                                    .unwrap()
-                                    .active_tab_id
-                                    .as_deref()
-                                    == Some(&loading_id);
+                                let active = {
+                                    let state = app2.state::<Mutex<BrowserState>>();
+                                    let s = state.lock().unwrap();
+                                    s.active_tab_id.as_ref() == Some(&loading_id)
+                                        && s.nav_started.get(&loading_id) == Some(&started)
+                                };
                                 if !active {
                                     break;
                                 }
@@ -1847,6 +1886,7 @@ fn finish_foreground(
             },
         );
         s.active_tab_id = Some(id.to_string());
+        s.page_hidden = false;
     }
     // New children stack above the UI webview — re-assert chrome-on-top
     super::overlay::update_ui_region(app);
@@ -2041,7 +2081,13 @@ pub async fn create_browser_tab(
         ),
     };
 
-    let data_dir = profile.as_deref().and_then(|p| profile_dir(&app, p));
+    let data_dir = match profile.as_deref() {
+        None | Some("default") => None,
+        Some(name) if !name.is_empty() && name.len() <= 100
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+            Some(profile_dir(&app, name).ok_or("Profile directory unavailable")?),
+        Some(_) => return Err("Invalid browser profile".into()),
+    };
 
     // ── Warm-spare adoption: instant new tab ─────────────────────────────
     // Default profile + foreground only (spares live in the default data
@@ -2104,10 +2150,13 @@ pub async fn create_browser_tab(
     } else {
         pos
     };
-    let wv = spawn_webview(&app, id.clone(), parsed, data_dir, spawn_pos, size)?;
+    let wv = spawn_webview(&app, id.clone(), parsed, data_dir.clone(), spawn_pos, size)?;
 
     {
         let mut s = state.lock().unwrap();
+        if let Some(dir) = data_dir {
+            s.profile_dirs.insert(id.clone(), dir);
+        }
         s.labels.insert(id.clone(), id.clone());
         s.label_owner.insert(id.clone(), id.clone());
     }
@@ -2150,7 +2199,7 @@ pub async fn hibernate_tab(
 ) -> Result<(), String> {
     {
         let mut s = state.lock().unwrap();
-        if s.sleep_protected.contains(&id) {
+        if s.sleep_protected.contains(&id) || s.playing_media.contains(s.labels.get(&id).unwrap_or(&id)) {
             return Err("page state requires light sleep".into());
         }
         if s.active_tab_id.as_deref() == Some(&id) || !s.sleep_capturing.insert(id.clone()) {
@@ -2188,8 +2237,8 @@ pub async fn hibernate_tab(
     let label = {
         let mut s = state.lock().unwrap();
         s.sleep_capturing.remove(&id);
-        if s.active_tab_id.as_deref() == Some(&id) {
-            return Err("won't hibernate the active tab".into());
+        if s.active_tab_id.as_deref() == Some(&id) || s.playing_media.contains(s.labels.get(&id).unwrap_or(&id)) {
+            return Err("won't hibernate an active or playing tab".into());
         }
         if !s.tabs.contains_key(&id) {
             return Err("tab closed".into());
@@ -2209,8 +2258,13 @@ pub async fn hibernate_tab(
         let label = s.labels.remove(&id).unwrap_or_else(|| id.clone());
         s.label_owner.remove(&label);
         s.suspended.remove(&label);
+        s.playing_media.remove(&label);
+        s.profile_dirs.remove(&label);
+        s.nav_started.remove(&id);
         label
     };
+    #[cfg(windows)]
+    LAST_AUDIBLE.lock().unwrap().remove(&label);
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }
@@ -2227,9 +2281,9 @@ pub async fn switch_browser_tab(
     id: String,
 ) -> Result<bool, String> {
     let _timing = super::resources::span("tab-switch-native");
-    if crate::browser::tab_webview(&app, &id).is_none() {
+    let Some(incoming) = crate::browser::tab_webview(&app, &id) else {
         return Ok(false);
-    }
+    };
 
     let (prev, layout) = {
         let mut s = state.lock().unwrap();
@@ -2240,21 +2294,22 @@ pub async fn switch_browser_tab(
     let main = app.get_window("main");
     // Incoming FIRST, outgoing after — the reverse order uncovers the UI
     // shell for a frame (visible flicker on every switch).
-    if let (Some(main), Some(wv)) = (main.as_ref(), crate::browser::tab_webview(&app, &id)) {
+    let rect = main.as_ref().and_then(|m| compute_rect(m, layout).ok());
+    {
+        let wv = &incoming;
         // Frozen renderer (background freeze) → thaw before it's shown
-        resume_webview(&app, &crate::browser::tab_label(&app, &id), &wv);
-        if let Ok(rect) = compute_rect(main, layout) {
-            let _ = wv.set_bounds(rect);
-        }
+        resume_webview(&app, wv.label(), wv);
+        if let Some(main_rect) = rect.as_ref() { let _ = wv.set_bounds(main_rect.clone()); }
         let _ = wv.show();
         let _ = wv.set_focus();
     }
     if let Some(prev) = prev {
         if prev != id {
-            if let (Some(main), Some(wv)) =
-                (main.as_ref(), crate::browser::tab_webview(&app, &prev))
-            {
-                let _ = wv.set_bounds(parked_rect(main, layout));
+            if let (Some(rect), Some(wv)) = (rect, crate::browser::tab_webview(&app, &prev)) {
+                let _ = wv.set_bounds(tauri::Rect {
+                    position: LogicalPosition::new(-32000.0, 0.0).into(),
+                    size: rect.size,
+                });
                 // Hidden = Chromium stops compositing it → GPU/CPU freed for
                 // the foreground tab (audio keeps playing, like normal browsers)
                 let _ = wv.hide();
@@ -2280,8 +2335,13 @@ pub async fn close_browser_tab(
         let label = s.labels.remove(&id).unwrap_or_else(|| id.clone());
         s.label_owner.remove(&label);
         s.suspended.remove(&label);
+        s.playing_media.remove(&label);
+        s.profile_dirs.remove(&label);
+        s.nav_started.remove(&id);
         label
     };
+    #[cfg(windows)]
+    LAST_AUDIBLE.lock().unwrap().remove(&label);
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }

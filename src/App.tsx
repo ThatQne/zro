@@ -4,12 +4,12 @@ import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ChevronLeft, ChevronRight, RotateCw, Settings as SettingsIcon,
-  Bot, BarChart2, EyeOff, Clock, Download, Minus, Square, X, Shield, Network,
+  Bot, BarChart2, EyeOff, Clock, Download, Minus, Square, X, Shield,
 } from "lucide-react";
 import { Puzzle } from "lucide-react";
-import { useBrowserStore, activeFolderId, searchUrl } from "./store/tabs";
+import { RENDERER_LAB, READER_HOME, useBrowserStore, activeFolderId, searchUrl } from "./store/tabs";
 import { useDownloadsStore } from "./store/downloads";
-import { useExtStore } from "./store/extensions";
+import { launchExtension, useExtStore } from "./store/extensions";
 import { trackOverlay } from "./store/overlays";
 import Sidebar from "./components/Sidebar";
 import UrlBar from "./components/UrlBar";
@@ -18,18 +18,18 @@ import IncognitoLock from "./components/IncognitoLock";
 import UpdateBanner from "./components/UpdateBanner";
 import logo from "../logo.png";
 
+const RustPage = lazy(() => import("./components/RustPage"));
 const StatsPanel = lazy(() => import("./components/StatsPanel"));
 const AiPanel = lazy(() => import("./components/AiPanel"));
 const HistoryPanel = lazy(() => import("./components/HistoryPanel"));
 const SettingsPanel = lazy(() => import("./components/SettingsPanel"));
 const ShieldPanel = lazy(() => import("./components/ShieldPanel"));
 const DownloadsPanel = lazy(() => import("./components/DownloadsPanel"));
-const MemoryPanel = lazy(() => import("./components/MemoryPanel"));
 
 const CORNER_INSET = 12; // keep webview away from rounded window corners
 const BAR_H = 40;        // single top row height
 
-export type PanelKind = "stats" | "ai" | "history" | "settings" | "downloads" | "shield" | "memory";
+export type PanelKind = "stats" | "ai" | "history" | "settings" | "downloads" | "shield";
 
 // Web-content right-click context (from browser/menus.rs PageMenuCtx)
 type PageCtx = { link: string; src: string; selection: string; page_url: string; is_image?: boolean; is_editable?: boolean };
@@ -38,12 +38,27 @@ type PageCtx = { link: string; src: string; selection: string; page_url: string;
 let bootDone = false;
 
 export default function App() {
-  const {
-    tabs, createTab, goBack, goForward, reload,
-    isIncognito, initEvents, settings,
-  } = useBrowserStore();
+  const { createTab, goBack, goForward, reload, initEvents } = useBrowserStore.getState();
+  const reader = useBrowserStore(s => RENDERER_LAB ? s.tabs.find(t => t.id === s.activeTabId && t.reader) : undefined);
+  const empty = useBrowserStore(s => !s.tabs.length);
+  const isIncognito = useBrowserStore(s => s.isIncognito);
+  const settings = useBrowserStore(s => s.settings);
 
   const [panel, setPanel] = useState<PanelKind | null>(null);
+  // Library pages cover the content, never resize it. Selecting a tab returns
+  // to browsing. Keep the companion open so it can follow the active tab.
+  useEffect(() => {
+    if (!panel || panel === "ai") return;
+    void invoke("focus_main").catch(() => {});
+    function close() { setPanel(null); }
+    window.addEventListener("zro:show-page", close);
+    const stop = useBrowserStore.subscribe((now, prev) => {
+      if (now.activeTabId !== prev.activeTabId) close();
+    });
+    return () => { window.removeEventListener("zro:show-page", close); stop(); };
+  }, [panel]);
+  const [settingsPage, setSettingsPage] = useState({page:"General"});
+  useEffect(() => { if (panel !== "settings" && settingsPage.page !== "General") setSettingsPage({page:"General"}); }, [panel, settingsPage]);
   const dlUnseen = useDownloadsStore((s) => s.unseen);
   const dlActive = useDownloadsStore((s) => s.items.some((i) => i.state === "active"));
   const [isMaximized, setIsMaximized] = useState(false);
@@ -127,9 +142,8 @@ export default function App() {
       case "close-tab": if (s.activeTabId) s.closeTab(s.activeTabId); break;
       case "reopen-tab": s.reopenClosedTab(); break;
       case "reload":
-      case "hard-reload": s.reload(); break;
+      case "hard-reload": window.dispatchEvent(new Event("zro:show-page")); s.reload(); break;
       case "history": setPanel((p) => (p === "history" ? null : "history")); break;
-      case "memory": setPanel((p) => (p === "memory" ? null : "memory")); break;
       case "downloads": setPanel((p) => (p === "downloads" ? null : "downloads")); break;
       case "settings": setPanel((p) => (p === "settings" ? null : "settings")); break;
       case "focus-url":
@@ -160,7 +174,6 @@ export default function App() {
       if (k === "n" && !e.shiftKey) return "new-tab";
       if (k === "w") return "close-tab";
       if (k === "h") return "history";
-      if (k === "m" && !e.shiftKey) return "memory";
       if (k === "j") return "downloads";
       if (k === ",") return "settings";
       if (k === "l" || k === "e") return "focus-url";
@@ -176,6 +189,10 @@ export default function App() {
     }
 
     function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
+        setPanel(null);
+        return;
+      }
       const combo = comboFromEvent(e);
       if (!combo) return;
       e.preventDefault();
@@ -300,6 +317,7 @@ export default function App() {
         const first = s.tabs.find((t) => t.folderId === ctx[0]);
         if (first) s.switchTab(first.id);
       } else if (action === "ext:manage") {
+        setSettingsPage({page:"Extensions"});
         setPanel("settings");
       } else if (action === "ext:toggle") {
         const ex = useExtStore.getState();
@@ -314,6 +332,12 @@ export default function App() {
       if (ctx.length > 1 && action.startsWith("tab:")) s.clearSelection();
     });
     return () => { unsub.then((u) => u()); };
+  }, []);
+
+  useEffect(() => {
+    const open = () => { setSettingsPage({page:"Extensions"}); setPanel("settings"); };
+    window.addEventListener("zro:manage-extensions", open);
+    return () => window.removeEventListener("zro:manage-extensions", open);
   }, []);
 
   // Maximize detection
@@ -338,7 +362,8 @@ export default function App() {
     const doBoot = () => {
       if (bootDone) return;
       bootDone = true;
-      requestAnimationFrame(() => {
+      const start = RENDERER_LAB && location.search === "?check=1" ? (fn:()=>void)=>fn() : requestAnimationFrame;
+      start(() => {
         pushBounds();
         const s = useBrowserStore.getState();
         if (s.tabs.length > 0) {
@@ -400,12 +425,27 @@ export default function App() {
         <img src={logo} alt="" className="no-drag" style={{ width: 16, height: 16, borderRadius: 4, marginRight: 4 }} draggable={false} />
 
         <div className="flex gap-0.5 no-drag">
-          <NavBtn icon={<ChevronLeft size={15} />} onClick={goBack} title="Back" />
-          <NavBtn icon={<ChevronRight size={15} />} onClick={goForward} title="Forward" />
-          <NavBtn icon={<RotateCw size={13} />} onClick={reload} title="Reload (Ctrl+R)" />
+          <NavBtn icon={<ChevronLeft size={15} />} onClick={() => { window.dispatchEvent(new Event("zro:show-page")); goBack(); }} title="Back" />
+          <NavBtn icon={<ChevronRight size={15} />} onClick={() => { window.dispatchEvent(new Event("zro:show-page")); goForward(); }} title="Forward" />
+          <NavBtn icon={<RotateCw size={13} />} onClick={() => { window.dispatchEvent(new Event("zro:show-page")); reload(); }} title="Reload (Ctrl+R)" />
         </div>
 
         <UrlBar />
+        {RENDERER_LAB && !isIncognito && <button type="button" className="no-drag"
+          title={reader ? "Open in live browser" : "Open a Rust reader tab"}
+          style={{font:"inherit",fontSize:12,background:"transparent",color:reader ? "#8eaeff" : "#aaa",border:0,cursor:"pointer",padding:"5px 8px"}}
+          onClick={() => {
+            const store = useBrowserStore.getState();
+            const current = store.tabs.find(t => t.id === store.activeTabId);
+            if (reader) {
+              const live=store.tabs.find(t=>!t.reader && !t.incognito && t.profileId === reader.profileId && t.url===reader.url);
+              if (live) void store.switchTab(live.id);
+              else void store.createTab(reader.url === READER_HOME ? undefined : reader.url);
+            } else {
+              const url = current && /^https:\/\//.test(current.url) ? current.url : undefined;
+              void store.createTab(url, current?.folderId, {reader:true,focusUrl:!url});
+            }
+          }}>{reader ? "Live ↗" : "Rust"}</button>}
 
         <div className="flex gap-0.5 no-drag">
           <PinnedExtensions />
@@ -419,14 +459,6 @@ export default function App() {
               title={isIncognito ? "Exit Incognito" : lockOpen ? "Cancel" : "Incognito"}
               active={isIncognito || lockOpen}
               activeColor="rgba(150,80,220,0.6)"
-            />
-          )}
-          {isPinned("memory") && (
-            <NavBtn
-              icon={<Network size={13} />}
-              onClick={() => togglePanel("memory")}
-              title="Memory (Ctrl+M)"
-              active={panel === "memory"}
             />
           )}
           {isPinned("history") && (
@@ -484,7 +516,8 @@ export default function App() {
 
         {/* Content area — native page webview renders here (behind the UI) */}
         <div ref={contentRef} style={{ flex: 1, background: "#0c0c0c", position: "relative" }}>
-          {tabs.length === 0 && (
+          {reader && <Suspense fallback={null}><RustPage key={reader.id+":"+reader.reader!.index+":"+reader.reader!.revision+":"+reader.url} tab={reader}/></Suspense>}
+          {empty && (
             <motion.div
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
@@ -507,12 +540,11 @@ export default function App() {
         <AnimatePresence>
           {panel && (
             <PanelOverlay key={panel} kind={panel}>
-              <Suspense fallback={<div style={{width:300,padding:20,color:"#888",background:"#0f0f0f"}}>Loading…</div>}>
+              <Suspense fallback={null}>
               {panel === "stats" && <StatsPanel onClose={() => setPanel(null)} />}
               {panel === "ai" && <AiPanel onClose={() => setPanel(null)} />}
               {panel === "history" && <HistoryPanel onClose={() => setPanel(null)} />}
-              {panel === "memory" && <MemoryPanel onClose={() => setPanel(null)} />}
-              {panel === "settings" && <SettingsPanel onClose={() => setPanel(null)} />}
+              {panel === "settings" && <SettingsPanel request={settingsPage} onClose={() => setPanel(null)} />}
               {panel === "shield" && <ShieldPanel onClose={() => setPanel(null)} />}
               {panel === "downloads" && <DownloadsPanel onClose={() => setPanel(null)} />}
               </Suspense>
@@ -538,7 +570,7 @@ export default function App() {
         </AnimatePresence>
 
         {/* Auto-update toast (self-managing; tracks its own overlay rect) */}
-        <UpdateBanner />
+        {!RENDERER_LAB && <UpdateBanner />}
       </div>
     </div>
   );
@@ -559,11 +591,15 @@ export default function App() {
  *  inside their own already-tracked box and never needs extra rect. */
 function PanelOverlay({ kind, children }: { kind: PanelKind; children: React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => trackOverlay(`panel-${kind}`, ref.current, 0), [kind]);
+  const popover = kind === "shield", companion = kind === "ai";
+  useEffect(() => trackOverlay(`panel-${kind}`, ref.current, popover ? 9 : 0), [kind, popover]);
   return (
     <div
       ref={ref}
-      style={{ position: "absolute", top: 0, right: 0, bottom: 0, zIndex: 50 }}
+      data-panel={kind}
+      style={{ position:"absolute", zIndex:popover || companion ? 50 : 30,
+        ...(popover ? {top:5,right:12,maxHeight:"calc(100% - 12px)"} :
+        {top:0,right:0,bottom:0,left:companion ? undefined : 44}) }}
     >
       {children}
     </div>
@@ -587,14 +623,8 @@ function PinnedExtensions() {
         <motion.button
           key={ext.id}
           onClick={(e) => {
-            if (!ext.popup) return;
-            const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-            invoke("open_extension_popup", {
-              extId: ext.id,
-              popup: ext.popup,
-              anchorX: r.left,
-              anchorY: r.bottom + 6,
-            }).catch(console.error);
+            if (!ext.enabled) window.dispatchEvent(new Event("zro:manage-extensions"));
+            else void launchExtension(ext, e.currentTarget);
           }}
           onContextMenu={(e) => {
             e.preventDefault();
@@ -604,12 +634,12 @@ function PinnedExtensions() {
               pinned: true,
             }).catch(() => {});
           }}
-          title={ext.popup ? ext.name : `${ext.name} (no popup)`}
+          title={ext.popup || ext.side_panel || ext.options ? ext.name : `Manage ${ext.name}`}
           whileHover={{ backgroundColor: "rgba(255,255,255,0.07)" }}
           whileTap={{ scale: 0.88 }}
           transition={{ duration: 0.12 }}
           style={{
-            width: 28, height: 28, border: "none", cursor: ext.popup ? "pointer" : "default",
+            width: 28, height: 28, border: "none", cursor: "pointer",
             borderRadius: 5, display: "flex", alignItems: "center", justifyContent: "center",
             background: "transparent", opacity: ext.enabled ? 1 : 0.4, padding: 0,
           }}

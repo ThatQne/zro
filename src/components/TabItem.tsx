@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import { X, Globe, Volume2, VolumeX } from "lucide-react";
 import { useSortable } from "@dnd-kit/sortable";
@@ -35,12 +35,12 @@ const STATIC_DND: DndBits = {
   isDragging: false,
 };
 
-export default function TabItem(props: Props) {
+export default memo(function TabItem(props: Props) {
   // dnd-kit hooks require a DndContext ancestor, so the sortable variant is a
   // separate component — hooks can't be called conditionally.
   if (props.overlay) return <TabItemView {...props} dnd={STATIC_DND} />;
   return <SortableTabItem {...props} />;
-}
+});
 
 function SortableTabItem(props: Props) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
@@ -99,6 +99,7 @@ function TabItemView({ tab, isActive, isSelected, onContextMenu, collapsed, fold
       e.stopPropagation();
       toggleSelectTab(tab.id);
     } else {
+      window.dispatchEvent(new Event("zro:show-page"));
       switchTab(tab.id);
     }
   }

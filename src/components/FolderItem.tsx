@@ -2,34 +2,33 @@ import { useState, useEffect, useMemo } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Check, ChevronRight, Plus } from "lucide-react";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { useBrowserStore, inProfile, FOLDER_COLORS, FOLDER_ICONS } from "../store/tabs";
-import type { Folder as FolderType } from "../store/tabs";
+import { useBrowserStore, FOLDER_COLORS, FOLDER_ICONS } from "../store/tabs";
+import type { Folder as FolderType, Tab } from "../store/tabs";
 import TabItem from "./TabItem";
 import FolderIcon from "./FolderIcon";
 
 interface Props {
   folder: FolderType;
+  folderTabs: Tab[];
   expanded?: boolean;
   onContextMenu: (e: React.MouseEvent, tabId: string) => void;
   onFolderContextMenu: (e: React.MouseEvent, folderId: string) => void;
 }
 
-export default function FolderItem({ folder, expanded = true, onContextMenu, onFolderContextMenu }: Props) {
+export default function FolderItem({ folder, folderTabs, expanded = true, onContextMenu, onFolderContextMenu }: Props) {
+  const activeTabId = useBrowserStore(s => s.activeTabId);
+  const selectedTabIds = useBrowserStore(s => s.selectedTabIds);
+  const renamingFolderId = useBrowserStore(s => s.renamingFolderId);
+  const editingFolderId = useBrowserStore(s => s.editingFolderId);
   const {
-    tabs, activeTabId, selectedTabIds,
     toggleFolder, renameFolder, createTab,
-    renamingFolderId, setRenamingFolder,
-    editingFolderId, setEditingFolder,
+    setRenamingFolder, setEditingFolder,
     pinSidebar, unpinSidebar,
-  } = useBrowserStore();
+  } = useBrowserStore.getState();
   const [editing, setEditing] = useState(false);
   const [headerHover, setHeaderHover] = useState(false);
   const [nameValue, setNameValue] = useState(folder.name);
 
-  // Folders only surface the active profile's tabs — other profiles' tabs
-  // stay in their own browser space
-  const activeProfileId = useBrowserStore((s) => s.settings.activeProfileId);
-  const folderTabs = tabs.filter((t) => t.folderId === folder.id && inProfile(t, activeProfileId));
   const hasActive = folderTabs.some((t) => t.id === activeTabId);
   const styleOpen = editingFolderId === folder.id;
 

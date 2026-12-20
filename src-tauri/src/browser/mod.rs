@@ -20,7 +20,6 @@ pub mod downloads;
 pub mod extensions;
 pub mod layout;
 pub(crate) mod media;
-pub mod memory;
 pub mod menus;
 pub(crate) mod new_tab;
 pub mod overlay;
@@ -38,7 +37,6 @@ pub use cookies::*;
 pub use downloads::*;
 pub use extensions::*;
 pub use layout::*;
-pub use memory::*;
 pub use menus::*;
 pub use overlay::*;
 pub use passwords::*;
@@ -110,6 +108,10 @@ pub struct BrowserState {
     /// URL the spare was pre-navigated to (matching adoption skips the nav)
     pub(crate) spare_url: Option<String>,
     pub(crate) spare_seq: u64,
+    /// Named data folders for live webviews, keyed by webview label.
+    pub(crate) profile_dirs: HashMap<String, std::path::PathBuf>,
+    /// Webview labels with active media (including muted video).
+    pub(crate) playing_media: std::collections::HashSet<String>,
     /// Webview labels whose renderer is frozen (TrySuspend succeeded).
     /// Cleared on resume/close/hibernate — the Usage panel reads this.
     pub(crate) suspended: std::collections::HashSet<String>,
@@ -143,6 +145,8 @@ impl Default for BrowserState {
             spare: None,
             spare_url: None,
             spare_seq: 0,
+            profile_dirs: HashMap::new(),
+            playing_media: Default::default(),
             suspended: std::collections::HashSet::new(),
             page_hidden: false,
         }

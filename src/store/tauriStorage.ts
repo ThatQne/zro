@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { StateStorage } from "zustand/middleware";
+import type { PersistStorage, StorageValue } from "zustand/middleware";
 
 /**
  * Durable storage backend for zustand `persist`, replacing WebView2
@@ -20,15 +20,13 @@ import type { StateStorage } from "zustand/middleware";
  *  short enough that the exposure on a hard kill stays trivial. */
 const WRITE_DEBOUNCE_MS = 400;
 
-export function tauriStorage(name: string): StateStorage {
-  // zustand's persist writes on EVERY set() — no equality check — and each
-  // write re-serializes the entire persisted slice. For the main store that
-  // slice includes history (hundreds of KB), so a single page load's worth of
-  // title/loading/audio updates used to mean a dozen full-size writes, each
-  // one a JSON.stringify + an IPC string copy + a file rewrite. Coalesce them:
-  // only the newest value matters, since every write is the complete state.
+export function tauriStorage<S>(name: string, project: (state: S) => Partial<S>): PersistStorage<S> {
+  // Retain only the newest immutable Zustand snapshot. Project AND encode it
+  // once per burst, not on every title, audio, progress or token event.
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let pending: string | null = null;
+  let pending: StorageValue<S> | null = null;
+  let writing: Promise<void> | undefined;
+  let queued: string | undefined;
   // Last value actually persisted. persist re-serializes on sets that leave the
   // persisted slice untouched (the background sweeps re-assert flags that are
   // already set), and an identical blob is pure cost — a string compare is
@@ -38,6 +36,7 @@ export function tauriStorage(name: string): StateStorage {
   async function write(data: string) {
     try {
       await invoke("save_session", { name, data });
+      lastWritten = data;
     } catch {
       // File write failed (permissions, disk full). Fall back to localStorage
       // so state still survives a normal restart — it is the fragile store,
@@ -56,11 +55,23 @@ export function tauriStorage(name: string): StateStorage {
       timer = undefined;
     }
     if (pending == null) return;
-    const data = pending;
+    const data = JSON.stringify({ state: project(pending.state), version: pending.version });
     pending = null;
+    // Never race two writes to the native store's same .tmp file.
+    if (writing) { queued = data; return; }
     if (data === lastWritten) return;
-    lastWritten = data;
-    void write(data);
+    writing = drain(data);
+  }
+
+  async function drain(data: string) {
+    try {
+      for (;;) {
+        if (data !== lastWritten) await write(data);
+        if (queued === undefined) break;
+        data = queued;
+        queued = undefined;
+      }
+    } finally { writing = undefined; }
   }
 
   // The tail matters more than the average here: whatever is still pending has
@@ -82,7 +93,7 @@ export function tauriStorage(name: string): StateStorage {
       // absent so callers see "no state", not an unparseable "".
       try {
         const fromFile = await invoke<string | null>("load_session", { name });
-        if (fromFile != null && fromFile !== "") return fromFile;
+        if (fromFile != null && fromFile !== "") return JSON.parse(fromFile);
       } catch {
         /* fall through to localStorage */
       }
@@ -94,8 +105,9 @@ export function tauriStorage(name: string): StateStorage {
         if (legacy != null) {
           // Seed the file so the next load is file-backed even if localStorage
           // gets wiped before the store's first write-through.
-          invoke("save_session", { name, data: legacy }).catch(() => {});
-          return legacy;
+          const parsed = JSON.parse(legacy);
+          writing = drain(legacy);
+          return parsed;
         }
       } catch {
         /* localStorage unavailable */
@@ -103,7 +115,7 @@ export function tauriStorage(name: string): StateStorage {
       return null;
     },
 
-    setItem: async (_key, value) => {
+    setItem: (_key, value) => {
       pending = value;
       if (timer === undefined) {
         timer = setTimeout(flush, WRITE_DEBOUNCE_MS);
@@ -112,6 +124,8 @@ export function tauriStorage(name: string): StateStorage {
 
     removeItem: async (key) => {
       pending = null;
+      queued = undefined;
+      await writing;
       lastWritten = null;
       if (timer !== undefined) {
         clearTimeout(timer);

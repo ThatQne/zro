@@ -171,7 +171,7 @@ fn crx_filename(url: &str) -> String {
 /// Re-fetch a CRX with a Chrome UA (Google serves it then) and finish the
 /// tracked download item. When the URL carries a Web Store id we rebuild the
 /// canonical update URL — store-page URLs can carry a prodversion the
-/// endpoint answers with an empty 204 for — and auto-install the extension.
+/// endpoint answers with an empty 204 for. Installation is a separate action.
 async fn fetch_crx(app: AppHandle, id: u64, url: String, path: std::path::PathBuf) {
     let ext_id = crx_ext_id(&url);
     let fetch_url = match &ext_id {
@@ -215,23 +215,12 @@ async fn fetch_crx(app: AppHandle, id: u64, url: String, path: std::path::PathBu
     .await
     .is_some();
 
-    // Page-initiated store download → install it too, that's what the user
-    // meant. Best-effort; the .crx stays in Downloads either way.
-    if ok && ext_id.is_some() {
-        match crate::browser::extensions::install_crx_file(&app, &path).await {
-            Ok(info) => eprintln!("[ext] auto-installed {} ({})", info.name, info.id),
-            Err(e) => {
-                eprintln!("[ext] auto-install failed: {e}");
-                reason = Some(e);
-            }
-        }
-    }
-
+    // Saving a file is never consent to install an extension.
     let failed = !ok || reason.is_some();
     let dls = app.state::<Downloads>();
     let info = {
         let mut items = dls.items.lock().unwrap();
-        items.iter_mut().find(|i| i.id == id).map(|item| {
+        items.iter_mut().find(|i| i.id == id && i.state == "active").map(|item| {
             item.state = if failed { "failed" } else { "done" }.into();
             item.reason = reason.clone();
             item.clone()
@@ -323,11 +312,9 @@ pub(crate) fn handle_download(app: &AppHandle, event: tauri::webview::DownloadEv
             let info = {
                 let mut items = dls.items.lock().unwrap();
                 let url_s = url.to_string();
-                // Match by URL first; a redirected download (link → CDN) reports
-                // a different final URL, so fall back to the most-recently
-                // started still-active item instead of leaving it stuck "active".
                 // Never settle an unrelated active download. Redirects change
                 // URLs, but the destination remains the operation's identity.
+                if is_crx_url(&url_s) { return true; } // owned by fetch_crx
                 let pos = completion_index(&items, &url_s, path.as_deref());
                 pos.map(|idx| {
                     let item = &mut items[idx];
@@ -514,13 +501,14 @@ fn with_op<
     id: u64,
     f: F,
 ) -> bool {
-    DL_OPS.with(|m| match m.borrow().get(&id) {
-        Some(op) => {
-            f(op);
-            true
-        }
-        None => false,
-    })
+    // Cancel can synchronously trigger StateChanged, which mutates DL_OPS.
+    let op = DL_OPS.with(|m| m.borrow().get(&id).cloned());
+    if let Some(op) = op {
+        f(&op);
+        true
+    } else {
+        false
+    }
 }
 
 /// Cancel / pause / resume an in-flight download. `action` is one of
@@ -530,40 +518,28 @@ pub async fn control_download(app: AppHandle, id: u64, action: String) -> Result
     #[cfg(windows)]
     {
         let app2 = app.clone();
-        let act = action.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         app.run_on_main_thread(move || {
-            let found = with_op(id, |op| unsafe {
-                match act.as_str() {
-                    "pause" => {
-                        let _ = op.Pause();
-                    }
-                    "resume" => {
-                        let _ = op.Resume();
-                    }
-                    _ => {
-                        let _ = op.Cancel();
-                    }
-                }
+            let mut result = Err("This transfer does not support live controls.".to_string());
+            with_op(id, |op| unsafe {
+                result = match action.as_str() {
+                    "pause" => op.Pause(),
+                    "resume" => op.Resume(),
+                    "cancel" => op.Cancel(),
+                    _ => return,
+                }.map_err(|e| e.to_string());
             });
-            // Cancel gets no StateChanged in some interrupt paths, so settle the
-            // row here too — a cancelled download must never stay "downloading".
-            if act == "cancel" {
-                let path = {
-                    let dls = app2.state::<Downloads>();
-                    let items = dls.items.lock().unwrap();
-                    items.iter().find(|i| i.id == id).map(|i| i.path.clone())
-                };
-                if let Some(p) = path {
-                    finish_by_path(&app2, &p, false, Some("cancelled".into()));
+            if result.is_ok() && action == "cancel" {
+                let path = app2.state::<Downloads>().items.lock().unwrap()
+                    .iter().find(|i| i.id == id && i.state == "active").map(|i| i.path.clone());
+                if let Some(path) = path {
+                    finish_by_path(&app2, &path, false, Some("Cancelled".into()));
                 }
                 forget_op(id);
             }
-            if !found {
-                eprintln!("[dl] no live operation for {id} ({act})");
-            }
-        })
-        .map_err(|e| e.to_string())?;
-        Ok(())
+            let _ = tx.send(result);
+        }).map_err(|e| e.to_string())?;
+        rx.await.map_err(|_| "Download controller closed".to_string())?
     }
     #[cfg(not(windows))]
     {
@@ -604,10 +580,9 @@ pub async fn clear_downloads(app: AppHandle, all: Option<bool>) -> Result<(), St
                 .collect()
         };
         for id in active {
-            let _ = control_download(app.clone(), id, "cancel".into()).await;
+            control_download(app.clone(), id, "cancel".into()).await?;
         }
-        app.state::<Downloads>().items.lock().unwrap().clear();
-        return Ok(());
+        // Do not clear a new transfer started during cancellation.
     }
     app.state::<Downloads>()
         .items
@@ -622,17 +597,21 @@ pub async fn clear_downloads(app: AppHandle, all: Option<bool>) -> Result<(), St
 #[tauri::command]
 pub async fn delete_download(dls: tauri::State<'_, Downloads>, id: u64) -> Result<(), String> {
     let path = {
-        let mut items = dls.items.lock().unwrap();
-        let Some(pos) = items.iter().position(|i| i.id == id && i.state != "active") else {
-            return Err("download not found or still active".into());
-        };
-        items.remove(pos).path
+        let items = dls.items.lock().unwrap();
+        let item = items.iter().find(|i| i.id == id && i.state == "done")
+            .ok_or("Only completed files can be deleted.")?;
+        if items.iter().any(|i| i.id > id && same_path(&item.path, &i.path)) {
+            return Err("A newer download owns this path.".into());
+        }
+        item.path.clone()
     };
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.to_string()),
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
     }
+    dls.items.lock().unwrap().retain(|i| i.id != id);
+    Ok(())
 }
 
 // Open / reveal go through ShellExecuteW, not `cmd /C start` + a spawned

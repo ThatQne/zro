@@ -1,0 +1,14 @@
+Defender quarantine: zro 0.1.17 (Windows x64)
+
+On November 11, 2026, Microsoft Defender Antivirus logged a real-time detection and quarantine of `zro.exe` as `Behavior:Win32/DefenseEvasion.A!ml` (Operational events 1116 and 1117, severity Severe). On November 5 it also recorded `Trojan:Win32/Bearfoos.A!ml` for the same installed path. The event log does not explain which behavior triggered the verdicts or establish that they are false positives.
+
+The installed file examined on November 11 was unsigned and matched the `zro.exe` inside the official [v0.1.17 installer](https://github.com/ThatQne/zro/releases/tag/v0.1.17) byte for byte. This comparison establishes provenance, not safety. The portable ZIP contains a slightly different executable; it is not the exact sample to use for this report.
+
+| File | SHA-256 |
+| --- | --- |
+| `zro_0.1.17_x64-setup.exe` | `f9f58c704558ab7cbeb4376de2f661f1608a38a99947154c83c7a6ae0d0a6f7d` |
+| `zro.exe` inside that installer | `712c4c09f979c00df9c344641aab0cb3b3ed01dd94db316dbcb83c71d80a5592` |
+
+Submit the exact installer payload to [Microsoft Security Intelligence as a software developer](https://www.microsoft.com/en-us/wdsi/filesubmission?persona=SoftwareDeveloper) for review. Include the detection names, release URL, and hashes above. Extract the sample from the verified release installer without running it; if Defender blocks access, do not add an exclusion or restore the file to run it. No submission has been made yet.
+
+Use trusted Authenticode signing for future Windows binaries and installers, and validate the actual release artifacts on a clean Windows machine with Defender enabled. The Tauri updater signature verifies update integrity; it is not a Windows publisher signature. Authenticode helps establish publisher identity but does not guarantee Defender will allow a binary or resolve these verdicts.

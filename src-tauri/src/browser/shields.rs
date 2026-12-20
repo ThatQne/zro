@@ -71,7 +71,7 @@ pub(crate) fn strip_on() -> bool {
 thread_local! {
     static SHIELD_ENGINE: RefCell<Option<adblock::Engine>> = const { RefCell::new(None) };
     // 256 entries, keys capped at 4 KiB below: bounded session-only metadata.
-    static DECISIONS: RefCell<super::decision_cache::ClockCache<(String, String, String), bool>> =
+    static DECISIONS: RefCell<super::decision_cache::ClockCache<(std::sync::Arc<str>, std::sync::Arc<str>, &'static str), bool>> =
         RefCell::new(super::decision_cache::ClockCache::new(256));
 }
 
@@ -305,7 +305,7 @@ fn host_of(u: &str) -> &str {
 /// True if this request should be dropped. Must be called on the main thread
 /// (the engine is thread-local there). Increments the blocked counter on a hit.
 #[cfg(windows)]
-pub(crate) fn should_block(url: &str, source_url: &str, request_type: &str) -> bool {
+pub(crate) fn should_block(url: &str, source_url: &std::sync::Arc<str>, request_type: &'static str) -> bool {
     let _timing = super::resources::span("shields-decision");
     if !SHIELDS_ON.load(Ordering::Relaxed)
         || !BLOCK_ADS.load(Ordering::Relaxed)
@@ -322,11 +322,9 @@ pub(crate) fn should_block(url: &str, source_url: &str, request_type: &str) -> b
         return false;
     }
     let key = (url.len() + source_url.len() + request_type.len() <= 4096).then(|| {
-        (
-            url.to_string(),
-            source_url.to_string(),
-            request_type.to_string(),
-        )
+        // The source is shared by all subrequests in a document. Cache slots
+        // and the lookup map also share the URL, retaining exact equality.
+        (std::sync::Arc::from(url), source_url.clone(), request_type)
     });
     if let Some(result) = key
         .as_ref()
@@ -500,6 +498,23 @@ pub(crate) fn strip_tracking_params(raw: &str) -> Option<String> {
     Some(u.to_string())
 }
 
+fn clean_navigation_query(url: &str) -> Option<String> {
+    let host = host_of(url);
+    // URL cleanup in NavigationStarting cancels WebView2's original request
+    // and creates a fresh navigation. Let YouTube handle its own watch/share
+    // URLs and redirects, preserving their full playback context. Memory can
+    // still canonicalize its saved link keys separately.
+    if ["youtube.com", "youtu.be", "youtube-nocookie.com"]
+        .into_iter()
+        .any(|domain| host == domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.')))
+    {
+        return None;
+    }
+
+    let stripped = strip_tracking_params(url);
+    canonicalize_site_url(stripped.as_deref().unwrap_or(url)).or(stripped)
+}
+
 /// Apply HTTPS upgrade then param stripping to a navigation target. Returns a
 /// rewritten URL (and bumps the scrubbed counter) or None to let it through.
 pub(crate) fn rewrite_navigation(url: &str) -> Option<String> {
@@ -514,11 +529,7 @@ pub(crate) fn rewrite_navigation(url: &str) -> Option<String> {
     }
     if STRIP_PARAMS.load(Ordering::Relaxed) {
         let base = out.as_deref().unwrap_or(url);
-        if let Some(st) = strip_tracking_params(base) {
-            out = Some(st);
-        }
-        let base = out.as_deref().unwrap_or(url);
-        if let Some(st) = canonicalize_site_url(base) {
+        if let Some(st) = clean_navigation_query(base) {
             out = Some(st);
         }
     }
@@ -637,6 +648,30 @@ mod tests {
                 "https://www.youtube.com/watch?v=abc123&pp=ygUEdGVzdA%3D%3D&feature=share&t=42"
             ),
             Some("https://www.youtube.com/watch?v=abc123&t=42".into())
+        );
+    }
+
+    #[test]
+    fn playback_navigation_keeps_youtube_queries_without_affecting_other_sites() {
+        for target in [
+            "https://www.youtube.com/watch?v=abc123&list=PL1&index=3&pp=abc&start_radio=1&utm_source=test",
+            "https://youtu.be/abc123?si=share&t=42",
+            "https://music.youtube.com/watch?v=abc123&playnext=1&utm_source=test",
+            "https://www.youtube-nocookie.com/embed/abc123?utm_source=test",
+        ] {
+            assert_eq!(rewrite_navigation(target), None, "{target}");
+        }
+        assert_eq!(
+            rewrite_navigation("http://youtu.be/abc123?si=share&t=42"),
+            Some("https://youtu.be/abc123?si=share&t=42".into())
+        );
+        assert_eq!(
+            rewrite_navigation("https://notyoutube.com/watch?v=abc123&utm_source=test"),
+            Some("https://notyoutube.com/watch?v=abc123".into())
+        );
+        assert_eq!(
+            rewrite_navigation("https://www.roblox.com/games/177052655/Twisted-Murderer?position=41&utm_source=test"),
+            Some("https://www.roblox.com/games/177052655/Twisted-Murderer".into())
         );
     }
 

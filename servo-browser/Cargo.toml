@@ -1,0 +1,26 @@
+[package]
+name = "zro-servo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs","bundled","js_jit","clipboard","harfrust","subtlecrypto","brotli-compression-stream","webgl"] }
+euclid = "0.22"
+webrender_api = "0.70"
+winit = "0.30.13"
+url = "2"
+rustls = "0.23"
+glow = "0.17"
+png = "0.18"
+serde_json = "1"
+http = "1"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+debug = 0
+lto = false
+codegen-units = 32

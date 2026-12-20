@@ -65,6 +65,53 @@ test('new-tab script modifies only the marked local page and waits for DOM readi
   assert.equal(doc.body.innerHTML, '');
 });
 
+test('top-level restore invokes native methods on the actual window', () => {
+  const source = readFileSync(resolve(root, 'src-tauri/src/browser/sleep_restore.js'), 'utf8');
+  const context = vm.createContext({});
+  vm.runInContext(`
+    globalThis.location = { href: 'https://example.com/' };
+    globalThis.document = {};
+    globalThis.addEventListener = function () { if (this !== globalThis) throw new Error('Illegal invocation'); };
+    globalThis.scrollTo = function (x, y) { if (this !== globalThis) throw new Error('Illegal invocation'); this.scrollY = y; };
+    globalThis.setInterval = globalThis.clearInterval = globalThis.setTimeout = () => {};
+  `, context);
+  vm.runInContext(source, context)({ url: context.location.href, x: 0, y: 320, forms: [], scrollers: [] });
+  assert.equal(context.scrollY, 320);
+});
+
+test('sleep restoration wakes on new layout and releases its observer on success or input', () => {
+  const source = readFileSync(resolve(root, 'src-tauri/src/browser/sleep_restore.js'), 'utf8');
+  const listeners = new Map();
+  let resize, limit = 0, disconnected = false;
+  const context = {
+    location: { href: 'https://example.com/' }, document: { documentElement: {}, body: {} },
+    scrollX: 0, scrollY: 0,
+    scrollTo(x, y) { this.scrollY = Math.min(y, limit); },
+    ResizeObserver: class {
+      constructor(cb) { resize = cb; }
+      observe() {}
+      disconnect() { disconnected = true; }
+    },
+    addEventListener: (n, cb) => listeners.set(n, cb), removeEventListener() {},
+    setInterval() {}, clearInterval() {}, setTimeout() {},
+  };
+  const restore = vm.runInNewContext(source, context);
+  const snapshot = { url: context.location.href, x: 0, y: 320, forms: [], scrollers: [] };
+  restore(snapshot);
+  limit = 600;
+  resize();
+  assert.equal(context.scrollY, 320);
+  assert.equal(disconnected, true);
+  limit = 0;
+  disconnected = false;
+  restore(snapshot);
+  listeners.get('wheel')();
+  assert.equal(disconnected, true);
+  limit = 600;
+  resize();
+  assert.equal(context.scrollY, 0);
+});
+
 test('frame restoration uses its own DOM prototypes and stops on frame interaction', () => {
   const source = readFileSync(resolve(root, 'src-tauri/src/browser/sleep_restore.js'), 'utf8');
   let tick;

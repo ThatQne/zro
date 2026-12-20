@@ -31,10 +31,17 @@ function fmtBytes(n: number): string {
 }
 
 export default function DownloadToast({ onOpenPanel, panelOpen }: { onOpenPanel: () => void; panelOpen: boolean }) {
-  const items = useDownloadsStore((s) => s.items);
-  const control = useDownloadsStore((s) => s.control);
-  // Newest row, whatever its state — that's the one the user just acted on.
-  const latest: DownloadItem | undefined = items[0];
+  const latest = useDownloadsStore(s => s.items.find(i => i.id === s.latestId));
+  async function control(id:number, action:"pause"|"resume"|"cancel") {
+    await useDownloadsStore.getState().control(id, action);
+    if (useDownloadsStore.getState().error) onOpenPanel();
+  }
+  function openFile(command:string, item:DownloadItem) {
+    invoke(command,{path:item.path}).then(()=>setDismissedId(item.id)).catch(e=>{
+      useDownloadsStore.setState({error:String(e)});
+      onOpenPanel();
+    });
+  }
 
   const [dismissedId, setDismissedId] = useState<number | null>(null);
   const [expired, setExpired] = useState(false);
@@ -116,9 +123,9 @@ export default function DownloadToast({ onOpenPanel, panelOpen }: { onOpenPanel:
             position: "absolute",
             top: 8,
             right: 8,
-            width: 268,
+            width: 315,
             zIndex: 60,
-            background: "#131313",
+            background: "#17191e",
             border: "1px solid rgba(255,255,255,0.09)",
             borderRadius: 10,
             boxShadow: "0 12px 32px rgba(0,0,0,0.55)",
@@ -143,7 +150,7 @@ export default function DownloadToast({ onOpenPanel, panelOpen }: { onOpenPanel:
               <div
                 title={latest.filename}
                 style={{
-                  fontSize: 11.5,
+                  fontSize: 13.5,
                   color: "#e4e4e4",
                   whiteSpace: "nowrap",
                   overflow: "hidden",
@@ -152,7 +159,7 @@ export default function DownloadToast({ onOpenPanel, panelOpen }: { onOpenPanel:
               >
                 {latest.filename}
               </div>
-              <div style={{ fontSize: 10, color: "#6a6a6a", marginTop: 1 }}>
+              <div style={{ fontSize: 12, color: "#adb3c1", marginTop: 1 }}>
                 {failed
                   ? latest.reason || "failed"
                   : done
@@ -231,18 +238,12 @@ export default function DownloadToast({ onOpenPanel, panelOpen }: { onOpenPanel:
               <ToastBtn
                 label="Open"
                 // path, not id — that's the command's argument (see downloads.rs)
-                onClick={() => {
-                  invoke("open_download", { path: latest.path }).catch(() => {});
-                  setDismissedId(latest.id);
-                }}
+                onClick={() => openFile("open_download", latest)}
               />
               <ToastBtn
                 icon={<FolderOpen size={11} />}
                 label="Show"
-                onClick={() => {
-                  invoke("reveal_download", { path: latest.path }).catch(() => {});
-                  setDismissedId(latest.id);
-                }}
+                onClick={() => openFile("reveal_download", latest)}
               />
               <ToastBtn
                 label="All"

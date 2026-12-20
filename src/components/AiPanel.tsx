@@ -1,3 +1,4 @@
+import "../styles/panels.css";
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
@@ -121,31 +122,16 @@ export default function AiPanel({ onClose }: Props) {
       : "thinking";
 
   return (
-    <motion.div
-      // Opacity-only — an x-slide moves the panel via transform, which the
-      // overlay's getBoundingClientRect measurement (mount-time, no
-      // ResizeObserver signal for transforms) can't track, leaving a sliver
-      // of the region hole unpunched for the whole transition.
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.15 }}
-      style={{
-        width: 280, flexShrink: 0, background: "#0f0f0f",
-        borderLeft: "1px solid rgba(255,255,255,0.1)",
-        boxShadow: "inset 16px 0 28px -20px rgba(0,0,0,0.8)",
-        display: "flex", flexDirection: "column", height: "100%",
-      }}
-    >
+    <motion.div className="zp" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} transition={{duration:0.11}}>
       {/* Header */}
       <div style={{
         display: "flex", alignItems: "center", justifyContent: "space-between",
-        padding: "10px 12px 9px", borderBottom: "1px solid rgba(255,255,255,0.05)", flexShrink: 0,
+        padding: "18px 20px", borderBottom: "1px solid rgba(255,255,255,0.05)", flexShrink: 0,
       }}>
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <Bot size={13} color="#4f80f5" style={{ flexShrink: 0 }} />
+          <Bot size={17} color="#4f80f5" style={{ flexShrink: 0 }} />
           <span style={{
-            fontSize: 11, color: "#888", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+            fontSize: 19, fontWeight: 540, color: "#f2f3f5", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
           }}>
             {thread?.title ?? "AI"}
           </span>
@@ -174,7 +160,7 @@ export default function AiPanel({ onClose }: Props) {
                   onClick={() => { newThread(); setShowThreads(false); }}
                   style={{
                     display: "flex", alignItems: "center", gap: 6, width: "100%",
-                    padding: "8px 10px", fontSize: 11, color: "#7a9cf5",
+                    padding: "8px 10px", fontSize: 13, color: "#7a9cf5",
                     background: "none", border: "none", borderBottom: "1px solid rgba(255,255,255,0.06)",
                     cursor: "pointer",
                   }}
@@ -182,7 +168,7 @@ export default function AiPanel({ onClose }: Props) {
                   <MessageSquarePlus size={12} /> New chat
                 </button>
                 {threads.length === 0 && (
-                  <div style={{ padding: "10px", fontSize: 10, color: "#444" }}>No chats yet</div>
+                  <div style={{ padding: "10px", fontSize: 13, color: "#a2a8b5" }}>No chats yet</div>
                 )}
                 {threads.map((t) => (
                   <div
@@ -200,12 +186,12 @@ export default function AiPanel({ onClose }: Props) {
                       : <span style={{ width: 11, flexShrink: 0 }} />}
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{
-                        fontSize: 11, color: t.id === activeThreadId ? "#c0c8e8" : "#999",
+                        fontSize: 13, color: t.id === activeThreadId ? "#c0c8e8" : "#999",
                         whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
                       }}>
                         {t.title}
                       </div>
-                      <div style={{ fontSize: 9, color: "#3a3a3a" }}>
+                      <div style={{ fontSize: 13, color: "#a2a8b5" }}>
                         {t.msgs.filter((m) => m.role === "user").length} msg · {timeAgo(t.updatedAt)}
                       </div>
                     </div>
@@ -230,7 +216,7 @@ export default function AiPanel({ onClose }: Props) {
 
       {/* Provider + model row */}
       <div style={{
-        display: "flex", alignItems: "center", gap: 4, padding: "7px 10px 0", flexShrink: 0,
+        display: "flex", alignItems: "center", gap: 4, padding: "12px 18px 0", flexShrink: 0,
       }}>
         <Dropdown
           open={showProviders}
@@ -258,7 +244,7 @@ export default function AiPanel({ onClose }: Props) {
           borderRadius: 6, display: "flex", alignItems: "center", gap: 6, flexShrink: 0,
         }}>
           <AlertCircle size={11} color="#e44" style={{ flexShrink: 0 }} />
-          <span style={{ fontSize: 10, color: "#e44" }}>{statusError}</span>
+          <span style={{ fontSize: 13, color: "#e44" }}>{statusError}</span>
         </div>
       )}
 
@@ -269,7 +255,7 @@ export default function AiPanel({ onClose }: Props) {
           borderRadius: 5, display: "flex", alignItems: "center", gap: 6, flexShrink: 0,
         }}>
           <Terminal size={10} color="#4fb56a" />
-          <span style={{ fontSize: 9.5, color: "#4a7a5a" }}>mz agent — shell, web search, files, MCP tools</span>
+          <span style={{ fontSize: 13, color: "#4a7a5a" }}>mz agent — shell, web search, files, MCP tools</span>
         </div>
       )}
 
@@ -280,21 +266,21 @@ export default function AiPanel({ onClose }: Props) {
           background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.06)",
           borderRadius: 5, flexShrink: 0,
         }}>
-          <div style={{ fontSize: 9, color: "#333", letterSpacing: "0.08em", marginBottom: 2 }}>
+          <div style={{ fontSize: 13, color: "#333", letterSpacing: "0.08em", marginBottom: 2 }}>
             CONTEXT · <span style={{ color: "#3a4a6a" }}>{tabs.length} tab{tabs.length !== 1 ? "s" : ""} · all reachable</span>
           </div>
-          <div style={{ fontSize: 10, color: "#555", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <div style={{ fontSize: 13, color: "#a2a8b5", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {activeTab.title || activeTab.url}
           </div>
         </div>
       )}
 
       {/* Messages */}
-      <div style={{ flex: 1, overflowY: "auto", padding: "10px 10px 4px" }}>
+      <div style={{ flex: 1, overflowY: "auto", padding: "14px 18px 8px" }}>
         {msgs.length === 0 && (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", paddingTop: 32, gap: 8 }}>
-            <Bot size={22} color="#222" />
-            <div style={{ fontSize: 11, color: "#2a2a2a", textAlign: "center", lineHeight: 1.5 }}>
+            <Bot size={34} color="#9ebfff" />
+            <div style={{ fontSize: 13, color: "#a2a8b5", textAlign: "center", lineHeight: 1.5 }}>
               Ask about any open tab<br />or anything else
             </div>
           </div>
@@ -307,7 +293,7 @@ export default function AiPanel({ onClose }: Props) {
               background: "rgba(79,128,245,0.06)", border: "1px dashed rgba(79,128,245,0.2)",
             }}>
               <Wrench size={10} color="#4f80f5" />
-              <span style={{ fontSize: 10, color: "#4f80f5", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
+              <span style={{ fontSize: 13, color: "#4f80f5", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
                 {msg.text}
               </span>
               {busy && i === msgs.length - 1 && <PulseDot />}
@@ -322,7 +308,7 @@ export default function AiPanel({ onClose }: Props) {
               borderRadius: msg.role === "user" ? "10px 10px 3px 10px" : "10px 10px 10px 3px",
               background: msg.error ? "rgba(220,60,60,0.08)" : msg.role === "user" ? "rgba(79,128,245,0.18)" : "rgba(255,255,255,0.04)",
               border: msg.error ? "1px solid rgba(220,60,60,0.2)" : msg.role === "user" ? "1px solid rgba(79,128,245,0.2)" : "1px solid rgba(255,255,255,0.05)",
-              fontSize: 12, color: msg.error ? "#d66" : msg.role === "user" ? "#c0c8e8" : "#8a8a8a",
+              fontSize: 14, color: msg.error ? "#d66" : msg.role === "user" ? "#c0c8e8" : "#ced1d8",
               lineHeight: 1.55, wordBreak: "break-word",
               whiteSpace: msg.role === "user" ? "pre-wrap" : "normal",
             }}>
@@ -350,7 +336,7 @@ export default function AiPanel({ onClose }: Props) {
         }}>
           <PulseDot />
           <span style={{
-            fontSize: 10, color: sinceEvent > 25_000 ? "#c99a4a" : "#5a7ac8",
+            fontSize: 13, color: sinceEvent > 25_000 ? "#c99a4a" : "#5a7ac8",
             flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
           }}>
             {workingLabel} · {elapsed}s
@@ -360,7 +346,7 @@ export default function AiPanel({ onClose }: Props) {
             style={{
               display: "flex", alignItems: "center", gap: 4,
               background: "rgba(220,60,60,0.12)", border: "1px solid rgba(220,60,60,0.2)",
-              borderRadius: 4, color: "#d66", fontSize: 9.5, padding: "2px 7px", cursor: "pointer",
+              borderRadius: 4, color: "#d66", fontSize: 13, padding: "2px 7px", cursor: "pointer",
             }}
           >
             <Square size={8} fill="#d66" /> Stop
@@ -400,7 +386,7 @@ export default function AiPanel({ onClose }: Props) {
             <Send size={12} />
           </button>
         </div>
-        <div style={{ fontSize: 9, color: "#222", marginTop: 4, textAlign: "center" }}>
+        <div style={{ fontSize: 13, color: "#222", marginTop: 4, textAlign: "center" }}>
           Enter to send · Shift+Enter newline
         </div>
       </div>
@@ -428,7 +414,7 @@ function HeaderBtn({ children, onClick, title, active }: {
       whileHover={{ backgroundColor: "rgba(255,255,255,0.08)", color: "#ccc" }}
       whileTap={{ scale: 0.9 }}
       transition={{ duration: 0.1 }}
-      animate={{ color: active ? "#7a9cf5" : "#555", backgroundColor: active ? "rgba(79,128,245,0.12)" : "rgba(0,0,0,0)" }}
+      animate={{ color: active ? "#7a9cf5" : "#a2a8b5", backgroundColor: active ? "rgba(79,128,245,0.12)" : "rgba(0,0,0,0)" }}
       style={{
         width: 26, height: 26, borderRadius: 6, border: "none", cursor: "pointer",
         display: "flex", alignItems: "center", justifyContent: "center", padding: 0, flexShrink: 0,
@@ -468,7 +454,7 @@ function Dropdown({ open, setOpen, label, items, empty, onPick }: {
         onClick={() => setOpen(!open)}
         style={{
           background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)",
-          borderRadius: 4, cursor: "pointer", color: "#666", fontSize: 10,
+          borderRadius: 4, cursor: "pointer", color: "#a2a8b5", fontSize: 13,
           padding: "3px 7px", display: "flex", alignItems: "center", gap: 3,
           maxWidth: 120, whiteSpace: "nowrap",
         }}
@@ -484,15 +470,15 @@ function Dropdown({ open, setOpen, label, items, empty, onPick }: {
           boxShadow: "0 8px 24px rgba(0,0,0,0.5)",
         }}>
           {items.length === 0 && (
-            <div style={{ padding: "8px 10px", fontSize: 10, color: "#444" }}>{empty ?? "empty"}</div>
+            <div style={{ padding: "8px 10px", fontSize: 13, color: "#a2a8b5" }}>{empty ?? "empty"}</div>
           )}
           {items.map((it) => (
             <button
               key={it.key}
               onClick={() => { onPick(it.key); setOpen(false); }}
               style={{
-                display: "block", width: "100%", textAlign: "left", padding: "6px 10px", fontSize: 11,
-                color: it.active ? "#4f80f5" : "#666", background: "none", border: "none", cursor: "pointer",
+                display: "block", width: "100%", textAlign: "left", padding: "6px 10px", fontSize: 13,
+                color: it.active ? "#4f80f5" : "#a2a8b5", background: "none", border: "none", cursor: "pointer",
                 whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
               }}
             >

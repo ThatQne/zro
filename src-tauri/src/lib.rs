@@ -74,7 +74,92 @@ fn install_panic_logger() {
     }));
 }
 
+/// Optional renderer injected by the standalone desktop lab. The standard
+/// build has no lab dependencies and cannot make reader requests.
+pub struct DesktopLab {
+    pub render: fn(String, u32, u32, bool) -> Result<serde_json::Value, String>,
+    pub test: Option<fn(tauri::AppHandle)>,
+}
+
+#[tauri::command]
+async fn rust_document(
+    webview: tauri::Webview,
+    state: tauri::State<'_, Option<DesktopLab>>,
+    url: String,
+    width: u32,
+    page: u32,
+    reload: bool,
+) -> Result<serde_json::Value, String> {
+    if webview.label() != "main" {
+        return Err("Browser UI only".into());
+    }
+    let render = state.as_ref().ok_or("Not a renderer lab build")?.render;
+    tauri::async_runtime::spawn_blocking(move || render(url, width, page, reload))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn show_rust_tab(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    id: String,
+) -> Result<(), String> {
+    if webview.label() != "main"
+        || app.state::<Option<DesktopLab>>().is_none()
+        || !id.starts_with("tab-")
+    {
+        return Err("Invalid reader request".into());
+    }
+    let state = app.state::<Mutex<BrowserState>>();
+    let prev = {
+        let mut s = state.lock().unwrap();
+        let prev = s.active_tab_id.replace(id.clone());
+        s.page_hidden = true;
+        prev
+    };
+    if let Some(wv) = prev.and_then(|prev| browser::tab_webview(&app, &prev)) {
+        let _ = wv.hide();
+    }
+    browser::overlay::update_ui_region(&app);
+    Ok(())
+}
+
 pub fn run() {
+    run_desktop(None);
+}
+
+pub fn lab_private_mb() -> Result<u64, String> {
+    let info = tauri::async_runtime::block_on(browser::get_memory_info())?;
+    Ok(info.process_mb + info.webview_mb)
+}
+
+pub fn lab_active_page(app: &tauri::AppHandle) -> Option<tauri::Webview> {
+    browser::active_webview(app)
+}
+
+pub fn run_desktop(lab: Option<DesktopLab>) {
+    let enabled = lab.is_some();
+    let smoke = lab.as_ref().and_then(|l| l.test);
+    let mut context = tauri::generate_context!();
+    if enabled {
+        let config = context.config_mut();
+        config.identifier = if smoke.is_some() {
+            format!("com.zro.test-{}", uuid::Uuid::new_v4())
+        } else {
+            "com.zro.renderer-lab".to_owned()
+        };
+        config.product_name = Some("zro Lab".into());
+        let main = &mut config.app.windows[0];
+        main.title = "zro · Renderer Lab".to_owned();
+        main.visible = smoke.is_none();
+        main.focus = smoke.is_none();
+        main.url = tauri::WebviewUrl::App(if smoke.is_some() {
+            "index.html?check=1#renderer-lab".into()
+        } else {
+            "index.html#renderer-lab".into()
+        });
+    }
     install_panic_logger();
     tauri::Builder::default()
         // Single instance MUST be the first plugin. When zro is the default
@@ -93,14 +178,15 @@ pub fn run() {
         // Auto-update stack: updater checks GitHub Releases + verifies the
         // minisign signature; process plugin supplies relaunch() after install.
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(lab)
         .manage(Mutex::new(BrowserState::default()))
         .manage(Mutex::new(SemanticMemory::default()))
-        .manage(Mutex::new(browser::memory::MemGraph::default()))
         .manage(AiCancel::default())
         .manage(Mutex::new(agent::SearchConfig::default()))
         .manage(browser::Downloads::default())
         .invoke_handler(tauri::generate_handler![
+            rust_document,
+            show_rust_tab,
             minimize_window,
             maximize_window,
             close_window,
@@ -156,6 +242,8 @@ pub fn run() {
             browser::clear_site_data,
             browser::save_session,
             browser::load_session,
+            browser::export_backup,
+            browser::import_backup,
             browser::set_password_autosave,
             browser::list_passwords,
             browser::reveal_password,
@@ -168,14 +256,6 @@ pub fn run() {
             browser::set_extension_enabled,
             browser::get_extension_icon,
             browser::open_extension_popup,
-            browser::mem_list,
-            browser::mem_add,
-            browser::mem_update,
-            browser::mem_delete,
-            browser::mem_link,
-            browser::mem_unlink,
-            browser::mem_search,
-            browser::mem_clear,
             browser::default_browser::set_default_browser,
             browser::default_browser::is_default_browser_registered,
             browser::set_clipboard_text,
@@ -205,15 +285,17 @@ pub fn run() {
                 }),
             );
         })
-        .setup(|app| {
-            let memory_app = app.handle().clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                browser::memory::finish_requested_clear(&memory_app)
-            });
+        .setup(move |app| {
+            if !enabled {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
             // Dual-GPU laptops otherwise default WebView2 to the weak
             // integrated GPU — invisible until a WebGL/3D/video-heavy page
             // hits it. One-time registry opt-in, cheap to redo every launch.
-            browser::prefer_high_performance_gpu();
+            if !enabled {
+                browser::prefer_high_performance_gpu();
+            }
 
             // Host pump must win scheduling ties against games — see
             // boost_process_priority docs (runs on the main/UI thread).
@@ -222,7 +304,9 @@ pub fn run() {
             // If the default-browser association points at some other zro exe
             // (a stale build-tree path), repoint it at this installed one.
             #[cfg(windows)]
-            browser::default_browser::heal_registration();
+            if !enabled {
+                browser::default_browser::heal_registration();
+            }
 
             // Native resize handler — repositions the single browser webview
             // immediately on every OS resize event, no JS bridge latency
@@ -324,7 +408,9 @@ pub fn run() {
 
             // Shields: load block lists + build the adblock engine (Brave's
             // engine, native) — request interception is wired per-webview.
-            browser::shields::init_shields(app.handle());
+            if smoke.is_none() {
+                browser::shields::init_shields(app.handle());
+            }
 
             // Warm spare: pre-built webview so the first Ctrl+T is instant
             // (waits for the session-cookie restore internally)
@@ -350,9 +436,12 @@ pub fn run() {
                 });
             }
 
+            if let Some(start) = smoke {
+                start(app.handle().clone());
+            }
             // Devtools no longer auto-open — Ctrl+Shift+I toggles them on demand
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error running zro");
 }

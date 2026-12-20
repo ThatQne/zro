@@ -18,6 +18,8 @@ pub struct ExtensionInfo {
     pub version: String,
     /// manifest action/browser_action default_popup (relative path)
     pub popup: Option<String>,
+    pub options: Option<String>,
+    pub side_panel: Option<String>,
     pub has_icon: bool,
     /// Loaded from a user folder outside our store (dev extension) vs unpacked
     /// from a Web Store CRX we manage — drives the reload UI + label.
@@ -31,49 +33,129 @@ struct ExtMeta {
     name: String,
     version: String,
     popup: Option<String>,
+    #[serde(default)]
+    options: Option<String>,
+    #[serde(default)]
+    side_panel: Option<String>,
+    #[serde(default)]
+    ui_version: u8,
     icon: Option<String>, // path relative to folder
     folder: String,
 }
 
-fn extensions_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("extensions");
+/// Resolve once per command. Never run a named profile's operation on "main"
+/// if it has no live tab, even if profiles change during an async install.
+struct ExtensionHost {
+    app: AppHandle,
+    view: tauri::Webview,
+    data: Option<PathBuf>,
+    popup_label: String,
+}
+
+impl ExtensionHost {
+    fn new(app: AppHandle, profile: Option<String>) -> Result<Self, String> {
+        let profile = profile.as_deref().unwrap_or("default");
+        let (view, data) = if profile == "default" {
+            (app.get_webview("main"), None)
+        } else {
+            if profile.is_empty()
+                || profile.len() > 100
+                || !profile
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err("Invalid browser profile".into());
+            }
+            let dir = super::tabs::profile_dir(&app, profile).ok_or("Profile unavailable")?;
+            let label = {
+                let state = app.state::<std::sync::Mutex<super::BrowserState>>();
+                let s = state.lock().unwrap();
+                s.profile_dirs
+                    .iter()
+                    .find(|(_, d)| *d == &dir)
+                    .map(|(label, _)| label.clone())
+            };
+            (label.and_then(|l| app.get_webview(&l)), Some(dir))
+        };
+        let view = view.ok_or("Open a tab in this profile to manage extensions")?;
+        Ok(Self {
+            app,
+            view,
+            data,
+            popup_label: format!("ext-popup-{profile}"),
+        })
+    }
+
+    fn close_popup(&self, id: &str) {
+        if let Some(p) = self.app.get_webview_window(&self.popup_label) {
+            if p.url().is_ok_and(|u| u.host_str() == Some(id)) {
+                let _ = p.close();
+            }
+        }
+    }
+}
+
+fn extensions_dir(app: &ExtensionHost) -> Result<PathBuf, String> {
+    let dir = match &app.data {
+        Some(data) => data.join("zro-extensions"),
+        None => app
+            .app
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("extensions"),
+    };
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
 
-fn registry_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn registry_path(app: &ExtensionHost) -> Result<PathBuf, String> {
     Ok(extensions_dir(app)?.join("registry.json"))
 }
 
 /// An extension is "unpacked" (a dev extension) when its source folder lives
 /// OUTSIDE our managed extensions dir — i.e. it came from Load-unpacked, not
 /// from a Web Store CRX we downloaded and unpacked ourselves.
-fn is_unpacked_folder(app: &AppHandle, folder: &str) -> bool {
+fn is_unpacked_folder(app: &ExtensionHost, folder: &str) -> bool {
     match extensions_dir(app) {
         Ok(dir) => !Path::new(folder).starts_with(&dir),
         Err(_) => false,
     }
 }
 
-fn load_registry(app: &AppHandle) -> Vec<ExtMeta> {
-    registry_path(app)
+fn load_registry(app: &ExtensionHost) -> Vec<ExtMeta> {
+    let mut reg: Vec<ExtMeta> = registry_path(app)
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut migrated = false;
+    for m in reg.iter_mut().filter(|m| m.ui_version == 0) {
+        let folder = Path::new(&m.folder);
+        if !folder.join("manifest.json").is_file() {
+            continue;
+        }
+        let (_, _, ui) = read_manifest(folder);
+        m.icon = ui.icon;
+        m.popup = ui.popup;
+        m.options = ui.options;
+        m.side_panel = ui.side_panel;
+        m.ui_version = 1;
+        migrated = true;
+    }
+    if migrated {
+        save_registry(app, &reg);
+    }
+    reg
 }
 
-fn save_registry(app: &AppHandle, reg: &[ExtMeta]) {
+fn save_registry(app: &ExtensionHost, reg: &[ExtMeta]) {
     if let Ok(p) = registry_path(app) {
         let _ = std::fs::write(p, serde_json::to_string_pretty(reg).unwrap_or_default());
     }
 }
 
-fn upsert_registry(app: &AppHandle, meta: ExtMeta) {
+fn upsert_registry(app: &ExtensionHost, meta: ExtMeta) {
     let mut reg = load_registry(app);
     reg.retain(|m| m.id != meta.id);
     reg.push(meta);
@@ -115,17 +197,79 @@ fn unpack_crx(bytes: &[u8], dest: &Path) -> Result<(), String> {
     let off = crx_zip_offset(bytes)?;
     let cursor = std::io::Cursor::new(&bytes[off..]);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| e.to_string())?;
-    if dest.exists() {
-        std::fs::remove_dir_all(dest).map_err(|e| e.to_string())?;
+    let mut expanded = 0u64;
+    if archive.len() > 20000 {
+        return Err("Too many extension files".into());
     }
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for i in 0..archive.len() {
+        let file = archive.by_index(i).map_err(|e| e.to_string())?;
+        expanded = expanded.saturating_add(file.size());
+        if expanded > 256 * 1024 * 1024
+            || file.enclosed_name().is_none()
+            || file.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000)
+        {
+            return Err("Invalid or oversized extension package".into());
+        }
+    }
     archive.extract(dest).map_err(|e| e.to_string())
 }
 
 // ── Manifest ──────────────────────────────────────────────────────────────────
 
-/// name / version / popup / best icon out of manifest.json (MV2 + MV3).
-fn read_manifest(folder: &Path) -> (String, String, Option<String>, Option<String>) {
+#[derive(Default, Debug)]
+struct ManifestUi {
+    popup: Option<String>,
+    options: Option<String>,
+    side_panel: Option<String>,
+    icon: Option<String>,
+}
+
+// Manifest entries can only address files inside this extension.
+fn resource_path(value: &serde_json::Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    if raw.starts_with("//") || raw.contains(['\\', ':']) || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let relative = raw.trim_start_matches('/').trim_start_matches("./");
+    let path = relative.split(['?', '#']).next()?;
+    if path.is_empty() || path.split('/').any(|part| part == ".." || part == ".") {
+        return None;
+    }
+    Some(relative.to_owned())
+}
+
+fn best_icon(value: &serde_json::Value) -> Option<String> {
+    if value.is_string() {
+        return resource_path(value);
+    }
+    value
+        .as_object()?
+        .iter()
+        .filter_map(|(size, path)| {
+            let size = size.parse::<u32>().ok()?;
+            Some((size.abs_diff(32), resource_path(path)?))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, path)| path)
+}
+
+fn manifest_ui(v: &serde_json::Value) -> ManifestUi {
+    let actions = [&v["action"], &v["browser_action"], &v["page_action"]];
+    ManifestUi {
+        popup: actions
+            .iter()
+            .find_map(|a| resource_path(&a["default_popup"])),
+        icon: actions
+            .iter()
+            .find_map(|a| best_icon(&a["default_icon"]))
+            .or_else(|| best_icon(&v["icons"])),
+        options: resource_path(&v["options_ui"]["page"])
+            .or_else(|| resource_path(&v["options_page"])),
+        side_panel: resource_path(&v["side_panel"]["default_path"]),
+    }
+}
+
+fn read_manifest(folder: &Path) -> (String, String, ManifestUi) {
     let v: serde_json::Value = std::fs::read_to_string(folder.join("manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -138,7 +282,13 @@ fn read_manifest(folder: &Path) -> (String, String, Option<String>, Option<Strin
             .trim_start_matches("__MSG_")
             .trim_end_matches("__")
             .to_string();
-        let locale = v["default_locale"].as_str().unwrap_or("en").to_string();
+        let locale = v["default_locale"]
+            .as_str()
+            .filter(|s| {
+                s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+            .unwrap_or("en");
         let resolved =
             std::fs::read_to_string(folder.join("_locales").join(&locale).join("messages.json"))
                 .ok()
@@ -157,44 +307,23 @@ fn read_manifest(folder: &Path) -> (String, String, Option<String>, Option<Strin
     }
 
     let version = v["version"].as_str().unwrap_or("").to_string();
-    let popup = v["action"]["default_popup"]
-        .as_str()
-        .or_else(|| v["browser_action"]["default_popup"].as_str())
-        .map(String::from);
-    // Largest icon ≤ 128px
-    let icon = v["icons"].as_object().and_then(|o| {
-        let mut best: Option<(u32, String)> = None;
-        for (size, path) in o {
-            if let (Ok(s), Some(p)) = (size.parse::<u32>(), path.as_str()) {
-                if s <= 128 && best.as_ref().map(|(bs, _)| s > *bs).unwrap_or(true) {
-                    best = Some((s, p.to_string()));
-                }
-            }
-        }
-        best.map(|(_, p)| p)
-    });
-    (name, version, popup, icon)
+    (name, version, manifest_ui(&v))
 }
 
 // ── Profile7 plumbing ─────────────────────────────────────────────────────────
 
-/// Any live webview shares the single profile; the UI window's own webview
-/// ("main") always exists.
-fn any_webview(app: &AppHandle) -> Result<tauri::Webview, String> {
-    app.get_webview("main")
-        .or_else(|| super::active_webview(app))
-        .ok_or_else(|| "no webview available".into())
-}
-
 /// Install (or update) the unpacked extension at `folder`; returns WebView2's
 /// extension id + name.
 #[cfg(windows)]
-async fn add_extension_native(app: &AppHandle, folder: &Path) -> Result<(String, String), String> {
+async fn add_extension_native(
+    app: &ExtensionHost,
+    folder: &Path,
+) -> Result<(String, String), String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Profile7, ICoreWebView2_13};
     use webview2_com::ProfileAddBrowserExtensionCompletedHandler;
     use windows_core::{Interface, HSTRING, PWSTR};
 
-    let wv = any_webview(app)?;
+    let wv = &app.view;
     let folder_hs = HSTRING::from(folder);
     let (tx, rx) = std::sync::mpsc::channel::<Result<(String, String), String>>();
 
@@ -247,12 +376,14 @@ async fn add_extension_native(app: &AppHandle, folder: &Path) -> Result<(String,
 
 /// (id, name, enabled) for every extension WebView2 has installed.
 #[cfg(windows)]
-async fn list_extensions_native(app: &AppHandle) -> Result<Vec<(String, String, bool)>, String> {
+async fn list_extensions_native(
+    app: &ExtensionHost,
+) -> Result<Vec<(String, String, bool)>, String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Profile7, ICoreWebView2_13};
     use webview2_com::ProfileGetBrowserExtensionsCompletedHandler;
     use windows_core::{Interface, PWSTR};
 
-    let wv = any_webview(app)?;
+    let wv = &app.view;
     let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<(String, String, bool)>, String>>();
 
     wv.with_webview(move |pwv| unsafe {
@@ -321,7 +452,7 @@ async fn list_extensions_native(app: &AppHandle) -> Result<Vec<(String, String, 
 /// live extension object first.
 #[cfg(windows)]
 async fn mutate_extension_native(
-    app: &AppHandle,
+    app: &ExtensionHost,
     ext_id: &str,
     action: ExtAction,
 ) -> Result<(), String> {
@@ -332,7 +463,7 @@ async fn mutate_extension_native(
     };
     use windows_core::{Interface, PWSTR};
 
-    let wv = any_webview(app)?;
+    let wv = &app.view;
     let target = ext_id.to_string();
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
@@ -432,17 +563,23 @@ enum ExtAction {
 
 #[cfg(not(windows))]
 async fn add_extension_native(
-    _app: &AppHandle,
+    _app: &ExtensionHost,
     _folder: &Path,
 ) -> Result<(String, String), String> {
     Err("extensions are Windows-only".into())
 }
 #[cfg(not(windows))]
-async fn list_extensions_native(_app: &AppHandle) -> Result<Vec<(String, String, bool)>, String> {
+async fn list_extensions_native(
+    _app: &ExtensionHost,
+) -> Result<Vec<(String, String, bool)>, String> {
     Ok(Vec::new())
 }
 #[cfg(not(windows))]
-async fn mutate_extension_native(_app: &AppHandle, _id: &str, _a: ExtAction) -> Result<(), String> {
+async fn mutate_extension_native(
+    _app: &ExtensionHost,
+    _id: &str,
+    _a: ExtAction,
+) -> Result<(), String> {
     Err("extensions are Windows-only".into())
 }
 
@@ -450,12 +587,21 @@ async fn mutate_extension_native(_app: &AppHandle, _id: &str, _a: ExtAction) -> 
 
 /// Register an unpacked folder with WebView2 + our registry. Returns the info
 /// row the frontend renders.
-async fn install_folder(app: &AppHandle, folder: &Path) -> Result<ExtensionInfo, String> {
+async fn install_folder(app: &ExtensionHost, folder: &Path) -> Result<ExtensionInfo, String> {
     if !folder.join("manifest.json").is_file() {
         return Err("folder has no manifest.json — not an extension".into());
     }
     let (id, native_name) = add_extension_native(app, folder).await?;
-    let (name, version, popup, icon) = read_manifest(folder);
+    let (
+        name,
+        version,
+        ManifestUi {
+            popup,
+            icon,
+            options,
+            side_panel,
+        },
+    ) = read_manifest(folder);
     let display_name = if native_name.trim().is_empty() {
         name
     } else {
@@ -470,32 +616,38 @@ async fn install_folder(app: &AppHandle, folder: &Path) -> Result<ExtensionInfo,
             name: display_name.clone(),
             version: version.clone(),
             popup: popup.clone(),
+            options: options.clone(),
+            side_panel: side_panel.clone(),
+            ui_version: 1,
             icon: icon.clone(),
             folder: folder_str,
         },
     );
-    let _ = app.emit("extensions-changed", ());
+    let _ = app.app.emit("extensions-changed", ());
     Ok(ExtensionInfo {
         id,
         name: display_name,
         enabled: true,
         version,
         popup,
+        options,
+        side_panel,
         has_icon: icon.is_some(),
         unpacked,
     })
 }
 
-/// Already-installed check — the store-page auto-install (DownloadsPanel /
-/// SettingsPanel effects, fired just from visiting the detail page) usually
-/// wins the race before the user's own "Add to Chrome" click reaches us
-/// through the download-interception path. Re-adding an id WebView2 already
-/// has is at best wasted work and at worst errors, which then shows as a
-/// failed download for an extension that's actually already installed.
-async fn existing_extension(app: &AppHandle, ext_id: &str) -> Option<ExtensionInfo> {
+/// Avoid re-adding an extension already registered by the native browser.
+async fn existing_extension(app: &ExtensionHost, ext_id: &str) -> Option<ExtensionInfo> {
     let native = list_extensions_native(app).await.ok()?;
-    let (id, name, enabled) = native.into_iter().find(|(id, _, _)| id == ext_id)?;
     let reg = load_registry(app);
+    let source = extensions_dir(app).ok()?.join(ext_id);
+    let (id, name, enabled) = native.into_iter().find(|(id, _, _)| {
+        id == ext_id
+            || reg
+                .iter()
+                .any(|m| m.id == *id && Path::new(&m.folder) == source)
+    })?;
     let meta = reg.iter().find(|m| m.id == id);
     Some(ExtensionInfo {
         name: meta
@@ -504,6 +656,8 @@ async fn existing_extension(app: &AppHandle, ext_id: &str) -> Option<ExtensionIn
             .unwrap_or(name),
         version: meta.map(|m| m.version.clone()).unwrap_or_default(),
         popup: meta.and_then(|m| m.popup.clone()),
+        options: meta.and_then(|m| m.options.clone()),
+        side_panel: meta.and_then(|m| m.side_panel.clone()),
         has_icon: meta.map(|m| m.icon.is_some()).unwrap_or(false),
         unpacked: meta
             .map(|m| is_unpacked_folder(app, &m.folder))
@@ -515,28 +669,6 @@ async fn existing_extension(app: &AppHandle, ext_id: &str) -> Option<ExtensionIn
 
 fn is_webstore_id(s: &str) -> bool {
     s.len() == 32 && s.chars().all(|c| ('a'..='p').contains(&c))
-}
-
-/// Install a downloaded .crx: unpack next to our other extensions, then add.
-/// Used by both the panel Install button and the auto-install hook on
-/// page-initiated CRX downloads.
-pub(crate) async fn install_crx_file(
-    app: &AppHandle,
-    crx_path: &Path,
-) -> Result<ExtensionInfo, String> {
-    let stem = crx_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "extension".into());
-    if is_webstore_id(&stem) {
-        if let Some(info) = existing_extension(app, &stem).await {
-            return Ok(info);
-        }
-    }
-    let bytes = std::fs::read(crx_path).map_err(|e| e.to_string())?;
-    let dest = extensions_dir(app)?.join(&stem);
-    unpack_crx(&bytes, &dest)?;
-    install_folder(app, &dest).await
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
@@ -552,26 +684,34 @@ async fn download_crx(ext_id: &str) -> Result<Vec<u8>, String> {
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let mut resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("CRX fetch failed: HTTP {}", resp.status()));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len() + chunk.len() > 64 * 1024 * 1024 {
+            return Err("Extension exceeds 64 MiB".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     // An unknown/unpublished id gets a 200 OK HTML error page, not an HTTP
     // error — give a real reason instead of the raw CRX-parse failure.
     if !bytes.starts_with(b"Cr24") {
         return Err("not available on the Chrome Web Store".into());
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// Download the CRX for a Web Store extension id and install it.
 #[tauri::command]
 pub async fn install_crx_extension(
     app: AppHandle,
+    profile: Option<String>,
     ext_id: String,
 ) -> Result<ExtensionInfo, String> {
-    if ext_id.len() != 32 || !ext_id.chars().all(|c| c.is_ascii_lowercase()) {
+    let app = ExtensionHost::new(app, profile)?;
+    if !is_webstore_id(&ext_id) {
         return Err("invalid extension id".into());
     }
     if let Some(info) = existing_extension(&app, &ext_id).await {
@@ -579,48 +719,70 @@ pub async fn install_crx_extension(
     }
     let bytes = download_crx(&ext_id).await?;
     let dest = extensions_dir(&app)?.join(&ext_id);
-    unpack_crx(&bytes, &dest)?;
-    install_folder(&app, &dest).await
+    if dest.exists() {
+        return Err("An extension folder already exists. Reload the installed extension or check its source folder.".into());
+    }
+    let root = extensions_dir(&app)?;
+    let staging = tauri::async_runtime::spawn_blocking(move || {
+        let tmp = tempfile::Builder::new()
+            .prefix("install-")
+            .tempdir_in(root)
+            .map_err(|e| e.to_string())?;
+        unpack_crx(&bytes, tmp.path())?;
+        if !tmp.path().join("manifest.json").is_file() {
+            return Err("Missing extension manifest".to_owned());
+        }
+        Ok::<_, String>(tmp)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    // Keep the source in place for Profile7. On rejection, return only this
+    // newly created directory to the temporary owner, allowing a clean retry.
+    std::fs::rename(staging.path(), &dest).map_err(|e| e.to_string())?;
+    let result = install_folder(&app, &dest).await;
+    if let Err(error) = &result {
+        if !error.contains("timed out") {
+            let _ = std::fs::rename(&dest, staging.path());
+        }
+    }
+    result
 }
 
-/// Reload an already-installed extension so code changes take effect.
-///   · Unpacked (dev) → re-read its source folder — the equivalent of Chrome's
-///     reload button after you rebuild.
-///   · Web Store → re-fetch the latest CRX and unpack it; a network failure is
-///     non-fatal, it falls back to reloading the local copy.
-/// Either way the stale instance is removed and re-added to WebView2.
+/// Profile7 re-adds an extension in place from its existing folder. Do not
+/// uninstall it or replace its files on disk: reload must preserve user data.
 #[tauri::command]
-pub async fn reload_extension(app: AppHandle, ext_id: String) -> Result<ExtensionInfo, String> {
+pub async fn reload_extension(
+    app: AppHandle,
+    profile: Option<String>,
+    ext_id: String,
+) -> Result<ExtensionInfo, String> {
+    let app = ExtensionHost::new(app, profile)?;
     let meta = load_registry(&app)
         .into_iter()
         .find(|m| m.id == ext_id)
         .ok_or("extension not in registry")?;
     let folder = PathBuf::from(&meta.folder);
-    let ext_dir = extensions_dir(&app)?;
-    let from_store = folder.starts_with(&ext_dir) && is_webstore_id(&ext_id);
-
-    // Store copy → pull the current CRX so reload also updates it. Offline /
-    // fetch failure just reloads whatever is already unpacked on disk.
-    if from_store {
-        match download_crx(&ext_id).await {
-            Ok(bytes) => unpack_crx(&bytes, &folder)?,
-            Err(_) => { /* keep the local unpack */ }
-        }
+    let enabled = list_extensions_native(&app)
+        .await?
+        .into_iter()
+        .any(|(id, _, enabled)| id == ext_id && enabled);
+    if !enabled {
+        return Err("Enable this extension before reloading".into());
     }
-
-    if !folder.join("manifest.json").is_file() {
-        return Err(format!("source folder missing: {}", folder.display()));
-    }
-
-    // Drop the stale instance first — re-adding an id WebView2 still holds can
-    // no-op and skip the new code. "not installed" here is harmless.
-    let _ = mutate_extension_native(&app, &ext_id, ExtAction::Remove).await;
+    let manifest = std::fs::read(folder.join("manifest.json")).map_err(|e| e.to_string())?;
+    serde_json::from_slice::<serde_json::Value>(&manifest)
+        .map_err(|e| format!("Invalid extension manifest: {e}"))?;
+    app.close_popup(&ext_id);
     install_folder(&app, &folder).await
 }
 
 /// Native folder picker → install the chosen unpacked extension in place.
 #[tauri::command]
-pub async fn install_unpacked_extension(app: AppHandle) -> Result<Option<ExtensionInfo>, String> {
+pub async fn install_unpacked_extension(
+    app: AppHandle,
+    profile: Option<String>,
+) -> Result<Option<ExtensionInfo>, String> {
+    let app = ExtensionHost::new(app, profile)?;
     // rfd blocks; keep it off the async runtime
     let picked = tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
@@ -636,7 +798,11 @@ pub async fn install_unpacked_extension(app: AppHandle) -> Result<Option<Extensi
 }
 
 #[tauri::command]
-pub async fn list_extensions(app: AppHandle) -> Result<Vec<ExtensionInfo>, String> {
+pub async fn list_extensions(
+    app: AppHandle,
+    profile: Option<String>,
+) -> Result<Vec<ExtensionInfo>, String> {
+    let app = ExtensionHost::new(app, profile)?;
     let native = list_extensions_native(&app).await?;
     let reg = load_registry(&app);
     Ok(native
@@ -650,6 +816,8 @@ pub async fn list_extensions(app: AppHandle) -> Result<Vec<ExtensionInfo>, Strin
                     .unwrap_or(name),
                 version: meta.map(|m| m.version.clone()).unwrap_or_default(),
                 popup: meta.and_then(|m| m.popup.clone()),
+                options: meta.and_then(|m| m.options.clone()),
+                side_panel: meta.and_then(|m| m.side_panel.clone()),
                 has_icon: meta.map(|m| m.icon.is_some()).unwrap_or(false),
                 unpacked: meta
                     .map(|m| is_unpacked_folder(&app, &m.folder))
@@ -662,7 +830,12 @@ pub async fn list_extensions(app: AppHandle) -> Result<Vec<ExtensionInfo>, Strin
 }
 
 #[tauri::command]
-pub async fn remove_extension(app: AppHandle, ext_id: String) -> Result<bool, String> {
+pub async fn remove_extension(
+    app: AppHandle,
+    profile: Option<String>,
+    ext_id: String,
+) -> Result<bool, String> {
+    let app = ExtensionHost::new(app, profile)?;
     let name = load_registry(&app)
         .iter()
         .find(|m| m.id == ext_id)
@@ -684,38 +857,55 @@ pub async fn remove_extension(app: AppHandle, ext_id: String) -> Result<bool, St
         return Ok(false);
     }
     mutate_extension_native(&app, &ext_id, ExtAction::Remove).await?;
+    app.close_popup(&ext_id);
     // Drop our unpacked copy only when it lives inside our extensions dir
     // (never delete a user's own load-unpacked source folder)
     let mut reg = load_registry(&app);
     if let Some(meta) = reg.iter().find(|m| m.id == ext_id) {
         if let Ok(dir) = extensions_dir(&app) {
             let folder = PathBuf::from(&meta.folder);
-            if folder.starts_with(&dir) && folder.exists() {
+            if folder.parent() == Some(dir.as_path())
+                && folder
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(is_webstore_id)
+                && folder.is_dir()
+            {
                 let _ = std::fs::remove_dir_all(&folder);
             }
         }
     }
     reg.retain(|m| m.id != ext_id);
     save_registry(&app, &reg);
-    let _ = app.emit("extensions-changed", ());
+    let _ = app.app.emit("extensions-changed", ());
     Ok(true)
 }
 
 #[tauri::command]
 pub async fn set_extension_enabled(
     app: AppHandle,
+    profile: Option<String>,
     ext_id: String,
     enabled: bool,
 ) -> Result<(), String> {
+    let app = ExtensionHost::new(app, profile)?;
     mutate_extension_native(&app, &ext_id, ExtAction::SetEnabled(enabled)).await?;
-    let _ = app.emit("extensions-changed", ());
+    if !enabled {
+        app.close_popup(&ext_id);
+    }
+    let _ = app.app.emit("extensions-changed", ());
     Ok(())
 }
 
 /// Extension icon as a data URL (the UI webview can't reach
 /// chrome-extension:// resources — different webview, different origin).
 #[tauri::command]
-pub async fn get_extension_icon(app: AppHandle, ext_id: String) -> Result<Option<String>, String> {
+pub async fn get_extension_icon(
+    app: AppHandle,
+    profile: Option<String>,
+    ext_id: String,
+) -> Result<Option<String>, String> {
+    let app = ExtensionHost::new(app, profile)?;
     let reg = load_registry(&app);
     let Some(meta) = reg.iter().find(|m| m.id == ext_id) else {
         return Ok(None);
@@ -723,7 +913,22 @@ pub async fn get_extension_icon(app: AppHandle, ext_id: String) -> Result<Option
     let Some(icon_rel) = &meta.icon else {
         return Ok(None);
     };
-    let path = Path::new(&meta.folder).join(icon_rel.trim_start_matches('/'));
+    let Ok(root) = Path::new(&meta.folder).canonicalize() else {
+        return Ok(None);
+    };
+    let Some(relative) = resource_path(&serde_json::json!(icon_rel)) else {
+        return Ok(None);
+    };
+    let Ok(path) = root.join(relative).canonicalize() else {
+        return Ok(None);
+    };
+    if !path.starts_with(&root)
+        || !path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 2_097_152)
+    {
+        return Ok(None);
+    }
     let Ok(bytes) = std::fs::read(&path) else {
         return Ok(None);
     };
@@ -740,8 +945,6 @@ pub async fn get_extension_icon(app: AppHandle, ext_id: String) -> Result<Option
 
 // ── Popup window ──────────────────────────────────────────────────────────────
 
-const POPUP_LABEL: &str = "ext-popup";
-
 pub(crate) fn dismiss_popup_on_outside_click(app: &AppHandle) {
     #[cfg(windows)]
     unsafe {
@@ -752,7 +955,11 @@ pub(crate) fn dismiss_popup_on_outside_click(app: &AppHandle) {
                 WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT},
             },
         };
-        let Some(popup) = app.get_webview_window(POPUP_LABEL) else {
+        let Some(popup) = app
+            .webview_windows()
+            .into_iter()
+            .find_map(|(label, popup)| label.starts_with("ext-popup-").then_some(popup))
+        else {
             return;
         };
         let Ok(hwnd) = popup.hwnd() else {
@@ -775,31 +982,55 @@ pub(crate) fn dismiss_popup_on_outside_click(app: &AppHandle) {
 #[tauri::command]
 pub async fn open_extension_popup(
     app: AppHandle,
+    profile: Option<String>,
     ext_id: String,
     popup: String,
     anchor_x: f64,
     anchor_y: f64,
 ) -> Result<(), String> {
-    let url = format!("chrome-extension://{ext_id}/{popup}")
-        .parse::<url::Url>()
-        .map_err(|e| e.to_string())?;
+    let app = ExtensionHost::new(app, profile)?;
+    let meta = load_registry(&app)
+        .into_iter()
+        .find(|m| m.id == ext_id)
+        .ok_or("Extension is no longer installed")?;
+    if meta.popup.as_deref() != Some(popup.as_str()) {
+        return Err("Extension popup changed. Reload the extension.".into());
+    }
+    let url = format!(
+        "chrome-extension://{ext_id}/{}",
+        popup.trim_start_matches('/')
+    )
+    .parse::<url::Url>()
+    .map_err(|e| e.to_string())?;
 
     // anchor_x/y arrive as logical (CSS) px within the chrome webview's own
     // viewport — the main window is undecorated, so its outer position is
     // effectively the client-area origin they're measured from.
+    let popup_label = app.popup_label;
+    let data = app.data;
+    let app = app.app;
     let main = app.get_window("main").ok_or("no main window")?;
     let scale = main.scale_factor().map_err(|e| e.to_string())?;
     let main_pos = main
         .outer_position()
         .map_err(|e| e.to_string())?
         .to_logical::<f64>(scale);
-    let x = main_pos.x + anchor_x;
-    let y = main_pos.y + anchor_y;
-    let (w, h) = (360.0_f64, 480.0_f64);
+    let size = main
+        .inner_size()
+        .map_err(|e| e.to_string())?
+        .to_logical::<f64>(scale);
+    let (w, h) = (360.0_f64.min(size.width), 480.0_f64.min(size.height));
+    let x = main_pos.x + anchor_x.clamp(0.0, (size.width - w).max(0.0));
+    let y = main_pos.y + anchor_y.clamp(0.0, (size.height - h).max(0.0));
 
     // Re-clicking a pin (or a different one) reuses the same window.
-    if let Some(existing) = app.get_webview_window(POPUP_LABEL) {
-        let _ = existing.navigate(url);
+    for (label, old) in app.webview_windows() {
+        if label.starts_with("ext-popup-") && label != popup_label {
+            let _ = old.close();
+        }
+    }
+    if let Some(existing) = app.get_webview_window(&popup_label) {
+        existing.navigate(url).map_err(|e| e.to_string())?;
         let _ = existing.set_position(tauri::LogicalPosition::new(x, y));
         let _ = existing.show();
         let _ = existing.set_focus();
@@ -813,7 +1044,12 @@ pub async fn open_extension_popup(
     let app_open = app.clone();
     let app_nav = app.clone();
     let app_dl = app.clone();
-    let win = tauri::WebviewWindowBuilder::new(&app, POPUP_LABEL, WebviewUrl::External(url))
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(&app, &popup_label, WebviewUrl::External(url));
+    if let Some(data) = data {
+        builder = builder.data_directory(data);
+    }
+    let win = builder
         .title("")
         .inner_size(w, h)
         .position(x, y)
@@ -829,7 +1065,10 @@ pub async fn open_extension_popup(
         // main window, then let the popup dismiss on its own blur.
         .on_new_window(move |url, _features| {
             let u = url.to_string();
-            if u.starts_with("http://") || u.starts_with("https://") {
+            if u.starts_with("http://")
+                || u.starts_with("https://")
+                || u.starts_with("chrome-extension://")
+            {
                 let _ = app_open.emit("open-url", serde_json::json!({ "url": u }));
                 return tauri::webview::NewWindowResponse::Deny;
             }
@@ -843,8 +1082,9 @@ pub async fn open_extension_popup(
             if u.starts_with("http://") || u.starts_with("https://") {
                 let _ = app_nav.emit("open-url", serde_json::json!({ "url": u }));
                 let a = app_nav.clone();
+                let label = popup_label.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Some(p) = a.get_webview_window(POPUP_LABEL) {
+                    if let Some(p) = a.get_webview_window(&label) {
                         let _ = p.close();
                     }
                 });
@@ -911,4 +1151,47 @@ pub async fn open_extension_popup(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolves_action_options_and_icon_paths() {
+        let ui = manifest_ui(&json!({
+            "action": {"default_popup": "/ui/action.html?popup", "default_icon":{"16":"small.png","32":"action.png"}},
+            "icons":{"128":"big.png"}, "options_ui":{"page":"settings.html"},
+            "side_panel":{"default_path":"panel/index.html"}
+        }));
+        assert_eq!(ui.popup.as_deref(), Some("ui/action.html?popup"));
+        assert_eq!(ui.options.as_deref(), Some("settings.html"));
+        assert_eq!(ui.side_panel.as_deref(), Some("panel/index.html"));
+        assert_eq!(ui.icon.as_deref(), Some("action.png"));
+        let legacy = manifest_ui(
+            &json!({"page_action":{"default_popup":"action.html"},"options_page":"settings.html"}),
+        );
+        assert_eq!(legacy.popup.as_deref(), Some("action.html"));
+        assert_eq!(legacy.options.as_deref(), Some("settings.html"));
+    }
+    #[test]
+    fn refuses_non_extension_paths_and_loads_old_registry() {
+        for path in [
+            "https://example.org/",
+            "//example.org/",
+            "../path",
+            "a/../b",
+            r"C:\a",
+            r"\\share",
+            "",
+        ] {
+            assert!(resource_path(&json!(path)).is_none());
+        }
+        let old: ExtMeta = serde_json::from_value(
+            json!({"id":"test", "name":"sample","version":"1","folder":"sample"}),
+        )
+        .unwrap();
+        assert_eq!(old.ui_version, 0);
+    }
 }

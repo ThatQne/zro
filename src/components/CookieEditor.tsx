@@ -50,7 +50,7 @@ export default function CookieEditor() {
         <button onClick={load} style={miniBtn}>
           <RefreshCw size={10} style={{ animation: loading ? "spin 0.8s linear infinite" : "none" }} /> Refresh
         </button>
-        <button onClick={() => setAdding((v) => !v)} style={{ ...miniBtn, color: adding ? "#7a9cf5" : "#666" }}>
+        <button onClick={() => setAdding((v) => !v)} style={{ ...miniBtn, color: adding ? "#7a9cf5" : "#a2a8b5" }}>
           <Plus size={10} /> Add
         </button>
       </div>
@@ -58,11 +58,11 @@ export default function CookieEditor() {
       {adding && <AddCookie url={activeUrl} onDone={() => { setAdding(false); load(); }} />}
 
       {err && (
-        <div style={{ fontSize: 9.5, color: "#c96a6a", padding: "4px 0", lineHeight: 1.4 }}>{err}</div>
+        <div style={{ fontSize: 13, color: "#c96a6a", padding: "4px 0", lineHeight: 1.4 }}>{err}</div>
       )}
 
       {!err && cookies.length === 0 && !loading && (
-        <div style={{ fontSize: 9.5, color: "#3a3a3a", padding: "4px 0" }}>
+        <div style={{ fontSize: 13, color: "#a2a8b5", padding: "4px 0" }}>
           No cookies for this page.
         </div>
       )}
@@ -107,17 +107,17 @@ function CookieRow({ cookie: c, open, onToggle, onDelete }: {
       >
         <ChevronRight
           size={10}
-          color="#444"
+          color="#a2a8b5"
           style={{ flexShrink: 0, transform: open ? "rotate(90deg)" : "none", transition: "transform 0.12s" }}
         />
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontSize: 10, color: "#aaa", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <div style={{ fontSize: 13, color: "#aaa", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {c.name}
             {c.httpOnly && <Tag>HTTP</Tag>}
             {c.secure && <Tag>SEC</Tag>}
             {c.session && <Tag>SESSION</Tag>}
           </div>
-          <div style={{ fontSize: 8.5, color: "#3a3a3a", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <div style={{ fontSize: 13, color: "#a2a8b5", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {c.domain}{c.path}
           </div>
         </div>
@@ -126,7 +126,7 @@ function CookieRow({ cookie: c, open, onToggle, onDelete }: {
           title="Delete"
           style={iconBtn}
         >
-          <Trash2 size={11} />
+          <Trash2 size={15} />
         </button>
       </div>
 
@@ -135,7 +135,7 @@ function CookieRow({ cookie: c, open, onToggle, onDelete }: {
         <div style={{ padding: "0 6px 6px 20px" }}>
           <div style={{ position: "relative" }}>
             <pre style={{
-              fontSize: 9.5, color: "#9a9a9a", background: "#080808",
+              fontSize: 13, color: "#9a9a9a", background: "#080808",
               border: "1px solid rgba(255,255,255,0.06)", borderRadius: 5,
               padding: "6px 8px", margin: 0, maxHeight: 120, overflow: "auto",
               whiteSpace: "pre-wrap", wordBreak: "break-all", fontFamily: "ui-monospace, monospace",
@@ -148,7 +148,7 @@ function CookieRow({ cookie: c, open, onToggle, onDelete }: {
               title="Copy name=value"
               style={{
                 position: "absolute", top: 4, right: 4, display: "flex", alignItems: "center", gap: 3,
-                fontSize: 9, padding: "2px 6px", borderRadius: 4, cursor: "pointer",
+                fontSize: 13, padding: "2px 6px", borderRadius: 4, cursor: "pointer",
                 background: "rgba(20,20,20,0.9)", border: "1px solid rgba(255,255,255,0.08)",
                 color: copied ? "#4fb56a" : "#888",
               }}
@@ -157,7 +157,7 @@ function CookieRow({ cookie: c, open, onToggle, onDelete }: {
             </button>
           </div>
           {!c.session && c.expires > 0 && (
-            <div style={{ fontSize: 8.5, color: "#3a3a3a", marginTop: 4 }}>
+            <div style={{ fontSize: 13, color: "#a2a8b5", marginTop: 4 }}>
               Expires {new Date(c.expires * 1000).toLocaleString()}
             </div>
           )}
@@ -192,7 +192,7 @@ function AddCookie({ url, onDone }: { url: string; onDone: () => void }) {
 function Tag({ children }: { children: React.ReactNode }) {
   return (
     <span style={{
-      fontSize: 7.5, color: "#555", border: "1px solid rgba(255,255,255,0.08)",
+      fontSize: 7.5, color: "#a2a8b5", border: "1px solid rgba(255,255,255,0.08)",
       borderRadius: 3, padding: "0 3px", marginLeft: 4, verticalAlign: "middle",
     }}>
       {children}
@@ -201,8 +201,8 @@ function Tag({ children }: { children: React.ReactNode }) {
 }
 
 const miniBtn: React.CSSProperties = {
-  display: "flex", alignItems: "center", gap: 4, fontSize: 9.5, padding: "4px 7px",
-  borderRadius: 4, cursor: "pointer", color: "#666",
+  display: "flex", alignItems: "center", gap: 4, fontSize: 13, padding: "4px 7px",
+  borderRadius: 4, cursor: "pointer", color: "#a2a8b5",
   border: "1px solid rgba(255,255,255,0.07)", background: "rgba(255,255,255,0.03)",
 };
 
@@ -212,6 +212,6 @@ const iconBtn: React.CSSProperties = {
 };
 
 const addInput: React.CSSProperties = {
-  fontSize: 10, color: "#aaa", background: "rgba(255,255,255,0.04)",
+  fontSize: 13, color: "#aaa", background: "rgba(255,255,255,0.04)",
   border: "1px solid rgba(255,255,255,0.07)", borderRadius: 4, padding: "4px 6px",
 };

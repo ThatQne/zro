@@ -1,15 +1,21 @@
 import { create } from "zustand";
-import { persist, createJSONStorage } from "zustand/middleware";
+import { persist } from "zustand/middleware";
 import { tauriStorage } from "./tauriStorage";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { v4 as uuidv4 } from "uuid";
 import { createResourceScheduler, planResources } from "./resourceScheduler";
 import { MemoryPressure, memoryPressure, recordReuse, smoothLoadCost } from "./resourceAlgorithms";
+import { inProfile, sidebarTabOrder } from "./sidebarTabs";
+export { inProfile } from "./sidebarTabs";
 const LEGACY_NEW_TAB_URL = "about:blank#zro-newtab";
 export const NEW_TAB_URL = "zro://newtab";
 
+export const RENDERER_LAB = typeof location !== "undefined" && location.hash === "#renderer-lab";
+export const READER_HOME = "zro://reader";
+
 export interface Tab {
+  reader?: { urls: string[]; index: number; revision: number };
   id: string;
   url: string;
   title: string;
@@ -20,6 +26,7 @@ export interface Tab {
   incognito?: boolean;
   /** Page is currently playing audio */
   audible?: boolean;
+  mediaPlaying?: boolean;
   /** Page played audio/video at some point this session. Freeze (TrySuspend)
    *  keeps playback position + paused state; hibernation destroys them — so
    *  media tabs only ever freeze, never hibernate. */
@@ -30,6 +37,8 @@ export interface Tab {
   profileId?: string;
   /** Queued background URL; no renderer exists until admitted or clicked. */
   pendingLoad?: boolean;
+  /** Loaded in the background but not yet visited. */
+  speculative?: boolean;
   /** Native snapshot could not safely preserve this document. */
   sleepProtected?: boolean;
   reuseScore?: number;
@@ -97,6 +106,7 @@ export interface Settings {
   /** Destroy renderers of background tabs idle this long (minutes, 0 = off) */
   hibernateAfterMin: number;
   /** Target for eligible awake background tabs, not a hard RAM/process cap. */
+  compactTabs?: boolean;
   liveTabLimit: number;
   /** Concurrent background page loads; 0 keeps new links unloaded until clicked. */
   backgroundLoadLimit: number;
@@ -123,7 +133,7 @@ export interface Settings {
 
 /** Every toolbar tool that can be pinned/overflowed (settings excluded — it's
  *  always pinned). Order here is the render order in the bar. */
-export const TOOL_KEYS = ["shield", "incognito", "memory", "history", "downloads", "stats", "ai"] as const;
+export const TOOL_KEYS = ["shield", "incognito", "history", "downloads", "stats", "ai"] as const;
 
 const DEFAULT_SETTINGS: Settings = {
   searchEngine: "google",
@@ -138,6 +148,7 @@ const DEFAULT_SETTINGS: Settings = {
   profiles: [{ id: "default", name: "Default", color: "#4f80f5" }],
   activeProfileId: "default",
   hibernateAfterMin: 10,
+  compactTabs: RENDERER_LAB,
   liveTabLimit: 3,
   backgroundLoadLimit: 2,
   customChromeCss: "",
@@ -149,7 +160,7 @@ const DEFAULT_SETTINGS: Settings = {
   shieldsHttps: true,
   shieldsStrip: true,
   // Default: all pinned (no change from before) — users curate down from here.
-  pinnedTools: ["shield", "incognito", "memory", "history", "downloads", "stats", "ai"],
+  pinnedTools: ["shield", "incognito", "history", "downloads", "stats", "ai"],
 };
 
 /** Small non-cryptographic hash so the passcode isn't stored in plaintext.
@@ -242,12 +253,6 @@ function queueNative(run: () => Promise<void>): Promise<void> {
   return next;
 }
 
-/** Profiles are separate browsers — tabs AND folders are visible only inside
- *  their own profile's space. */
-export function inProfile(x: { profileId?: string }, profileId: string): boolean {
-  return (x.profileId ?? "default") === profileId;
-}
-
 /** Folder the active tab lives in — a new tab opened while you're inside a
  *  folder (Ctrl+T, the + button, or a link/popup) inherits it. undefined when
  *  the active tab is loose or there is none. */
@@ -275,13 +280,13 @@ interface BrowserStore {
   createTab: (
     url?: string,
     folderId?: string,
-    opts?: { focusUrl?: boolean; background?: boolean; duplicateFrom?: string }
+    opts?: { reader?: boolean; focusUrl?: boolean; background?: boolean; duplicateFrom?: string }
   ) => Promise<void>;
   closeTab: (id: string) => Promise<void>;
   closeTabs: (ids: string[]) => Promise<void>;
   closeOtherTabs: (keepIds: string[]) => Promise<void>;
   reopenClosedTab: () => Promise<void>;
-  switchTab: (id: string) => Promise<void>;
+  switchTab: (id: string, revealFolder?: boolean) => Promise<void>;
   cycleTab: (dir: 1 | -1) => Promise<void>;
   switchToIndex: (n: number) => Promise<void>;
   navigate: (url: string) => Promise<void>;
@@ -376,6 +381,16 @@ function refreshMeta(id: string) {
     });
 }
 
+function readerHistory(state:BrowserStore, dir:number) {
+  const t = state.tabs.find(t => t.id === state.activeTabId);
+  if (!t?.reader) return false;
+  const index = t.reader.index + dir;
+  if (index >= 0 && index < t.reader.urls.length)
+    state.updateTab(t.id,{url:t.reader.urls[index],isLoading:true,
+      reader:{...t.reader,index,revision:dir ? 0 : t.reader.revision+1}});
+  return true;
+}
+
 export const useBrowserStore = create<BrowserStore>()(
   persist(
     (set, get) => ({
@@ -397,7 +412,8 @@ export const useBrowserStore = create<BrowserStore>()(
         // Blank new tab (Ctrl+T / + button) → focus the URL bar so the user
         // can type immediately. Link/popup opens keep focus on the page.
         const focusUrl = opts?.focusUrl ?? url === undefined;
-        const target = url ?? NEW_TAB_URL;
+        const reader = RENDERER_LAB && !!opts?.reader && !get().isIncognito;
+        const target = url ?? (reader ? READER_HOME : NEW_TAB_URL);
         const id = `tab-${uuidv4()}`;
         const normalized = normalizeUrl(target, get().settings.searchEngine);
         const profileId = get().settings.activeProfileId;
@@ -410,9 +426,10 @@ export const useBrowserStore = create<BrowserStore>()(
             // Outgoing active tab's idle clock starts now
             ...s.tabs.map((t) => (!background && t.id === s.activeTabId ? { ...t, lastActiveAt: Date.now() } : t)),
             {
-              id, url: normalized, title: "New Tab", favicon: faviconFor(normalized),
+              id, url: normalized, title: reader ? "Rust reader" : "New Tab", favicon: reader ? undefined : faviconFor(normalized),
+              reader: reader ? { urls:[normalized], index:0, revision:0 } : undefined,
               folderId, isLoading: false, incognito: s.isIncognito || undefined,
-              pendingLoad: background, hibernated: true,
+              pendingLoad: background && !reader, hibernated: !reader,
               profileId: profileId !== "default" ? profileId : undefined,
               lastActiveAt: Date.now(),
             },
@@ -437,6 +454,7 @@ export const useBrowserStore = create<BrowserStore>()(
         const closing = new Set(ids);
         const closedEntries: ClosedTab[] = s.tabs
           .filter((t) => closing.has(t.id))
+          .filter((t) => !t.incognito)
           .map((t) => ({ url: t.url, folderId: t.folderId }));
         const remaining = s.tabs.filter((t) => !closing.has(t.id));
 
@@ -500,17 +518,21 @@ export const useBrowserStore = create<BrowserStore>()(
         await createTab(last.url, last.folderId);
       },
 
-      switchTab: async (id) => {
+      switchTab: async (id, revealFolder = false) => {
         const tab = get().tabs.find((t) => t.id === id);
         if (!tab) return;
         set((s) => ({
           activeTabId: id,
           selectedTabIds: [],
+          ...(revealFolder && tab.folderId && !tab.incognito ? {
+            folders: s.folders.map((f) => f.id === tab.folderId && !f.isOpen && inProfile(f, s.settings.activeProfileId)
+              ? { ...f, isOpen: true } : f),
+          } : {}),
           tabs: s.tabs.map((t) =>
             // Stamp both sides: the incoming tab (wakes + thaws) and the
             // outgoing one (its idle clock starts NOW, going to background)
             t.id === id
-              ? { ...t, lastActiveAt: Date.now(), pendingLoad: false,
+              ? { ...t, lastActiveAt: Date.now(), pendingLoad: false, speculative: false,
                   ...(s.activeTabId !== id || !t.reuseScore ? recordReuse(t, Date.now()) : {}) }
               : t.id === s.activeTabId
               ? { ...t, lastActiveAt: Date.now() }
@@ -521,8 +543,14 @@ export const useBrowserStore = create<BrowserStore>()(
           // A newer click/key press won while this request waited in line.
           if (get().activeTabId !== id) return;
           try {
-            const exists = await invoke<boolean>("switch_browser_tab", { id });
-            if (exists && get().activeTabId === id) {
+            if (tab.reader && RENDERER_LAB) {
+              await invoke("show_rust_tab", {id});
+              return;
+            }
+            // Skip a round-trip on known cold tabs. Native creation is
+            // idempotent and rechecks existence under the creation gate.
+            const exists = !tab.hibernated && await invoke<boolean>("switch_browser_tab", { id });
+            if (exists && tab.suspended && get().activeTabId === id) {
               get().updateTab(id, { hibernated: false, suspended: false });
             }
             if (!exists && get().activeTabId === id) {
@@ -534,6 +562,7 @@ export const useBrowserStore = create<BrowserStore>()(
                 profile: tab.profileId && tab.profileId !== "default" ? tab.profileId : null,
               });
               if (!get().tabs.some(t => t.id === id)) await invoke("close_browser_tab", { id });
+              else if (tab.profileId) window.dispatchEvent(new CustomEvent("zro:profile-ready", {detail:tab.profileId}));
             }
           } catch (err) {
             get().updateTab(id, { isLoading: false });
@@ -544,22 +573,22 @@ export const useBrowserStore = create<BrowserStore>()(
       },
 
       cycleTab: async (dir) => {
-        const { tabs, activeTabId, switchTab, isIncognito, settings } = get();
-        // Cycle within the current tab space only (profile + mode)
-        const pool = tabs.filter((t) => !!t.incognito === isIncognito && inProfile(t, settings.activeProfileId));
-        if (pool.length < 2) return;
+        const { tabs, folders, activeTabId, switchTab, isIncognito, settings } = get();
+        const pool = sidebarTabOrder(tabs, folders, settings.activeProfileId, isIncognito);
+        if (pool.length === 0) return;
         const idx = pool.findIndex((t) => t.id === activeTabId);
-        const next = pool[(idx + dir + pool.length) % pool.length];
-        if (next) await switchTab(next.id);
+        const next = idx === -1 ? pool[dir === 1 ? 0 : pool.length - 1]
+          : pool[(idx + dir + pool.length) % pool.length];
+        if (next.id !== activeTabId) await switchTab(next.id, true);
       },
 
       switchToIndex: async (n) => {
-        const { tabs, switchTab, isIncognito, settings } = get();
-        const pool = tabs.filter((t) => !!t.incognito === isIncognito && inProfile(t, settings.activeProfileId));
+        const { tabs, folders, switchTab, isIncognito, settings } = get();
+        const pool = sidebarTabOrder(tabs, folders, settings.activeProfileId, isIncognito);
         if (pool.length === 0) return;
         // Chrome convention: 9 = last tab
         const tab = n >= 9 ? pool[pool.length - 1] : pool[n - 1];
-        if (tab) await switchTab(tab.id);
+        if (tab) await switchTab(tab.id, true);
       },
 
       navigate: async (url) => {
@@ -569,6 +598,16 @@ export const useBrowserStore = create<BrowserStore>()(
           return;
         }
         const normalized = normalizeUrl(url, settings.searchEngine);
+        const reader = get().tabs.find(t => t.id === activeTabId)?.reader;
+        if (reader) {
+          if (!normalized.startsWith("https://") && normalized !== READER_HOME) {
+            await get().createTab(normalized); return;
+          }
+          const urls = [...reader.urls.slice(0,reader.index+1), normalized].slice(-60);
+          get().updateTab(activeTabId,{url:normalized,title:"Rust reader",isLoading:true,
+            reader:{urls,index:urls.length-1,revision:0}});
+          return;
+        }
         set((s) => ({
           tabs: s.tabs.map((t) =>
             t.id === activeTabId
@@ -643,14 +682,17 @@ export const useBrowserStore = create<BrowserStore>()(
         }),
 
       goBack: async () => {
+        if (readerHistory(get(),-1)) return;
         try { await invoke("go_back"); } catch (err) { logErr("go_back", err); }
       },
 
       goForward: async () => {
+        if (readerHistory(get(),1)) return;
         try { await invoke("go_forward"); } catch (err) { logErr("go_forward", err); }
       },
 
       reload: async () => {
+        if (readerHistory(get(),0)) return;
         const { activeTabId } = get();
         if (!activeTabId) return;
         set((s) => ({
@@ -723,7 +765,7 @@ export const useBrowserStore = create<BrowserStore>()(
       toggleIncognito: () => {
         const next = !get().isIncognito;
         set({ isIncognito: next, selectedTabIds: [] });
-        const pool = get().tabs.filter((t) => !!t.incognito === next);
+        const pool = get().tabs.filter((t) => !!t.incognito === next && inProfile(t, get().settings.activeProfileId));
         if (pool.length > 0) {
           const active = get().activeTabId;
           if (!pool.some((t) => t.id === active)) {
@@ -782,7 +824,6 @@ export const useBrowserStore = create<BrowserStore>()(
             .filter((h) => !(h.url === entry.url && h.visitedAt > cutoff));
           return { history: [entry, ...recent, ...s.history.slice(50)].slice(0, 5000) };
         });
-        // Browsing history is not Memory. Only explicit saves create nodes.
       },
       removeHistory: (visitedAt, url) =>
         set((s) => ({
@@ -815,7 +856,7 @@ export const useBrowserStore = create<BrowserStore>()(
         });
 
         const unsubLoading = await listen<{ id: string }>("page-loading", (e) => {
-          get().updateTab(e.payload.id, { isLoading: true, sleepProtected: false });
+          get().updateTab(e.payload.id, { isLoading: true, sleepProtected: false, mediaPlaying: false });
         });
         const unsubFailed = await listen<{ id: string }>("page-load-failed", e => {
           get().updateTab(e.payload.id, { isLoading: false });
@@ -827,6 +868,9 @@ export const useBrowserStore = create<BrowserStore>()(
           }
         });
 
+        const unsubMedia = await listen<{ id: string; playing: boolean }>("page-media", ({payload}) => {
+          get().updateTab(payload.id, { mediaPlaying: payload.playing });
+        });
         // Audio state (speaker button / muted indicator)
         const unsubAudio = await listen<{ id: string; audible: boolean; muted: boolean }>(
           "page-audio",
@@ -853,13 +897,19 @@ export const useBrowserStore = create<BrowserStore>()(
 
         const unsubTitle = await listen<{ id: string; title: string }>("page-title", (e) => {
           const { id, title } = e.payload;
-          if (!title) return;
-          get().updateTab(id, { title });
-          // Keep the freshest title on the newest history entry for this URL
           const tab = get().tabs.find((t) => t.id === id);
-          if (tab?.url && !tab.incognito) {
-            get().addHistory({ url: tab.url, title, visitedAt: Date.now() });
-          }
+          if (!title || !tab || tab.title === title) return;
+          // A changing title (unread counts, playback) is not a new visit.
+          // Never repopulate a cleared history or move an old visit to today.
+          set((s) => {
+            const tabs = s.tabs.map(t => t.id === id ? { ...t, title } : t);
+            if (tab.incognito) return { tabs };
+            const index = s.history.findIndex(h => h.url === tab.url);
+            if (index < 0 || s.history[index].title === title) return { tabs };
+            const history = s.history.slice();
+            history[index] = { ...history[index], title };
+            return { tabs, history };
+          });
         });
 
         return () => {
@@ -868,6 +918,7 @@ export const useBrowserStore = create<BrowserStore>()(
           unsubFailed();
           unsubNewTabError();
           unsubAudio();
+          unsubMedia();
           unsubNav();
           unsubTitle();
         };
@@ -878,13 +929,12 @@ export const useBrowserStore = create<BrowserStore>()(
       // Durable file-backed storage (not raw localStorage): a WebView2 leveldb
       // rebuild used to wipe every tab + all history with no restore. See
       // tauriStorage. Async — App boot waits for onFinishHydration.
-      storage: createJSONStorage(() => tauriStorage("zro-store")),
-      partialize: (s) => ({
+      storage: tauriStorage<BrowserStore>("zro-store", (s) => ({
         // Tabs persist across restarts; webviews are recreated lazily on
         // first activation. Incognito tabs die with the session.
         tabs: s.tabs.filter((t) => !t.incognito).map((t) => ({
-          ...t, isLoading: false, audible: false, muted: false, hadMedia: false,
-          hibernated: false, suspended: false, pendingLoad: false, sleepProtected: false, lastActiveAt: undefined,
+          ...t, isLoading: false, audible: false, mediaPlaying: false, muted: false, hadMedia: false,
+          hibernated: false, suspended: false, pendingLoad: false, speculative: false, sleepProtected: false, lastActiveAt: undefined,
           reuseScore: undefined, reuseUpdatedAt: undefined, loadCostMs: undefined,
         })),
         activeTabId: s.activeTabId,
@@ -892,7 +942,7 @@ export const useBrowserStore = create<BrowserStore>()(
         folders: s.folders,
         closedTabs: s.closedTabs,
         settings: s.settings,
-      }),
+      })),
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<BrowserStore>;
         return {
@@ -903,7 +953,7 @@ export const useBrowserStore = create<BrowserStore>()(
           tabs: (p.tabs ?? []).map((t) => ({
             ...t,
             url: t.url === LEGACY_NEW_TAB_URL ? NEW_TAB_URL : t.url,
-            hibernated: true,
+            hibernated: !t.reader,
           })),
           closedTabs: (p.closedTabs ?? []).map((t) => ({
             ...t,
@@ -928,9 +978,13 @@ export const useBrowserStore = create<BrowserStore>()(
 // One event-driven owner for automatic background loading and tab sleep.
 // Foreground switches share the native queue to prevent teardown/activation
 // races. The native minimize watchdog still handles the hidden-window case.
+const labCheck = RENDERER_LAB && location.search === "?check=1";
+// The isolated hidden test window would normally pause all background work.
+// Run the same policy with visibility held constant for both configurations.
+if (labCheck) Object.defineProperty(window, "__zroLabStore", {value:useBrowserStore});
 const resourceScheduler = createResourceScheduler({
   state: useBrowserStore.getState,
-  visible: () => !document.hidden,
+  visible: () => labCheck || !document.hidden,
   now: Date.now,
   setTimer: (fn, ms) => setTimeout(fn, ms),
   clearTimer: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
@@ -944,12 +998,11 @@ const resourceScheduler = createResourceScheduler({
   run: action => queueNative(async () => {
     const s = useBrowserStore.getState();
     const tab = s.tabs.find(t => t.id === action.id);
-    if (!tab || tab.id === s.activeTabId || document.hidden) return;
-    const current = planResources(s, Date.now(), new Map(s.tabs
-      .filter(t => t.id !== action.id).map(t => [t.id, Infinity]))).action;
+    if (!tab || tab.id === s.activeTabId || (!labCheck && document.hidden)) return;
+    const current = planResources(s, Date.now(), undefined, action.id).action;
     if (current?.id !== action.id || current.kind !== action.kind) return;
     if (action.kind === "load") {
-      s.updateTab(tab.id, { pendingLoad: false, hibernated: false, isLoading: true });
+      s.updateTab(tab.id, { pendingLoad: false, speculative: true, hibernated: false, isLoading: true });
       try {
         await invoke("create_browser_tab", { id: tab.id, url: tab.url,
           profile: tab.profileId ?? null, background: true });
@@ -957,7 +1010,7 @@ const resourceScheduler = createResourceScheduler({
           await invoke("close_browser_tab", { id: tab.id });
         }
       } catch (err) {
-        s.updateTab(tab.id, { hibernated: true, isLoading: false });
+        s.updateTab(tab.id, { hibernated: true, speculative: false, isLoading: false });
         logErr("background load", err);
         throw err;
       }
@@ -967,7 +1020,7 @@ const resourceScheduler = createResourceScheduler({
       const latest = useBrowserStore.getState();
       const t = latest.tabs.find(t => t.id === tab.id);
       return t && latest.activeTabId !== tab.id && t.lastActiveAt === tab.lastActiveAt &&
-        t.url === tab.url && !t.isLoading;
+        t.url === tab.url && !t.isLoading && !t.mediaPlaying && !t.audible;
     };
     try {
       await invoke(action.kind === "freeze" ? "suspend_tab" : "hibernate_tab", { id: tab.id });
@@ -981,19 +1034,25 @@ const resourceScheduler = createResourceScheduler({
     }
   }),
 });
-const unsubscribeResources = useBrowserStore.subscribe(resourceScheduler.notify);
+const unsubscribeResources = useBrowserStore.subscribe((s, prev) => {
+  if (s.tabs !== prev.tabs || s.activeTabId !== prev.activeTabId ||
+      s.settings !== prev.settings || s.memoryPressure !== prev.memoryPressure) resourceScheduler.notify();
+});
 let lastBudget: string | undefined;
 let budgetQueue = Promise.resolve();
 function syncBackgroundBudget() {
   const s = useBrowserStore.getState();
-  const allowed = !document.hidden && s.memoryPressure === "normal" && !s.tabs.some(t => t.isLoading);
-  const release = document.hidden || s.memoryPressure !== "normal";
+  const compact = !!s.settings.compactTabs;
+  const allowed = !compact && !labCheck && !document.hidden && s.memoryPressure === "normal" && !s.tabs.some(t => t.isLoading);
+  const release = compact || document.hidden || s.memoryPressure !== "normal";
   const key = `${allowed}/${release}`;
   if (lastBudget === key) return;
   lastBudget = key;
   budgetQueue = budgetQueue.then(() => invoke<void>("set_background_budget", { allowed, release })).catch(() => { lastBudget = undefined; });
 }
-const unsubscribeBudget = useBrowserStore.subscribe(syncBackgroundBudget);
+const unsubscribeBudget = useBrowserStore.subscribe((s,prev) => {
+  if (s.tabs !== prev.tabs || s.memoryPressure !== prev.memoryPressure || s.settings.compactTabs !== prev.settings.compactTabs) syncBackgroundBudget();
+});
 document.addEventListener("visibilitychange", syncBackgroundBudget);
 syncBackgroundBudget();
 document.addEventListener("visibilitychange", resourceScheduler.notify);

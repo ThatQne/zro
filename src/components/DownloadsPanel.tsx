@@ -1,18 +1,8 @@
 import { useEffect, useState } from "react";
-import { motion } from "framer-motion";
-import { X, Download, FolderOpen, FileCheck2, FileX2, Trash2, ExternalLink, Puzzle, Check, Pause, Play, XCircle, ListX } from "lucide-react";
+import { Download, List, FolderOpen, FileCheck2, FileX2, Trash2, ExternalLink, Pause, Play, X, RefreshCw } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { useDownloadsStore, DownloadItem, refreshDownloads } from "../store/downloads";
-import { useBrowserStore } from "../store/tabs";
-import { useExtStore } from "../store/extensions";
-
-interface Props {
-  onClose: () => void;
-}
-
-function timeLabel(ts: number): string {
-  return new Date(ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-}
+import { Panel, Empty, Filter } from "./Panel";
 
 function fmtBytes(n: number): string {
   if (!n || n < 0) return "0 B";
@@ -34,271 +24,81 @@ function fmtEta(secs: number): string {
   return `${h}h ${String(m).padStart(2, "0")}m left`;
 }
 
-/** Extension id when the URL is a Chrome Web Store detail page. */
-function webstoreExtId(url: string | undefined): string | null {
-  if (!url) return null;
-  const m = url.match(
-    /(?:chromewebstore\.google\.com|chrome\.google\.com\/webstore)\/detail\/(?:[^/]+\/)?([a-p]{32})/
-  );
-  return m ? m[1] : null;
-}
-
-export default function DownloadsPanel({ onClose }: Props) {
-  const { items, markSeen, clearFinished, clearAll } = useDownloadsStore();
-  const { tabs, activeTabId } = useBrowserStore();
-  const { autoInstall, autoErrors, items: exts } = useExtStore();
-  const extId = webstoreExtId(tabs.find((t) => t.id === activeTabId)?.url);
-  const alreadyInstalled = !!extId && exts.some((e) => e.id === extId);
-  const extError = extId ? autoErrors[extId] : undefined;
-
-  useEffect(() => { markSeen(); }, [items.length, markSeen]);
-  useEffect(() => { refreshDownloads(); }, []);
-  // No button — a Web Store detail page installs itself automatically.
-  useEffect(() => { if (extId) autoInstall(extId); }, [extId, autoInstall]);
-
-  const hasFinished = items.some((i) => i.state !== "active");
-
-  return (
-    <motion.div
-      // Opacity-only — see AiPanel: an x-slide desyncs the region-hole
-      // overlay measurement from the panel's actual on-screen position.
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.15 }}
-      style={{
-        width: 290,
-        flexShrink: 0,
-        background: "#0f0f0f",
-        borderLeft: "1px solid rgba(255,255,255,0.1)",
-        boxShadow: "inset 16px 0 28px -20px rgba(0,0,0,0.8)",
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-      }}
-    >
-      {/* Header */}
-      <div style={{
-        display: "flex", alignItems: "center", justifyContent: "space-between",
-        padding: "10px 12px 9px",
-        borderBottom: "1px solid rgba(255,255,255,0.05)",
-        flexShrink: 0,
-      }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <Download size={13} color="#4f80f5" />
-          <span style={{ fontSize: 11, color: "#555", letterSpacing: "0.1em", textTransform: "uppercase" }}>
-            Downloads
-          </span>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {hasFinished && (
-            <button
-              onClick={clearFinished}
-              title="Clear finished"
-              style={{ background: "none", border: "none", cursor: "pointer", color: "#444", display: "flex" }}
-            >
-              <Trash2 size={12} />
-            </button>
-          )}
-          {items.length > 0 && (
-            <button
-              onClick={clearAll}
-              title="Cancel everything and clear the list"
-              style={{ background: "none", border: "none", cursor: "pointer", color: "#444", display: "flex" }}
-            >
-              <ListX size={12} />
-            </button>
-          )}
-          <button
-            onClick={onClose}
-            style={{ background: "none", border: "none", cursor: "pointer", color: "#444", display: "flex" }}
-          >
-            <X size={13} />
-          </button>
-        </div>
-      </div>
-
-      {/* On a Web Store extension page → installs itself automatically (see
-          effect above). Status only, no button. */}
-      {extId && alreadyInstalled && (
-        <div style={{
-          display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
-          margin: "8px 10px 0", padding: "7px 0",
-          background: "rgba(79,181,106,0.1)", border: "1px solid rgba(79,181,106,0.3)",
-          borderRadius: 6, color: "#5aa06a", fontSize: 10.5, flexShrink: 0,
-        }}>
-          <Check size={12} /> Extension installed
-        </div>
-      )}
-      {extId && !alreadyInstalled && !extError && (
-        <div style={{
-          display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
-          margin: "8px 10px 0", padding: "7px 0",
-          background: "rgba(79,128,245,0.1)", border: "1px solid rgba(79,128,245,0.3)",
-          borderRadius: 6, color: "#7a9cf5", fontSize: 10.5, flexShrink: 0,
-        }}>
-          <Puzzle size={12} /> Installing extension…
-        </div>
-      )}
-      {extId && extError && (
-        <div style={{
-          display: "flex", alignItems: "center", gap: 6,
-          margin: "8px 10px 0", padding: "6px 2px",
-          color: "#c96a6a", fontSize: 10, flexShrink: 0,
-        }}>
-          <FileX2 size={11} /> {extError}
-        </div>
-      )}
-
-      {/* Items */}
-      <div style={{ flex: 1, overflowY: "auto", padding: "6px 8px 10px" }}>
-        {items.length === 0 && (
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", paddingTop: 36, gap: 8 }}>
-            <Download size={22} color="#222" />
-            <div style={{ fontSize: 11, color: "#2a2a2a", textAlign: "center", lineHeight: 1.5 }}>
-              No downloads yet
-            </div>
-          </div>
-        )}
-        {items.map((item) => <DownloadRow key={item.id} item={item} />)}
-      </div>
-
-      <style>{`
-        @keyframes zro-dl-pulse { 0%,100%{opacity:0.4} 50%{opacity:1} }
-        @keyframes zro-dl-indet { 0%{margin-left:-35%} 100%{margin-left:100%} }
-      `}</style>
-    </motion.div>
-  );
-}
-
-function DownloadRow({ item }: { item: DownloadItem }) {
-  const deleteFile = useDownloadsStore((s) => s.deleteFile);
-  const control = useDownloadsStore((s) => s.control);
-  const [confirming, setConfirming] = useState(false);
-  const icon =
-    item.state === "active" ? (
-      <Download size={13} color="#4f80f5" style={{ animation: "zro-dl-pulse 1.2s ease-in-out infinite" }} />
-    ) : item.state === "done" ? (
-      <FileCheck2 size={13} color="#4fb56a" />
-    ) : (
-      <FileX2 size={13} color="#d66" />
-    );
-
-  return (
-    <div style={{
-      display: "flex", alignItems: "center", gap: 8,
-      padding: "7px 8px", borderRadius: 7, marginBottom: 3,
-      background: "rgba(255,255,255,0.025)", border: "1px solid rgba(255,255,255,0.05)",
-    }}>
-      <span style={{ flexShrink: 0, display: "flex" }}>{icon}</span>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{
-          fontSize: 11, color: item.state === "failed" ? "#a55" : "#999",
-          whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
-        }}>
-          {item.filename}
-        </div>
-        {item.state === "active" ? (
-          <>
-            <div style={{ fontSize: 9, color: "#6a6a6a", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-              {(() => {
-                const rec = item.received ?? 0, tot = item.total ?? 0;
-                const spd = item.speed ? `${fmtBytes(item.speed)}/s` : "";
-                const eta = item.speed && tot > rec ? fmtEta((tot - rec) / item.speed) : "";
-                // Paused wins over the percentage line — a frozen "43%" with a
-                // live-looking speed reads as still running.
-                if (item.paused) return `paused  ·  ${fmtBytes(rec)}${tot > 0 ? " / " + fmtBytes(tot) : ""}`;
-                if (tot > 0) {
-                  const pct = Math.min(100, Math.round((rec / tot) * 100));
-                  return `${pct}%  ·  ${fmtBytes(rec)} / ${fmtBytes(tot)}${spd ? "  ·  " + spd : ""}${eta ? "  ·  " + eta : ""}`;
-                }
-                return spd ? `${fmtBytes(rec)}  ·  ${spd}` : "downloading…";
-              })()}
-            </div>
-            <div style={{ marginTop: 4, height: 3, borderRadius: 2, background: "#1c1c1c", overflow: "hidden" }}>
-              {item.total && item.total > 0 ? (
-                <div style={{
-                  height: "100%", borderRadius: 2, background: "#4f80f5",
-                  width: `${Math.min(100, ((item.received ?? 0) / item.total) * 100)}%`,
-                  transition: "width .2s linear",
-                }} />
-              ) : (
-                <div style={{
-                  height: "100%", width: "35%", borderRadius: 2, background: "#4f80f5",
-                  animation: "zro-dl-indet 1.1s ease-in-out infinite",
-                }} />
-              )}
-            </div>
-          </>
-        ) : (
-          <div style={{ fontSize: 9, color: item.state === "failed" ? "#a55" : "#3a3a3a", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-            {item.state === "failed" ? item.reason || "failed" : timeLabel(item.started_at)}
-          </div>
-        )}
-      </div>
-      {/* In-flight controls. Before these existed a running download couldn't
-          be paused OR stopped, and "Clear finished" skips active rows — so a
-          download that never settled was stuck in the list permanently. */}
-      {item.state === "active" && (
-        <>
-          <button
-            onClick={() => control(item.id, item.paused ? "resume" : "pause")}
-            title={item.paused ? "Resume" : "Pause"}
-            style={{ flexShrink: 0, display: "flex", background: "none", border: "none", cursor: "pointer", color: "#666", padding: 3 }}
-          >
-            {item.paused ? <Play size={12} /> : <Pause size={12} />}
-          </button>
-          <button
-            onClick={() => control(item.id, "cancel")}
-            title="Cancel download"
-            style={{ flexShrink: 0, display: "flex", background: "none", border: "none", cursor: "pointer", color: "#666", padding: 3 }}
-          >
-            <XCircle size={12} />
-          </button>
-        </>
-      )}
-      {item.state === "done" && (
-        <>
-          <button
-            onClick={() => invoke("open_download", { path: item.path }).catch(() => {})}
-            title="Open file"
-            style={{ background: "none", border: "none", cursor: "pointer", color: "#4a5a7a", display: "flex", padding: 2, flexShrink: 0 }}
-          >
-            <ExternalLink size={12} />
-          </button>
-          <button
-            onClick={() => invoke("reveal_download", { path: item.path }).catch(() => {})}
-            title="Show in folder"
-            style={{ background: "none", border: "none", cursor: "pointer", color: "#4a5a7a", display: "flex", padding: 2, flexShrink: 0 }}
-          >
-            <FolderOpen size={12} />
-          </button>
-        </>
-      )}
-      {/* Delete on any FINISHED row (done or failed). For a completed file the
-          first click arms (deletes from disk); a failed row has no file so it
-          just clears the entry. */}
-      {item.state !== "active" && (
-        <button
-          onClick={() => {
-            if (item.state === "done" && !confirming) {
-              setConfirming(true); setTimeout(() => setConfirming(false), 2500); return;
-            }
-            deleteFile(item.id).catch(() => setConfirming(false));
-          }}
-          title={
-            item.state === "failed"
-              ? "Remove from list"
-              : confirming ? "Click again — deletes the file from disk" : "Delete file from disk"
-          }
-          style={{
-            background: "none", border: "none", cursor: "pointer",
-            color: confirming ? "#d66" : "#4a5a7a", display: "flex", padding: 2, flexShrink: 0,
-          }}
-        >
-          <Trash2 size={12} />
-        </button>
-      )}
+export default function DownloadsPanel({onClose}:{onClose:()=>void}) {
+  const {items,markSeen,unseen,clearFinished,error}=useDownloadsStore();
+  const [filter,setFilter]=useState("");
+  const [view,select]=useState("all");
+  const views = [["all","All downloads",List],["active","In progress",Download],["done","Completed",FileCheck2],["failed","Interrupted",FileX2]] as const;
+  useEffect(()=>{ if (unseen) markSeen(); },[unseen,markSeen]);
+  useEffect(()=>{ void refreshDownloads(); },[]);
+  const q = filter.trim().toLowerCase();
+  const rows=items.filter(i=>(view==="all" || view===i.state) && i.filename.toLowerCase().includes(q));
+  return <Panel title="Downloads" onClose={onClose} icon={Download}
+    heading={views.find(([id])=>id===view)?.[1]}
+    nav={<nav>{views.map(([id,label,Icon])=>
+      <button key={id} aria-pressed={view===id} onClick={()=>select(id)}>
+        <Icon/>{label}<small>{id==="all"?items.length:items.filter(i=>i.state===id).length}</small>
+      </button>)}
+      {items.some(i=>i.state!=="active") && <><hr/><button onClick={clearFinished}><Trash2/>Clear finished from list</button></>}
+    </nav>}
+    tools={<Filter value={filter} set={setFilter} label="Find a download"/>} actions={
+    <button className="zp-icon" onClick={refreshDownloads} title="Refresh transfers"><RefreshCw/></button>}>
+    <div className="zp-scroll">
+      {error && <div role="alert" className="zp-error">{error}</div>}
+      {!rows.length && <Empty icon={Download}>{filter || view !== "all"?"No matching downloads":"No downloads this session"}</Empty>}
+      {(["active","done","failed"] as const).map((state,n)=>{
+        const group=rows.filter(i=>i.state===state);
+        return group.length>0 && <section key={state}>
+          {view==="all" && <div className="zp-caption">{["In progress","Completed","Interrupted"][n]} · {group.length}</div>}
+          {group.map(item=><Row key={item.id} item={item}/>)}
+        </section>;
+      })}
     </div>
-  );
+  </Panel>;
+}
+
+function Row({item:i}:{item:DownloadItem}) {
+  const {remove,control,deleteFile}=useDownloadsStore.getState();
+  const [confirm,ask]=useState(false);
+  const [pending,wait]=useState(false);
+  const active=i.state==="active",done=i.state==="done";
+  const Icon=active?Download:done?FileCheck2:FileX2;
+  const rec=i.received||0,total=i.total||0, pct=total?Math.min(100,Math.floor(rec*100/total)):0;
+  const progress=[i.paused?"Paused":total && rec>=total?"Finalizing…":total?pct+"%":"Receiving",
+    fmtBytes(rec)+(total?" / "+fmtBytes(total):""),
+    !i.paused && i.speed ? fmtBytes(i.speed)+"/s" : "",
+    !i.paused && i.speed && total>rec ? fmtEta((total-rec)/i.speed) : ""].filter(Boolean).join(" · ");
+  async function run(fn:()=>Promise<unknown>) {
+    wait(true);
+    try {await fn();} catch(e) {useDownloadsStore.setState({error:String(e)});}
+    finally {wait(false);}
+  }
+  const open=(cmd:string)=>run(()=>invoke(cmd,{path:i.path}));
+  return <div>
+    <div className="zp-entry">
+      <span className="zp-file"><Icon size={17} color={active?"#9bbcff":done?"#8ad0b0":"#f59d93"}/></span>
+      <div className="zp-grow">
+        <span className="zp-cut" title={i.path}>{i.filename}</span>
+        <small title={i.reason??undefined}>{active?progress:done?
+          [i.total?fmtBytes(i.total):"", new Date(i.started_at).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})].filter(Boolean).join(" · ")
+          :i.reason||"Download interrupted"}</small>
+        {active && <div className={"zp-meter"+(!total&&!i.paused?" busy":"")}><i style={total?{width:pct+"%"}:{}}/></div>}
+      </div>
+      {active ? <>
+        <button className="zp-icon" disabled={pending} title={i.paused?"Resume":"Pause"} onClick={()=>run(()=>control(i.id,i.paused?"resume":"pause"))}>{i.paused?<Play/>:<Pause/>}</button>
+        <button className="zp-icon" disabled={pending} title="Cancel download" onClick={()=>run(()=>control(i.id,"cancel"))}><X/></button>
+      </> : <>
+        {done && <>
+          <button className="zp-icon" title="Open file" onClick={()=>open("open_download")}><ExternalLink/></button>
+          <button className="zp-icon" title="Show in folder" onClick={()=>open("reveal_download")}><FolderOpen/></button>
+          <button className="zp-icon danger" title="Delete file from disk" onClick={()=>ask(!confirm)}><Trash2/></button>
+        </>}
+        <button className="zp-icon" title="Remove from list" onClick={()=>run(()=>remove(i.id))}><X/></button>
+      </>}
+    </div>
+    {confirm && <div className="zp-confirm">Permanently delete {i.filename}?
+      <small>{i.path}</small><div className="zp-line">
+        <button className="zp-btn danger" disabled={pending} onClick={()=>run(()=>deleteFile(i.id))}>Delete file</button>
+        <button className="zp-btn" onClick={()=>ask(false)}>Keep file</button></div></div>}
+  </div>;
 }

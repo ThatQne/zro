@@ -1,0 +1,4 @@
+# Stylo reads this at compile time. Its default 512 KiB worker stacks
+# overflow on complex selectors in unoptimized Servo/Windows builds.
+[env]
+SERVO_STYLE_THREAD_STACK_SIZE_KB = "8192"

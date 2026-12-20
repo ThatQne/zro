@@ -1,0 +1,64 @@
+[package]
+name = "zro-reader"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "zro-reader"
+
+[[bin]]
+name = "zro-lab-check"
+path = "src/smoke.rs"
+required-features = ["lab-smoke"]
+test = false
+bench = false
+
+# Reuse zro's entire desktop shell. Keep the experimental renderer out
+# of the regular desktop release and use the same patched Windows runtime.
+[patch.crates-io]
+wry = { path = "../src-tauri/vendor/wry" }
+tao = { path = "../src-tauri/vendor/tao" }
+
+
+[features]
+lab-smoke = []
+
+[build-dependencies]
+winres = { package = "tauri-winres", version = "0.3" }
+tauri-build = "=2.6.2"
+tauri-plugin = "=2.6.3"
+
+[dependencies]
+dom_query = "=0.27.0"
+flate2 = "1"
+serde_json = "1"
+zro = { path = "../src-tauri" }
+# Keep the runtime on the exact WebView2 ABI and patched wry used by zro.
+tauri = { version = "=2.11.2", features = ["custom-protocol"] }
+tauri-macros = "=2.6.2"
+tauri-utils = "=2.9.3"
+tauri-runtime = "=2.11.2"
+tauri-runtime-wry = "=2.11.2"
+tauri-plugin-updater = "=2.10.1"
+tauri-plugin-single-instance = "=2.4.3"
+tauri-plugin-process = "=2.3.1"
+blitz-paint = { version = "=0.2.1", default-features = false }
+anyrender = "=0.6.2"
+anyrender_vello_cpu = "=0.8.0"
+blitz-html = { version = "=0.2.0", default-features = false }
+blitz-shell = { version = "=0.2.3", default-features = false }
+anyrender_vello = "=0.6.2"
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+blitz-dom = { version = "=0.2.4", default-features = false, features = ["system_fonts"] }
+blitz-traits = { version = "=0.2.0", default-features = false }
+image = { version = "=0.25.6", default-features = false, features = ["png","jpeg","gif","webp"] }
+base64 = "0.22"
+webview2-com = "0.38"
+windows-core = "0.61"
+wry = { path = "../src-tauri/vendor/wry", default-features = false, features = ["os-webview"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "brotli"] }
+
+[profile.release]
+opt-level = 2
+codegen-units = 32
+debug = 0
+strip = true

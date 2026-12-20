@@ -6,6 +6,9 @@ node_modules/
 dist/
 dist-ssr/
 src-tauri/target/
+renderer-lab/target/
+servo-browser/target/
+servo-browser/.deps/
 src-tauri/gen/schemas/
 
 # tauri updater signing key — NEVER commit

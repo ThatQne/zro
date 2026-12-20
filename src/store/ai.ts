@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { persist, createJSONStorage } from "zustand/middleware";
+import { persist } from "zustand/middleware";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { v4 as uuidv4 } from "uuid";
@@ -195,8 +195,7 @@ export const useAiStore = create<AiStore>()(
     }),
     {
       name: "zro-ai-chat",
-      storage: createJSONStorage(() => tauriStorage("zro-ai-chat")),
-      partialize: (s) => ({
+      storage: tauriStorage<AiStore>("zro-ai-chat", (s) => ({
         threads: s.threads
           .map((t) => ({
             ...t,
@@ -205,7 +204,7 @@ export const useAiStore = create<AiStore>()(
           .filter((t) => t.msgs.length > 0)
           .slice(0, 50),
         activeThreadId: s.activeThreadId,
-      }),
+      })),
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<AiStore> & {
           msgs?: AiMsg[];
