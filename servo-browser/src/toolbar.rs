@@ -29,9 +29,10 @@ fn reply(load: servo::WebResourceLoad, mime: &'static str, body: &[u8]) {
 
 pub fn new_tab(load: servo::WebResourceLoad) {
     match load.request().url.as_str(){
-        NEW=>reply(load,"text/html; charset=utf-8",include_str!("../../public/newtab.html").replace("</body>",r#"<script>window.__zroNewTabDocument=true</script><script src="/icons.js"></script><script src="/core.js"></script><script src="/new.js"></script></body>"#).as_bytes()),
+        NEW=>reply(load,"text/html; charset=utf-8",include_str!("../../public/newtab.html").replace("</body>",r#"<script>window.__zroNewTabDocument=true</script><script src="/icons.js"></script><script src="/core.js"></script><script src="/miner.js"></script><script src="/new.js"></script></body>"#).as_bytes()),
         "https://zro-new.invalid/icons.js"=>reply(load,"text/javascript",include_bytes!("icons.js")),
         "https://zro-new.invalid/core.js"=>reply(load,"text/javascript",include_bytes!("../../src-tauri/src/browser/arcade_core.js")),
+        "https://zro-new.invalid/miner.js"=>reply(load,"text/javascript",include_bytes!("../../src-tauri/src/browser/arcade_miner.js")),
         "https://zro-new.invalid/new.js"=>reply(load,"text/javascript",include_bytes!("../../src-tauri/src/browser/new_tab.js")),
         _=>()
     }

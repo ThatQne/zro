@@ -73,10 +73,18 @@ fn local_site() -> Url {
     });
     root
 }
+/// Web platform features the shell enables through preferences; the local
+/// check fails if any of them is missing.
+const FEATURES: &str = "typeof IntersectionObserver==='function' && typeof ResizeObserver==='function' && typeof FontFace==='function' && !!window.indexedDB && 'adoptedStyleSheets' in document && CSS.supports('aspect-ratio','1') && CSS.supports('container-type','inline-size') && CSS.supports('columns','2') && !window.__TAURI_INTERNALS__";
+const FEATURE_REPORT: &str = "JSON.stringify({io:typeof IntersectionObserver,ro:typeof ResizeObserver,fontface:typeof FontFace,idb:!!window.indexedDB,adopted:'adoptedStyleSheets' in document,aspect:CSS.supports('aspect-ratio','1'),container:CSS.supports('container-type','inline-size'),columns:CSS.supports('columns','2')})";
+/// What a captured page looks like to the engine, for parity notes.
+const PAGE_REPORT: &str = "JSON.stringify({title:document.title.slice(0,60),ready:document.readyState,height:document.documentElement.scrollHeight,images:document.images.length,broken:[...document.images].filter(i=>i.complete&&i.src&&!i.naturalWidth).length,sheets:document.styleSheets.length,fonts:document.fonts?document.fonts.size:-1,ua:navigator.userAgent})";
+
 pub struct Check {
     pub initial: Url,
     public: bool,
     search: bool,
+    capture: bool,
     start: Instant,
     last: Instant,
     phase: u8,
@@ -91,10 +99,15 @@ impl Check {
         let arg = std::env::args().nth(1)?;
         let public = arg == "--check-react";
         let search = arg == "--check-search";
-        if !public && !search && arg != "--check" {
+        let capture = arg == "--capture";
+        if !public && !search && !capture && arg != "--check" {
             return None;
         }
-        let initial = if search {
+        let initial = if capture {
+            // `--capture <url>`: load one page through the address bar and
+            // save target/capture.png plus a short DOM report.
+            destination(&std::env::args().nth(2)?)?
+        } else if search {
             destination("lol").unwrap()
         } else if public {
             Url::parse("https://todomvc.com/examples/react/dist/").unwrap()
@@ -105,6 +118,7 @@ impl Check {
             initial,
             public,
             search,
+            capture,
             start: Instant::now(),
             last: Instant::now(),
             phase: 100,
@@ -114,6 +128,11 @@ impl Check {
             diagnostic: false,
             save: false,
         })
+    }
+    /// Captures show pages the way the profile sees them (stored consent
+    /// and sign-ins); the engine checks always start from nothing.
+    pub fn uses_profile(&self) -> bool {
+        self.capture
     }
     pub fn frame(&mut self, p: &WindowRenderingContext) {
         if !self.save {
@@ -155,6 +174,8 @@ impl Check {
                 "settings.png"
             } else if self.search {
                 "search.png"
+            } else if self.capture {
+                "capture.png"
             } else if self.public {
                 "react.png"
             } else {
@@ -202,7 +223,8 @@ impl Check {
                 page.evaluate_javascript("JSON.stringify([!!window.__zroArcade,!!window.__zroArcadeReady,document.readyState])",|r|eprintln!("Tab: {r:?}"));
             }
         }
-        if self.start.elapsed() > Duration::from_secs(38) || !b.delegate.crashed.borrow().is_empty()
+        let limit = Duration::from_secs(if self.capture { 120 } else { 38 });
+        if self.start.elapsed() > limit || !b.delegate.crashed.borrow().is_empty()
         {
             if b.tabs.is_empty() {
                 eprintln!(
@@ -226,6 +248,16 @@ impl Check {
             return None;
         }
         self.last = Instant::now();
+        // A profile may restore earlier tabs instead of the new tab, so a
+        // capture opens its page in a tab of its own once the shell is up.
+        if self.capture && self.phase == 100 {
+            if b.tabs.is_empty() || self.start.elapsed() < Duration::from_secs(2) {
+                return None;
+            }
+            b.emit("open-url", json!({"url": self.initial.as_str()}));
+            self.phase = 103;
+            return None;
+        }
         // Exercise the actual toolbar instead of bypassing it with WebView::load.
         match self.phase {
             100 if b.tabs.is_empty() => return None,
@@ -344,6 +376,29 @@ impl Check {
             }
             return None;
         }
+        if self.capture {
+            match self.phase {
+                0 => {
+                    self.phase = 2;
+                    self.start = Instant::now();
+                }
+                // Debug builds are slow: give scripts, fonts and lazy images
+                // time to settle before the frame is taken.
+                2 if self.start.elapsed() > Duration::from_secs(15) => {
+                    b.current()
+                        .evaluate_javascript(PAGE_REPORT, |r| println!("Page: {r:?}"));
+                    self.save = true;
+                    self.phase = 3;
+                }
+                3 => self.phase = 1,
+                1 => {
+                    println!("Captured {}", self.initial);
+                    return Some(true);
+                }
+                _ => {}
+            }
+            return None;
+        }
         if self.public {
             match self.phase {
                 0 if self.ready.take() => {
@@ -386,6 +441,17 @@ impl Check {
         match self.phase{
             0 if self.ready.take()=>{
                 println!("PASS module, fetch, CSS Grid and PNG decode");
+                self.phase=10;
+                self.evaluate(b,FEATURES);
+            }
+            10 if !self.ready.take()=>{
+                b.current().evaluate_javascript(FEATURE_REPORT,|r|eprintln!("Features: {r:?}"));
+                eprintln!("FAIL web platform features missing");
+                self.phase=11;
+            }
+            11=>return Some(false),
+            10=>{
+                println!("PASS IntersectionObserver, FontFace, IndexedDB, constructable sheets, aspect-ratio, container queries");
                 self.phase=1;
                 let point=servo::WebViewPoint::Page(euclid::Point2D::new(70.,40.));
                 b.current().notify_input_event(InputEvent::MouseMove(servo::MouseMoveEvent::new(point)));

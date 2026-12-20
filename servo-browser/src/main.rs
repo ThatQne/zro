@@ -188,6 +188,57 @@ fn destination(text: &str) -> Option<Url> {
     Some(url)
 }
 
+/// Site data (cookies, storage, HSTS) for the Servo preview lives in its own
+/// profile, apart from production zro, so sign-ins, consent choices and the
+/// frontend's settings (including the search engine) survive restarts.
+/// `--private` and the engine checks use throwaway storage instead.
+/// `ZRO_SERVO_PROFILE` points it elsewhere, for tests.
+fn profile_dir() -> Option<std::path::PathBuf> {
+    let dir = match std::env::var_os("ZRO_SERVO_PROFILE") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("zro-servo")
+            .join("profile"),
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// First command-line argument that is not a `--flag`.
+fn startup_target() -> Option<String> {
+    std::env::args().skip(1).find(|a| !a.starts_with("--"))
+}
+
+/// Web platform features Servo 0.9 ships behind preferences. These are the
+/// ones common sites feature-detect and rely on (lazy loading, web fonts,
+/// constructable stylesheets, IndexedDB, modern CSS layout). APIs that need
+/// embedder UI this shell does not have (notifications, clipboard prompts,
+/// geolocation) stay off.
+fn web_preferences() -> servo::Preferences {
+    servo::Preferences {
+        network_local_directory_listing_enabled: false,
+        network_http_cache_size: 1024,
+        dom_webgl2_enabled: true,
+        dom_adoptedstylesheet_enabled: true,
+        dom_fontface_enabled: true,
+        dom_intersection_observer_enabled: true,
+        dom_indexeddb_enabled: true,
+        dom_composition_event_enabled: true,
+        dom_exec_command_enabled: true,
+        dom_visual_viewport_enabled: true,
+        dom_offscreen_canvas_enabled: true,
+        dom_permissions_enabled: true,
+        dom_storage_manager_api_enabled: true,
+        layout_css_aspect_ratio_enabled: true,
+        layout_css_columns_enabled: true,
+        layout_css_container_queries_enabled: true,
+        layout_css_backdrop_filter_enabled: true,
+        layout_css_font_variations_enabled: true,
+        layout_css_webkit_text_fill_color_enabled: true,
+        ..Default::default()
+    }
+}
+
 impl Browser {
     fn new(el: &ActiveEventLoop, waker: Waker) -> Self {
         let test = checks::Check::from_args();
@@ -215,13 +266,11 @@ impl Browser {
         let surface = Rc::new(parent.offscreen_context(layout.size(&window)));
         let ui_surface = Rc::new(parent.offscreen_context(window.inner_size()));
         let mut opts = servo::Opts::default();
-        opts.temporary_storage = true;
-        let preferences = servo::Preferences {
-            network_local_directory_listing_enabled: false,
-            dom_webgl2_enabled: true,
-            network_http_cache_size: 1024,
-            ..Default::default()
-        };
+        let private = test.as_ref().is_some_and(|t| !t.uses_profile())
+            || std::env::args().any(|a| a == "--private");
+        opts.config_dir = if private { None } else { profile_dir() };
+        opts.temporary_storage = opts.config_dir.is_none();
+        let preferences = web_preferences();
         let servo = ServoBuilder::default()
             .opts(opts)
             .preferences(preferences)
@@ -252,7 +301,7 @@ impl Browser {
         ui.show();
         ui.set_focused(true);
         let startup = if test.is_none() {
-            std::env::args().nth(1).and_then(|s| destination(&s))
+            startup_target().and_then(|s| destination(&s))
         } else {
             None
         };
