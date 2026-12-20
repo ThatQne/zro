@@ -25,7 +25,7 @@ pub(crate) fn navigation_url(app: &AppHandle, url: url::Url) -> Result<url::Url,
 }
 pub(crate) const INIT: &str = concat!(
     "window.__zroNewTabDocument=/^(tauri\\.localhost|localhost|127\\.0\\.0\\.1)$/.test(location.hostname)&&location.pathname==='/newtab.html';\n",
-    include_str!("arcade_core.js"), "\n", include_str!("new_tab.js"), "\n",
+    include_str!("arcade_core.js"), "\n", include_str!("arcade_miner.js"), "\n", include_str!("new_tab.js"), "\n",
     "({url:location.href,ready:window.__zroNewTabDocument===true && window.__zroArcadeReady===true})"
 );
 

@@ -8,7 +8,7 @@ const script = name => readFileSync(resolve(root, 'src-tauri/src/browser', name)
 const output = resolve(root, 'src-tauri/target/arcade-qa');
 const localUrl = 'http://tauri.localhost/newtab.html';
 const flag = "window.__zroNewTabDocument=location.hostname==='tauri.localhost'&&location.pathname==='/newtab.html';\n";
-const init = flag + script('arcade_core.js') + '\n' + script('new_tab.js') +
+const init = flag + script('arcade_core.js') + '\n' + script('arcade_miner.js') + '\n' + script('new_tab.js') +
   '\n({url:location.href,ready:window.__zroNewTabDocument===true && window.__zroArcadeReady===true})';
 const harness = `
   const raf = requestAnimationFrame, cancel = cancelAnimationFrame, timer = setTimeout, clear = clearTimeout;
@@ -40,7 +40,9 @@ const harness = `
     assert.equal(await page.locator('[data-game="ricochet"]').count(), 0);
     assert.equal(await page.locator('[data-game="pool"]').count(), 0);
     assert.equal(await page.locator('[data-game="snake"]').count(), 1);
-    assert.equal(await page.locator('.card-icon svg').count(), 4, 'Cards use SVG icons');
+    assert.equal(await page.locator('.card canvas[data-cover]').count(), 4, 'Cards are full-bleed cover art');
+    assert.equal(await page.locator('.intro').count(), 0, 'No tagline block above the grid');
+    assert.ok(await page.locator('[data-cover="merge"]').evaluate(c => c.width > 0), 'Covers are drawn');
     assert.match(await page.evaluate(() => getComputedStyle(document.documentElement).fontFamily), /Outfit/);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     const work = () => page.evaluate(() => ({ frames: __work.frames.size, timers: __work.timers.size }));
@@ -70,29 +72,28 @@ const harness = `
 
     await page.locator('[data-game="factory"]').click();
     await page.waitForTimeout(300);
-    assert.deepEqual(await work(), { frames: 0, timers: 0 });
-    for (let i = 0; i < 16; i++) await page.locator('#generate').click();
-    assert.match(await page.locator('#footnote').textContent(), /Achievement unlocked/);
+    const save = () => page.evaluate(() => window.__zroArcadeSave().games.factory);
+    const scene = await page.locator('.mn-scene').boundingBox();
+    for (let i = 0; i < 16; i++) await page.mouse.click(scene.x + scene.width / 2, scene.y + scene.height * .45);
+    assert.ok((await save()).achievements.includes('tap0'), 'Tapping the core mines and unlocks a feat');
     await page.locator('[data-buy="0"]').click();
-    assert.match(await page.locator('#detail').textContent(), /cycles \/ second/);
-    assert.equal((await work()).timers >= 1, true);
-    await page.evaluate(()=>{
-      const shop=document.querySelector('.shop');shop.scrollTop=180;window.oldShop=shop;window.oldRow=shop.firstElementChild;
-    });
-    const previousScroll=await page.locator('.shop').evaluate(s=>s.scrollTop);
+    assert.equal((await save()).items[0], 1);
+    await page.evaluate(() => { const pane = document.querySelector('.mn-pane'); pane.style.maxHeight = '120px'; pane.scrollTop = 60; window.oldPane = pane; window.oldRow = document.querySelector('[data-row="0"]'); });
+    const previousScroll = await page.locator('.mn-pane').evaluate(p => p.scrollTop);
     await page.waitForTimeout(1300);
-    assert.equal(await page.locator('.shop').evaluate(s=>s.scrollTop),previousScroll,'Production ticks preserve list scroll');
-    assert.equal(await page.evaluate(()=>oldShop===document.querySelector('.shop')&&oldRow===oldShop.firstElementChild),true,'Ticks retain rows and pointer targets');
-    await page.getByRole('button',{name:'Research tree',exact:false}).click();assert.equal(await page.locator('[data-research]').count(),10);
-    await page.getByRole('button',{name:'Artifacts',exact:true}).click();assert.equal(await page.locator('[data-expedition]').count(),1);
-    await page.locator('[data-view="achievements"]').click();
-    assert.equal(await page.locator('.achievement.done').count() >= 1, true);
-    await page.waitForTimeout(1200);
+    assert.equal(await page.locator('.mn-pane').evaluate(p => p.scrollTop), previousScroll, 'Production ticks preserve list scroll');
+    assert.equal(await page.evaluate(() => oldPane === document.querySelector('.mn-pane') && oldRow === document.querySelector('[data-row="0"]')), true, 'Ticks retain rows and pointer targets');
+    await page.locator('[data-view="hex"]').click(); assert.equal(await page.locator('[data-h]').count(), 91);
+    await page.locator('[data-view="worlds"]').click(); assert.equal(await page.locator('.mn-launch').count(), 1);
+    await page.locator('[data-view="vault"]').click(); assert.equal(await page.locator('.mn-open').count(), 1);
+    await page.locator('[data-view="feats"]').click();
+    await page.waitForTimeout(500);
     await page.screenshot({ path: resolve(output, 'factory.png') });
     await page.evaluate(() => window.dispatchEvent(new Event('blur')));
-    assert.deepEqual(await work(), { frames: 0, timers: 0 });
+    assert.equal((await work()).frames, 0, 'Miner stops drawing when the window loses focus');
     const persistent = await page.evaluate(() => __work.messages.filter(x => x.type === 'zro-arcade-save').at(-1).data);
-    assert.equal(persistent.games.factory.items[0], 1); assert.equal(persistent.selected, null);
+    assert.equal(persistent.games.factory.items[0], 1);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await page.locator('#back').click();
 
     await page.locator('[data-game="merge"]').click();
@@ -120,7 +121,7 @@ const harness = `
     await page.reload();
     await page.evaluate(saved => window.__zroArcadeLoad(saved), persistent);
     await page.locator('[data-game="factory"]').click();
-    assert.equal(await page.locator('[data-buy="0"] .badge').textContent(), '1');
+    assert.equal(await page.locator('[data-row="0"] .mn-owned').textContent(), '1');
     await page.locator('#back').click(); await page.locator('[data-game="blocks"]').click(); await page.locator('#game-settings').click();
     assert.equal(await page.locator('[data-setting="grid"]').getAttribute('class'), 'switch');
     assert.equal(await page.locator('#start-level').inputValue(), '5');
@@ -130,6 +131,6 @@ const harness = `
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await page.screenshot({ path: resolve(output, 'menu-narrow.png'), fullPage: true });
     assert.deepEqual(errors, []); assert.deepEqual(requests, [localUrl, localUrl], 'Arcade makes no requests beyond its local document');
-    console.log('Arcade UI passed: zro theme, SVG controls, settings, hold/next, miner progression, merge boundaries, Snake, persistence, idle cancellation, and responsive layout.');
+    console.log('Arcade UI passed: cover cards, SVG controls, settings, hold/next, miner taps/tabs/scroll, merge sleep, Snake, persistence, idle cancellation, and responsive layout.');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

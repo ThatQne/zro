@@ -4,35 +4,56 @@ Reserved address: zro://newtab. It maps to a bundled app document so native
 messages have a standards-valid source URI; scripts return immediately on other
 pages. No external assets, network calls, packages, audio, or autoplay.
 
-Games: Blocks (Tetris-style), Cycle Miner (item/upgrade incremental game), Merge
-Drop (matching-circle physics), and Breakout. No gambling mechanics. The page uses
-the app's Outfit typography, restrained blue accent, and inline SVG controls.
-Keyboard instructions and equivalent pointer buttons are provided. The logo can
-be dragged and flung; resizing returns it to its origin.
+Games: Blocks (falling blocks), Cycle Miner (space-mining incremental), Merge
+Drop (merge-drop circle physics), and Snake. No gambling: nothing random can be
+bought, and crates always reveal the next missing collectible in a fixed order.
+The menu is a grid of full-bleed cover cards drawn from each game's own
+renderers (Cycle Miner shows the current world), with the title and best score
+over a bottom gradient; the description appears on hover. Covers are drawn once
+when the menu shows, on resize and when a save loads, never animated. The page
+uses Outfit, the blue accent and inline SVG controls. The logo can be dragged
+and flung; resizing returns it to its origin.
+
+Cycle Miner (state version 3)
+- Six worlds (Terra, Luna, Ares, Jove, Helios, The Void), four machines each.
+  Machines cost 15*8^k and grow 15% per purchase; overclocks at 1/10/25/50/100/
+  150/200 owned double that machine (the first machine's also doubles taps).
+- Travel costs cycles, doubles all production per world, grants shards and one
+  crate. Shards come only from arrivals and reboots (floor((log10(run)-10)^2)
+  once a run reaches 1T), so the 91-cell hex tree spans many runs. Ring r opens
+  on world r-1 and each node needs an owned neighbour. 12 keystones change rules.
+- 24 collectibles (+6% each, +25% per completed world set), 39 achievements
+  (+1% each), comets (crate, x7 surge, windfall or x25 tap frenzy), tap heat.
+- Pacing guard (unit test, greedy active player at 5 taps/s): Luna after 20+
+  minutes, Ares after 90+ minutes. Measured: about 33 min and 2.8 h.
+- Offline: 10% of base rate for up to 2 h (the Drift sector raises both).
+  Looking away from a visible tab pays full rate for the first 5 minutes.
+- Saves older than version 3 start fresh with three crates and a x1.1 bonus.
 
 Progress
-- All four games and Blocks settings are serialized as version 2 data.
+- All four games and Blocks settings are serialized as version 2 save data.
 - The native host saves the state to arcade.json in zro's app-data directory, so
   it survives new tabs, app restarts, and WebView hibernation.
 - Each game's update timestamp is merged independently, preventing an older tab
   from replacing newer progress from another tab. Payloads are schema-filtered
-  and limited to 128 KiB before writing.
-- Cycle Miner grants saved offline production for at most 8 hours. Its hardware,
-  ten hardware tiers, upgrades, totals, achievements, reboot shards and permanent
-  research survive restarts. Existing five-tier saves migrate automatically.
-- Blocks has next/hold previews, once-per-piece hold (C / Shift), and clearer
-  optional grid lines. Merge radii are shared by display, physics and save restore.
+  and limited to 128 KiB before writing. The miner keeps the "factory" key.
+- Blocks has next/hold previews, once-per-piece hold (C / Shift), combo bonus and
+  optional grid lines. Merge radii follow the genre's size ladder as a fraction
+  of jar width and are shared by display, physics and save restore.
 
 Resource policy
-- Menu: no canvas, animation loop, or timer. Game data is retained, not rendered.
+- Menu: no animation loop or timer; cover canvases are static.
 - Only the selected game runs. Blur, hidden document, pagehide, and manual pause
-  cancel scheduled work. Returning requires Resume; no background catch-up.
-- Cycle Miner: one 1-second timeout after the first item, no animation frames.
-- Breakout: frames only while the ball is launched. Empty or settled Merge Drop has no frame
-  loop; dropping wakes it. A stable stack sleeps after 0.45s below a speed threshold.
+  cancel scheduled work. Blocks, Merge Drop and Snake show Resume. Cycle Miner
+  pauses silently and credits the time away when focus returns.
+- Cycle Miner draws with animation frames only while visible and focused; its
+  side panel refreshes every 200 ms and rebuilds only on structural change, so
+  scroll position and pointer targets survive production ticks.
+- Empty or settled Merge Drop has no frame loop; dropping wakes it. A stack
+  sleeps once real movement stays under 12 px/s for 0.5 s (or under 30 px/s for
+  2 s). The solver drops velocity into walls so wedged bodies read as resting.
 - Shared circle physics: fixed 120 Hz steps, elapsed time capped at 50 ms/frame;
-  rendering follows display refresh. At most 36 merge bodies, 35 bricks, and
-  40 short-lived particles.
+  rendering follows display refresh. At most 70 merge bodies and 200 particles.
 - Logo: demand-driven animation, stops within 7 seconds or on blur.
 - Reduced-motion preference disables particles and row-clear flashes.
 - Hibernation uses the same versioned snapshot and restores paused, with canvas
@@ -40,21 +61,22 @@ Resource policy
   hibernation snapshot.
 
 Extending it
-arcade_core.js contains DOM-free primitives: clamp, physics, tetris, factory,
-breakout. Legacy Pool primitives remain only for backwards compatibility/tests;
-Pool is not offered by the UI.
-The reserved page receives window.__zroArcade. The physics function takes circle
-objects {x,y,r,vx,vy}, timestep, bounds, gravity, restitution, and optional contact
-callback. Do not mutate the body array from that callback; collect changes and
-apply after the step. Keep body counts bounded. new_tab.js owns rendering/input
-and the single animation loop. Add games through makeGame/select/update/draw;
-never introduce an independent perpetual loop. Keep snapshot values JSON-safe.
+arcade_core.js contains DOM-free primitives: clamp, fmt, physics, tetris,
+factory (miner), snake, merge tiers and the hex tree. arcade_miner.js is the
+miner's presentation (scene canvas + side panels) and exposes
+window.__zroMinerUI; new_tab.js owns the menu, the other games and the single
+animation loop. The physics function takes circle objects {x,y,r,vx,vy},
+timestep, bounds, gravity, restitution, an optional contact callback, wall
+inset, friction and solver passes. Do not mutate the body array from that
+callback; collect changes and apply after the step. Keep body counts bounded.
+Add games through makeGame/select/update/draw; never introduce an independent
+perpetual loop. Keep snapshot values JSON-safe.
 
 Verification
 pnpm test:browser runs deterministic game, physics, snapshot, and browser policy
 tests. Optional: with Playwright resolvable (e.g. via NODE_PATH), run
-node scripts/arcade-ui.test.cjs. It uses installed Edge headlessly, exercises all
-four games, pointer/keyboard input, paused/idle timer counts, snapshot recreation,
+node scripts/arcade-ui.test.cjs. It uses installed Edge headlessly, checks the
+cover cards, exercises all four games, pointer/keyboard input, paused/idle timer counts, snapshot recreation,
 responsive layout, and asserts zero requests/errors. Screenshots are saved under
 src-tauri/target/arcade-qa, never in the shipped frontend assets.
 This Chromium test does not replace native WebView2 focus/switching stress tests.
