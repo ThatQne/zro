@@ -10,11 +10,17 @@ euclid = "0.22"
 webrender_api = "0.70"
 winit = "0.30.13"
 url = "2"
+# Engine logs for diagnosis, off unless ZRO_SERVO_LOG is set.
+env_logger = { version = "0.11", default-features = false }
 rustls = "0.23"
 glow = "0.17"
 png = "0.18"
 serde_json = "1"
 http = "1"
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader"] }
 
 [profile.dev]
 debug = 0
@@ -22,5 +28,18 @@ incremental = false
 
 [profile.release]
 debug = 0
+# Cross-crate ThinLTO (16 codegen units) was measured on a local copy of a
+# Wikipedia article: no difference in parse, layout or load time beyond run
+# to run noise, at three times the build time. Kept off.
 lto = false
 codegen-units = 32
+
+[patch.crates-io]
+# Extension files bypass page CSP, as in Chromium (see patches/README).
+content-security-policy = { path = "patches/content-security-policy" }
+# Engine fixes and backports; `node patches/vendor.mjs` creates these from
+# the crates.io sources plus the .diff files next to them (see patches/README).
+servo-script = { path = "patches/servo-script" }
+servo-script-bindings = { path = "patches/servo-script-bindings" }
+servo-net = { path = "patches/servo-net" }
+servo-storage = { path = "patches/servo-storage" }

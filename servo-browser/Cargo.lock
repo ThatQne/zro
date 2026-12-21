@@ -1033,8 +1033,6 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 [[package]]
 name = "content-security-policy"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dd26eb56761db2c5288e97cfb8593fb411d3a7907ced6b6679512207ea8759c"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -6924,8 +6922,6 @@ dependencies = [
 [[package]]
 name = "servo-net"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e4a81cdfd98a2462d0aa61223048c4a33cced3839b14f63034b988c8173456f"
 dependencies = [
  "async-compression",
  "async-recursion",
@@ -7174,8 +7170,6 @@ dependencies = [
 [[package]]
 name = "servo-script"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fc8f877264cb7ff9371003223bbca36fee826d06a0c5937c930af57f3c95208"
 dependencies = [
  "accesskit",
  "app_units",
@@ -7287,8 +7281,6 @@ dependencies = [
 [[package]]
 name = "servo-script-bindings"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ad82fec7474c9eb617084276fa3e85ea10bbe33cd50e76b7c57f11b37eb423"
 dependencies = [
  "atomic_refcell",
  "bitflags 2.13.2",
@@ -7429,8 +7421,6 @@ dependencies = [
 [[package]]
 name = "servo-storage"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fc6c232d334f194f9f0bfbea355182a8c0b38348feee0ffdf6f526aeb8982df"
 dependencies = [
  "libc",
  "log",
@@ -10131,15 +10121,18 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 name = "zro-servo"
 version = "0.1.0"
 dependencies = [
+ "env_logger",
  "euclid",
  "glow",
  "http",
  "png",
+ "regex",
  "rustls",
  "serde_json",
  "servo",
  "url",
  "webrender_api",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

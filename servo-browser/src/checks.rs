@@ -335,10 +335,13 @@ impl Check {
                 return None;
             }
             103 => {
-                if b.current()
-                    .url()
-                    .is_some_and(|u| u.origin() == self.initial.origin())
-                {
+                // A capture follows redirects (Gmail to its sign-in page).
+                if b.current().url().is_some_and(|u| {
+                    u.origin() == self.initial.origin()
+                        || (self.capture
+                            && matches!(u.scheme(), "http" | "https")
+                            && u.as_str() != toolbar::NEW)
+                }) {
                     println!("PASS navigation through zro address bar");
                     self.phase = 0;
                 }
@@ -381,17 +384,44 @@ impl Check {
                 0 => {
                     self.phase = 2;
                     self.start = Instant::now();
+                    // Script to start once the page is up; it reports through
+                    // the console (ZRO_SERVO_CONSOLE).
+                    if let Ok(js) = std::env::var("ZRO_CAPTURE_SETUP") {
+                        b.current().evaluate_javascript(js, |_| {});
+                    }
                 }
                 // Debug builds are slow: give scripts, fonts and lazy images
                 // time to settle before the frame is taken.
-                2 if self.start.elapsed() > Duration::from_secs(15) => {
+                2 if self.start.elapsed()
+                    > Duration::from_secs(
+                        std::env::var("ZRO_CAPTURE_WAIT")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(15),
+                    ) =>
+                {
+                    println!(
+                        "Final URL: {}",
+                        b.current().url().map(|u| u.to_string()).unwrap_or_default()
+                    );
                     b.current()
                         .evaluate_javascript(PAGE_REPORT, |r| println!("Page: {r:?}"));
+                    // Extra probe for extension and parity checks.
+                    if let Ok(js) = std::env::var("ZRO_CAPTURE_JS") {
+                        b.current()
+                            .evaluate_javascript(js, |r| println!("Probe: {r:?}"));
+                    }
                     self.save = true;
                     self.phase = 3;
                 }
                 3 => self.phase = 1,
                 1 => {
+                    println!(
+                        "Extension rules {}, requests blocked {}, memory {}",
+                        b.ext.dnr.borrow().count,
+                        b.ext.blocked.get(),
+                        crate::memory_sample()
+                    );
                     println!("Captured {}", self.initial);
                     return Some(true);
                 }

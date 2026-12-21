@@ -1,0 +1,701 @@
+diff --git a/dom/document/animation_manager.rs b/dom/document/animation_manager.rs
+index 3def9ec..9095d3b 100644
+--- a/dom/document/animation_manager.rs
++++ b/dom/document/animation_manager.rs
+@@ -82,6 +82,19 @@ pub(crate) struct AnimationManager {
+     /// has not changed.
+     timeline_value_at_last_dirty: Cell<f64>,
+ 
++    /// zro: the least time, in seconds, between two animation-driven restyles.
++    /// Each one restyles, lays out and repaints the whole document, so on a
++    /// heavy page one small infinite animation (Wikipedia's 3 s pulsating dot)
++    /// kept the script thread busy every frame: 16 ms of layout, 60 times a
++    /// second. This adapts to the document's measured reflow cost so that
++    /// animation reflows use at most `ANIMATION_REFLOW_BUDGET` of the time.
++    /// Cheap documents keep the full frame rate.
++    min_dirty_interval: Cell<f64>,
++
++    /// zro: seconds spent in reflows since animations last dirtied the
++    /// document: the restyle, layout and display list one animation step cost.
++    reflow_cost_since_dirty: Cell<f64>,
++
+     /// The [`TimerId`] of the currently scheduled animated image update callback.
+     #[no_trace]
+     image_callback_timer_id: Cell<Option<TimerId>>,
+@@ -97,6 +110,8 @@ impl AnimationManager {
+             rooted_image_nodes: Default::default(),
+             pending_events: Default::default(),
+             timeline_value_at_last_dirty: Cell::new(0.0),
++            min_dirty_interval: Cell::new(0.0),
++            reflow_cost_since_dirty: Cell::new(0.0),
+             image_callback_timer_id: Default::default(),
+         }
+     }
+@@ -128,10 +143,26 @@ impl AnimationManager {
+         if current_timeline_value <= self.timeline_value_at_last_dirty.get() {
+             return false;
+         }
++        let sets = self.sets.sets.read();
++        // zro: pace steady animations only. A starting, finishing or cancelled
++        // one restyles now, so its first and final frames are never skipped.
++        let steady = |state: &AnimationState| {
++            matches!(state, AnimationState::Running | AnimationState::Paused(_))
++        };
++        let all_steady = sets.values().all(|set| {
++            set.animations.iter().all(|a| steady(&a.state)) &&
++                set.transitions.iter().all(|t| steady(&t.state))
++        });
++        if all_steady &&
++            current_timeline_value <
++                self.timeline_value_at_last_dirty.get() + self.min_dirty_interval.get()
++        {
++            return false;
++        }
+         self.timeline_value_at_last_dirty
+             .set(current_timeline_value);
++        self.update_dirty_interval(self.reflow_cost_since_dirty.replace(0.0));
+ 
+-        let sets = self.sets.sets.read();
+         let rooted_nodes = self.rooted_animation_nodes.borrow();
+         for node in sets
+             .keys()
+@@ -143,6 +174,32 @@ impl AnimationManager {
+         true
+     }
+ 
++    /// zro: add the duration, in seconds, of a reflow that did work.
++    pub(crate) fn note_reflow_cost(&self, seconds: f64) {
++        self.reflow_cost_since_dirty
++            .set(self.reflow_cost_since_dirty.get() + seconds);
++    }
++
++    /// zro: derive how often steady animations may dirty the document from
++    /// what the last animation step cost. Smoothed, so one slow step (the
++    /// first layout of a page) does not drop the frame rate for long.
++    fn update_dirty_interval(&self, seconds: f64) {
++        /// Share of the script thread's time animation reflows may take.
++        const ANIMATION_REFLOW_BUDGET: f64 = 0.25;
++        /// Reflows cheaper than this animate at the full frame rate.
++        const CHEAP_REFLOW: f64 = 0.004;
++        /// Never animate at fewer than 10 frames a second.
++        const LONGEST_INTERVAL: f64 = 0.1;
++        let target = if seconds < CHEAP_REFLOW {
++            0.0
++        } else {
++            (seconds / ANIMATION_REFLOW_BUDGET).min(LONGEST_INTERVAL)
++        };
++        let smoothed = 0.7 * self.min_dirty_interval.get() + 0.3 * target;
++        self.min_dirty_interval
++            .set(if smoothed < CHEAP_REFLOW { 0.0 } else { smoothed });
++    }
++
+     pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {
+         let pipeline_id = window.pipeline_id();
+         let mut sets = self.sets.sets.write();
+diff --git a/dom/element/element.rs b/dom/element/element.rs
+index 7b5d850..7ae805f 100644
+--- a/dom/element/element.rs
++++ b/dom/element/element.rs
+@@ -1882,6 +1882,48 @@ impl Element {
+         self.is_html_element() && self.upcast::<Node>().is_in_html_doc()
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
++    pub(crate) fn will_lazy_load_element_steps(&self) -> bool {
++        // Step 1. If scripting is disabled for element, then return false.
++        if !self.owner_document().scripting_enabled() {
++            return false;
++        }
++        // TODO: Remove after intersection observers can see a top-level document in another
++        // script thread; until then a lazy element there would never load.
++        if self.owner_window().top_level_document_if_local().is_none() {
++            return false;
++        }
++        // Step 2. If element's lazy loading attribute is in the Lazy state, then return true.
++        if let Some(loading) = self.get_attribute_string_ref(&local_name!("loading")) &&
++            loading.eq_ignore_ascii_case("lazy")
++        {
++            return true;
++        }
++        // Step 3. Return false.
++        false
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
++    pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
++        if let Some(iframe) = self.downcast::<HTMLIFrameElement>() {
++            iframe.has_lazy_load_resumption_steps()
++        } else if let Some(image) = self.downcast::<HTMLImageElement>() {
++            image.has_lazy_load_resumption_steps()
++        } else {
++            false
++        }
++    }
++
++    /// Run and clear this element's lazy load resumption steps, if it has any.
++    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
++    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
++        if let Some(iframe) = self.downcast::<HTMLIFrameElement>() {
++            iframe.resume_lazy_load(cx);
++        } else if let Some(image) = self.downcast::<HTMLImageElement>() {
++            image.resume_lazy_load(cx);
++        }
++    }
++
+     pub(crate) fn local_name(&self) -> &LocalName {
+         &self.local_name
+     }
+diff --git a/dom/html/embedded_content/htmliframeelement.rs b/dom/html/embedded_content/htmliframeelement.rs
+index 1c305cb..5228691 100644
+--- a/dom/html/embedded_content/htmliframeelement.rs
++++ b/dom/html/embedded_content/htmliframeelement.rs
+@@ -62,18 +62,27 @@ enum PipelineType {
+     Navigation,
+ }
+ 
+-#[derive(Clone, Copy, PartialEq)]
++#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
+ pub(crate) enum ProcessingMode {
+     FirstTime,
+     NotFirstTime,
+ }
+ 
+ /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+-#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
++#[derive(Clone, Default, MallocSizeOf, PartialEq)]
+ enum LazyLoadResumptionSteps {
+     #[default]
+     None,
+     SrcDoc,
++    /// The rest of "process the iframe attributes", starting with the step labeled
++    /// "navigate" (step 2.7).
++    /// The `mode` is the original `initialInsertion` value passed through the
++    /// "navigate" step.
++    Src {
++        url: ServoUrl,
++        referrer_policy: ReferrerPolicy,
++        mode: ProcessingMode,
++    },
+ }
+ 
+ #[dom_struct]
+@@ -99,7 +108,7 @@ pub(crate) struct HTMLIFrameElement {
+     current_navigation_was_lazy_loaded: Cell<bool>,
+     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+     #[no_trace]
+-    lazy_load_resumption_steps: Cell<LazyLoadResumptionSteps>,
++    lazy_load_resumption_steps: DomRefCell<LazyLoadResumptionSteps>,
+     /// Keeping track of whether the iframe will be navigated
+     /// outside of the processing of it's attribute(for example: form navigation).
+     /// This is necessary to prevent the iframe load event steps
+@@ -130,7 +139,7 @@ impl HTMLIFrameElement {
+     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+     pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
+         !matches!(
+-            self.lazy_load_resumption_steps.get(),
++            *self.lazy_load_resumption_steps.borrow(),
+             LazyLoadResumptionSteps::None
+         )
+     }
+@@ -138,14 +147,19 @@ impl HTMLIFrameElement {
+     /// Run and clear this iframe's lazy load resumption steps, if it has any.
+     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+     pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
+-        let previous_resumption_steps = self
+-            .lazy_load_resumption_steps
+-            .replace(LazyLoadResumptionSteps::None);
++        let previous_resumption_steps = self.lazy_load_resumption_steps.take();
+         match previous_resumption_steps {
+             LazyLoadResumptionSteps::None => (),
+             LazyLoadResumptionSteps::SrcDoc => {
+                 self.navigate_to_the_srcdoc_resource(cx, ProcessingMode::NotFirstTime);
+             },
++            LazyLoadResumptionSteps::Src {
++                url,
++                referrer_policy,
++                mode,
++            } => {
++                self.navigate_to_the_src_resource(cx, url, referrer_policy, mode);
++            },
+         }
+     }
+ 
+@@ -194,14 +208,14 @@ impl HTMLIFrameElement {
+         // Step 11. If container is an iframe element and will lazy load element steps
+         // given container returns true, then stop intersection-observing a lazy loading
+         // element container and set container's lazy load resumption steps to null.
+-        if self.will_lazy_load_element_steps() {
++        if self.upcast::<Element>().will_lazy_load_element_steps() {
+             self.owner_document()
+                 .stop_intersection_observing_a_lazy_loading_element(
+                     cx.no_gc(),
+                     self.upcast::<Element>(),
+                 );
+-            self.lazy_load_resumption_steps
+-                .set(LazyLoadResumptionSteps::None);
++            *self.lazy_load_resumption_steps.safe_borrow_mut(cx.no_gc()) =
++                LazyLoadResumptionSteps::None;
+         }
+ 
+         self.start_new_pipeline(
+@@ -427,17 +441,6 @@ impl HTMLIFrameElement {
+         );
+     }
+ 
+-    /// <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
+-    fn will_lazy_load_element_steps(&self) -> bool {
+-        // Step 1. If scripting is disabled for element, then return false.
+-        if !self.owner_document().scripting_enabled() {
+-            return false;
+-        }
+-        // Step 2. If element's lazy loading attribute is in the Lazy state, then return true.
+-        // Step 3. Return false.
+-        self.Loading() == "lazy"
+-    }
+-
+     /// Step 1.3. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
+     fn navigate_to_the_srcdoc_resource(&self, cx: &mut JSContext, mode: ProcessingMode) {
+         // Step 1.3. Navigate to the srcdoc resource: Navigate an iframe or frame given element,
+@@ -491,11 +494,11 @@ impl HTMLIFrameElement {
+             // Step 1.1. Set element's current navigation was lazy loaded boolean to false.
+             self.current_navigation_was_lazy_loaded.set(false);
+             // Step 1.2. If the will lazy load element steps given element return true, then:
+-            if self.will_lazy_load_element_steps() {
++            if self.upcast::<Element>().will_lazy_load_element_steps() {
+                 // Step 1.2.1. Set element's lazy load resumption steps to the rest of this algorithm
+                 // starting with the step labeled navigate to the srcdoc resource.
+-                self.lazy_load_resumption_steps
+-                    .set(LazyLoadResumptionSteps::SrcDoc);
++                *self.lazy_load_resumption_steps.safe_borrow_mut(cx.no_gc()) =
++                    LazyLoadResumptionSteps::SrcDoc;
+                 // Step 1.2.2. Set element's current navigation was lazy loaded boolean to true.
+                 self.mark_navigation_as_lazy_loaded(cx);
+                 // Step 1.2.3. Start intersection-observing a lazy loading element for element.
+@@ -568,6 +571,41 @@ impl HTMLIFrameElement {
+             ancestor = a.parent().map(DomRoot::from_ref);
+         }
+ 
++        // Step 2.5. Set element's current navigation was lazy loaded boolean to false.
++        self.current_navigation_was_lazy_loaded.set(false);
++        // Step 2.6. If the will lazy load element steps given element return true:
++        if self.upcast::<Element>().will_lazy_load_element_steps() {
++            // Step 2.6.1. Set element's lazy load resumption steps to the rest of this algorithm
++            // starting with the step labeled navigate.
++            *self.lazy_load_resumption_steps.safe_borrow_mut(cx.no_gc()) =
++                LazyLoadResumptionSteps::Src {
++                    url,
++                    referrer_policy,
++                    mode,
++                };
++            // Step 2.6.2. Set element's current navigation was lazy loaded boolean to true.
++            self.mark_navigation_as_lazy_loaded(cx);
++            // Step 2.6.3. Start intersection-observing a lazy loading element for element.
++            self.owner_document()
++                .start_intersection_observing_a_lazy_loading_element(cx, self.upcast::<Element>());
++            // Step 2.6.4. Return.
++            return;
++        }
++
++        // Step 2.7. Navigate: Navigate an iframe or frame given element, url, referrerPolicy, null, and initialInsertion.
++        self.navigate_to_the_src_resource(cx, url, referrer_policy, mode);
++    }
++
++    /// Step 2.7. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
++    fn navigate_to_the_src_resource(
++        &self,
++        cx: &mut JSContext,
++        url: ServoUrl,
++        referrer_policy: ReferrerPolicy,
++        mode: ProcessingMode,
++    ) {
++        let window = self.owner_window();
++        let document = self.owner_document();
+         let (creator_pipeline_id, about_base_url) = if url.matches_about_blank() {
+             (Some(window.pipeline_id()), Some(document.base_url()))
+         } else {
+diff --git a/dom/html/embedded_content/htmlimageelement.rs b/dom/html/embedded_content/htmlimageelement.rs
+index 042d5be..f54a7c1 100644
+--- a/dom/html/embedded_content/htmlimageelement.rs
++++ b/dom/html/embedded_content/htmlimageelement.rs
+@@ -133,6 +133,10 @@ pub(crate) struct HTMLImageElement {
+     line_number: u64,
+     image_request: Cell<ImageRequestPhase>,
+     generation: Cell<u32>,
++    /// The URL to fetch when the image approaches the viewport, if loading is deferred.
++    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
++    #[no_trace]
++    lazy_load_resumption_url: DomRefCell<Option<ServoUrl>>,
+ }
+ 
+ impl HTMLImageElement {
+@@ -604,6 +608,7 @@ impl HTMLImageElement {
+         request: &AtomicRefCell<Box<ImageRequest>>,
+         url: &ServoUrl,
+         src: &USVString,
++        will_lazy_load: bool,
+     ) {
+         {
+             let mut request = request.safe_borrow_mut(cx.no_gc());
+@@ -614,6 +619,9 @@ impl HTMLImageElement {
+         }
+         let document = self.owner_document();
+         LoadBlocker::terminate(cx, &request.borrow().blocker);
++        if will_lazy_load {
++            return;
++        }
+         *request
+             .safe_borrow_mut(cx.no_gc())
+             .blocker
+@@ -627,6 +635,7 @@ impl HTMLImageElement {
+         request: &DomRefCell<Option<Box<ImageRequest>>>,
+         url: &ServoUrl,
+         src: &USVString,
++        will_lazy_load: bool,
+     ) {
+         {
+             let mut request = request.safe_borrow_mut(cx);
+@@ -645,6 +654,9 @@ impl HTMLImageElement {
+                 .expect("Just created a request")
+                 .blocker,
+         );
++        if will_lazy_load {
++            return;
++        }
+         *request
+             .safe_borrow_mut(cx)
+             .as_mut()
+@@ -662,6 +674,10 @@ impl HTMLImageElement {
+         selected_pixel_density: f64,
+         image_url: &ServoUrl,
+     ) {
++        // Step 27. Let delay load event be true if the img's lazy loading attribute is in the Eager
++        // state, or if scripting is disabled for the img, and false otherwise.
++        let will_lazy_load = self.upcast::<Element>().will_lazy_load_element_steps();
++
+         match self.image_request.get() {
+             ImageRequestPhase::Pending => {
+                 // Step 14. If the pending request is not null and urlString is the same as the
+@@ -707,6 +723,7 @@ impl HTMLImageElement {
+                             &self.pending_request,
+                             image_url,
+                             selected_source,
++                            will_lazy_load,
+                         );
+                         self.pending_request
+                             .safe_borrow_mut(cx.no_gc())
+@@ -723,6 +740,7 @@ impl HTMLImageElement {
+                             &self.current_request,
+                             image_url,
+                             selected_source,
++                            will_lazy_load,
+                         );
+                         self.current_request
+                             .safe_borrow_mut(cx.no_gc())
+@@ -739,6 +757,7 @@ impl HTMLImageElement {
+                             &self.pending_request,
+                             image_url,
+                             selected_source,
++                            will_lazy_load,
+                         );
+                         self.pending_request
+                             .safe_borrow_mut(cx.no_gc())
+@@ -750,6 +769,22 @@ impl HTMLImageElement {
+             },
+         }
+ 
++        // Step 28. If the will lazy load element steps given the img return true:
++        if will_lazy_load {
++            // Step 28.1. Set the img's lazy load resumption steps to the rest of this algorithm
++            // starting with the step labeled fetch the image.
++            *self.lazy_load_resumption_url.safe_borrow_mut(cx.no_gc()) = Some(image_url.clone());
++            // Step 28.2. Start intersection-observing a lazy loading element for element.
++            self.owner_document()
++                .start_intersection_observing_a_lazy_loading_element(cx, self.upcast());
++            // Step 28.3. Return.
++            return;
++        }
++
++        // A fetch deferred by an earlier run would show a stale image once it resumes.
++        self.cancel_lazy_load(cx.no_gc());
++
++        // Step 29. Fetch the image: Fetch request.
+         self.fetch_image(cx, image_url);
+     }
+ 
+@@ -766,6 +801,7 @@ impl HTMLImageElement {
+ 
+             // Step 11.1. Set the current request's state to broken, abort the image request for the
+             // current request and the pending request, and set the pending request to null.
++            self.cancel_lazy_load(cx.no_gc());
+             self.abort_request(cx, State::Broken, ImageRequestPhase::Current);
+             self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+             self.image_request.set(ImageRequestPhase::Current);
+@@ -809,6 +845,7 @@ impl HTMLImageElement {
+ 
+             // Step 13.1. Abort the image request for the current request and the pending request.
+             // Step 13.2. Set the current request's state to broken.
++            self.cancel_lazy_load(cx.no_gc());
+             self.abort_request(cx, State::Broken, ImageRequestPhase::Current);
+             self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+ 
+@@ -921,6 +958,7 @@ impl HTMLImageElement {
+ 
+                     // Step 7.4.2. Abort the image request for the current request and the pending
+                     // request.
++                    self.cancel_lazy_load(cx.no_gc());
+                     self.abort_request(cx, State::CompletelyAvailable, ImageRequestPhase::Current);
+                     self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+ 
+@@ -1055,9 +1093,18 @@ impl HTMLImageElement {
+             return;
+         };
+ 
++        // A fetch deferred before this change would overwrite the request upgraded below.
++        self.cancel_lazy_load(cx.no_gc());
++
+         // Step 13. Set the element's pending request to image request.
+         self.image_request.set(ImageRequestPhase::Pending);
+-        self.init_pending_image_request(cx, &self.pending_request, &image_url, &selected_source);
++        self.init_pending_image_request(
++            cx,
++            &self.pending_request,
++            &image_url,
++            &selected_source,
++            false,
++        );
+ 
+         // Step 15. If the list of available images contains an entry for key, then set image
+         // request's image data to that of the entry. Continue to the next step.
+@@ -1261,6 +1308,33 @@ impl HTMLImageElement {
+             }));
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
++    pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
++        self.lazy_load_resumption_url.borrow().is_some()
++    }
++
++    /// Run and clear this image's lazy load resumption steps, if it has any.
++    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
++    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
++        let Some(url) = self
++            .lazy_load_resumption_url
++            .safe_borrow_mut(cx.no_gc())
++            .take()
++        else {
++            return;
++        };
++        self.fetch_image(cx, &url);
++    }
++
++    /// Clear this image's lazy load resumption steps without running them.
++    fn cancel_lazy_load(&self, no_gc: &NoGC) {
++        let deferred_url = self.lazy_load_resumption_url.safe_borrow_mut(no_gc).take();
++        if deferred_url.is_some() {
++            self.owner_document()
++                .stop_intersection_observing_a_lazy_loading_element(no_gc, self.upcast());
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#use-srcset-or-picture>
+     fn uses_srcset_or_picture(&self) -> bool {
+         let element = self.upcast::<Element>();
+@@ -1301,6 +1375,7 @@ impl HTMLImageElement {
+             last_selected_source: DomRefCell::new(None),
+             image_decode_promises: DomRefCell::new(vec![]),
+             line_number: creator.return_line_number(),
++            lazy_load_resumption_url: DomRefCell::new(None),
+         }
+     }
+ 
+@@ -1795,6 +1870,20 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
+     // <https://html.spec.whatwg.org/multipage/#dom-img-referrerpolicy>
+     make_setter!(SetReferrerPolicy, "referrerpolicy");
+ 
++    // <https://html.spec.whatwg.org/multipage/#dom-img-loading>
++    make_enumerated_getter!(
++        Loading,
++        "loading",
++        "lazy" | "eager",
++        // <https://html.spec.whatwg.org/multipage/#lazy-loading-attribute>
++        // > The attribute's missing value default and invalid value default are both the Eager state.
++        missing => "eager",
++        invalid => "eager"
++    );
++
++    // <https://html.spec.whatwg.org/multipage/#dom-img-loading>
++    make_setter!(SetLoading, "loading");
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
+     fn Decode(&self, cx: &mut JSContext) -> RootedPromise {
+         // Step 1. Let promise be a new promise.
+@@ -1856,6 +1945,9 @@ impl VirtualMethods for HTMLImageElement {
+ 
+     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
+         self.super_type().unwrap().adopting_steps(cx, old_doc);
++        // Stopping intersection-observing goes through the element's node document, which is now
++        // the new document, so the old document's observer would never stop observing the element.
++        old_doc.stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), self.upcast());
+         self.update_the_image_data(cx);
+     }
+ 
+@@ -1919,6 +2011,18 @@ impl VirtualMethods for HTMLImageElement {
+                     self.update_the_image_data(cx);
+                 }
+             },
++            &local_name!("loading") => {
++                // <https://html.spec.whatwg.org/multipage/#the-img-element:html-element-attribute-change-steps>
++                // Step 3. If localName is not loading, or oldValue and value are in the same lazy
++                // loading attribute state, or value is not in the Eager state, then return.
++                if !mutation.is_removal() && attr.value().eq_ignore_ascii_case("lazy") {
++                    return;
++                }
++
++                // Steps 4-7. Take the lazy load resumption steps, return if there are none,
++                // otherwise set them to null and invoke them.
++                self.resume_lazy_load(cx);
++            },
+             _ => {},
+         }
+     }
+diff --git a/dom/html/embedded_content/htmlmediaelement.rs b/dom/html/embedded_content/htmlmediaelement.rs
+index ad79211..a4278e9 100644
+--- a/dom/html/embedded_content/htmlmediaelement.rs
++++ b/dom/html/embedded_content/htmlmediaelement.rs
+@@ -114,6 +114,16 @@ use crate::runtime::job_queue::MicrotaskRunnable;
+ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
+ 
+ /// A CSS file to style the media controls.
++/// zro: whether this build has a media backend that can decode anything.
++fn media_backend_available() -> bool {
++    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *AVAILABLE.get_or_init(|| {
++        ["video/mp4", "video/webm", "audio/mpeg", "audio/ogg"]
++            .iter()
++            .any(|t| ServoMedia::get().can_play_type(t) != SupportsMediaType::No)
++    })
++}
++
+ static MEDIA_CONTROL_CSS: &str = include_str!("../../../resources/media-controls.css");
+ 
+ /// A JS file to control the media controls.
+@@ -1623,6 +1633,13 @@ impl HTMLMediaElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
+     fn resource_fetch_algorithm(&self, cx: &JSContext, resource: Resource) {
++        // zro: without a media backend nothing can be decoded, and the placeholder player never
++        // reports success or failure, so the element held the document's load event forever
++        // and downloaded the media for nothing. Fail as an unsupported format does instead.
++        if matches!(resource, Resource::Url(_)) && !media_backend_available() {
++            self.resource_selection_algorithm_failure_steps(cx);
++            return;
++        }
+         if let Err(e) = self.create_media_player(&resource) {
+             error!("Create media player error {:?}", e);
+             self.resource_selection_algorithm_failure_steps(cx);
+diff --git a/dom/intersectionobserver/intersectionobserver.rs b/dom/intersectionobserver/intersectionobserver.rs
+index 6135717..0419c81 100644
+--- a/dom/intersectionobserver/intersectionobserver.rs
++++ b/dom/intersectionobserver/intersectionobserver.rs
+@@ -39,7 +39,6 @@ use crate::dom::bindings::utils::to_frozen_array;
+ use crate::dom::document::{Document, RenderingUpdateReason};
+ use crate::dom::domrectreadonly::DOMRectReadOnly;
+ use crate::dom::element::Element;
+-use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+ use crate::dom::intersectionobserverentry::IntersectionObserverEntry;
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::window::Window;
+@@ -93,7 +92,8 @@ pub type IntersectionRoot = Option<UnrootedElementOrDocument>;
+ pub(crate) enum IntersectionObserverCallbackKind {
+     /// A JavaScript function passed to `new IntersectionObserver(callback)`.
+     Script(TracedCallback<IntersectionObserverCallback>),
+-    /// The observer used for lazy-loading iframes. It runs Rust code instead of a script callback.
++    /// The observer used for lazy-loading iframes and images. It runs Rust code instead of a
++    /// script callback.
+     /// <https://html.spec.whatwg.org/multipage/#lazy-load-intersection-observer>
+     LazyLoad,
+ }
+@@ -463,12 +463,8 @@ impl IntersectionObserver {
+                         continue;
+                     }
+                     let target = entry.Target();
+-                    // Servo only lazy loads iframes so far.
+-                    let Some(iframe) = target.downcast::<HTMLIFrameElement>() else {
+-                        continue;
+-                    };
+                     // Step 2. If resumptionSteps is null, then continue.
+-                    if !iframe.has_lazy_load_resumption_steps() {
++                    if !target.has_lazy_load_resumption_steps() {
+                         continue;
+                     }
+                     // Step 3. Stop intersection-observing entry.target.
+@@ -476,7 +472,7 @@ impl IntersectionObserver {
+                         .owner_document()
+                         .stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), &target);
+                     // Steps 4-5. Set the resumption steps to null and invoke them.
+-                    iframe.resume_lazy_load(cx);
++                    target.resume_lazy_load(cx);
+                 }
+             },
+         }
+diff --git a/dom/node/node.rs b/dom/node/node.rs
+index bf1ecf2..25c37eb 100644
+--- a/dom/node/node.rs
++++ b/dom/node/node.rs
+@@ -3326,9 +3326,12 @@ impl Node {
+         }
+ 
+         // Step 10. If node has an inclusive descendant that is a slot:
+-        let has_slot_descendant = node
+-            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
+-            .any(|elem| elem.is::<HTMLSlotElement>());
++        // zro: only a slot in a shadow tree can have assigned nodes, and a node
++        // removed from outside a shadow tree has none there, so skip walking
++        // the whole removed subtree (every removal paid for it).
++        let has_slot_descendant = parent.is_in_a_shadow_tree() &&
++            node.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
++                .any(|elem| elem.is::<HTMLSlotElement>());
+         if has_slot_descendant {
+             // Step 10.1 Run assign slottables for a tree with parent’s root.
+             parent
+diff --git a/dom/servoparser/prefetch.rs b/dom/servoparser/prefetch.rs
+index de050c3..522b415 100644
+--- a/dom/servoparser/prefetch.rs
++++ b/dom/servoparser/prefetch.rs
+@@ -156,6 +156,12 @@ impl TokenSink for PrefetchSink {
+                 TokenSinkResult::RawData(RawKind::ScriptData)
+             },
+             (TagKind::StartTag, &local_name!("img")) if self.prefetching.get() => {
++                // Lazy images are fetched on viewport proximity.
++                if let Some(loading) = self.get_attr(tag, local_name!("loading")) &&
++                    loading.value.eq_ignore_ascii_case("lazy")
++                {
++                    return TokenSinkResult::Continue;
++                }
+                 if let Some(url) = self.get_url(tag, local_name!("src")) {
+                     debug!("Prefetch {} {}", tag.name, url);
+                     let request = create_a_potential_cors_request(
+diff --git a/dom/window/window.rs b/dom/window/window.rs
+index 8627df2..bca76fd 100644
+--- a/dom/window/window.rs
++++ b/dom/window/window.rs
+@@ -2906,9 +2906,19 @@ impl Window {
+             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
+         };
+ 
++        // zro: time every reflow that does work, whatever asked for it
++        // (observers and queries flush layout before the rendering update
++        // builds the display list), so animations can be paced to what a
++        // step costs on this document.
++        let reflow_start = std::time::Instant::now();
+         let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+             return Default::default();
+         };
++        if !reflow_result.reflow_phases_run.is_empty() {
++            document
++                .animation_manager()
++                .note_reflow_cost(reflow_start.elapsed().as_secs_f64());
++        }
+ 
+         self.handle_accessibility_actions(reflow_result.pending_accessibility_actions, cx);
+ 

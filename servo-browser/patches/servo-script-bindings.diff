@@ -1,0 +1,12 @@
+diff --git a/webidls/HTMLImageElement.webidl b/webidls/HTMLImageElement.webidl
+index 83b2929..9186115 100644
+--- a/webidls/HTMLImageElement.webidl
++++ b/webidls/HTMLImageElement.webidl
+@@ -30,6 +30,7 @@ interface HTMLImageElement : HTMLElement {
+   readonly attribute USVString currentSrc;
+   [CEReactions]
+            attribute DOMString referrerPolicy;
++  [CEReactions] attribute DOMString loading;
+ 
+   Promise<undefined> decode();
+ 

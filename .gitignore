@@ -9,6 +9,11 @@ src-tauri/target/
 renderer-lab/target/
 servo-browser/target/
 servo-browser/.deps/
+# patched engine crates, recreated by servo-browser/patches/vendor.mjs
+servo-browser/patches/servo-script/
+servo-browser/patches/servo-script-bindings/
+servo-browser/patches/servo-net/
+servo-browser/patches/servo-storage/
 src-tauri/gen/schemas/
 
 # tauri updater signing key — NEVER commit

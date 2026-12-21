@@ -2,7 +2,7 @@
 
 This is a separate Windows desktop executable, not renderer-lab, an article extractor or a Tauri plugin. It embeds Servo 0.9.0 (SpiderMonkey, Stylo, WebRender) and the real zro React frontend in a winit window, with no Chromium/WebView2 fallback. Servo calls its page object a `WebView`; it is unrelated to Microsoft's WebView2. No separate Servo installation is needed.
 
-**Experimental, public demos only.** Do not use personal accounts, passwords, payment details, untrusted links or sensitive data. This is a single-process preview without Chrome's isolation. Site data (cookies, local storage, IndexedDB, HSTS) is kept in its own profile at `%LOCALAPPDATA%\zro-servo\profile`, never the production zro profile, so consent choices, sign-ins and the zro settings you pick (including the search engine) survive restarts. Cookies are written when the window closes normally. Pass `--private` for a throwaway session, or set `ZRO_SERVO_PROFILE` to use another folder. No automatic updates. No Chrome extensions, production download manager, DRM or video playback. This build does not enable the GStreamer backend. Sites that depend on unsupported web APIs may display incorrectly or not work.
+**Experimental, public demos only.** Do not use personal accounts, passwords, payment details, untrusted links or sensitive data. This is a single-process preview without Chrome's isolation. Site data (cookies, local storage, IndexedDB, HSTS) is kept in its own profile at `%LOCALAPPDATA%\zro-servo\profile`, never the production zro profile, so consent choices, sign-ins and the zro settings you pick (including the search engine) survive restarts. Cookies are written when the window closes normally. Pass `--private` for a throwaway session, or set `ZRO_SERVO_PROFILE` to use another folder. No automatic updates. No production download manager, DRM or video playback: this build does not enable Servo's GStreamer media backend, so YouTube and other video sites show their "can't play" message. Chrome extensions work with the differences listed under Extensions below. Sites that depend on unsupported web APIs may display incorrectly or not work.
 
 ### Start
 
@@ -15,11 +15,14 @@ uv pip install --only-binary :all: --target servo-browser/.deps/clang libclang==
 $env:LIBCLANG_PATH = (Resolve-Path servo-browser/.deps/clang/clang/native).Path
 # If VS 2026 selects headers that require Clang 19+, use matching VS 2022 headers:
 $env:BINDGEN_EXTRA_CLANG_ARGS = '-isystem "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.40.33807/include"'
+# Patched engine crates (lazy loading, media fix), see patches/README.md:
+cargo +1.100.1 fetch --locked --manifest-path servo-browser/Cargo.toml
+node servo-browser/patches/vendor.mjs
 cargo +1.100.1 build --locked --manifest-path servo-browser/Cargo.toml
 .\servo-browser\target\debug\zro-servo.exe
 ```
 
-Run the executable without arguments for the new-tab screen or pass an HTTP(S) URL (flags such as `--private` may come before or after it). Ctrl+L focuses the address bar. Enter navigates or searches. Ctrl+T / Ctrl+W open and close tabs. Ctrl+Up / Ctrl+Down cycle the list. Ctrl+R reloads and Alt+Left / Alt+Right traverse history. Ctrl+wheel changes page zoom. The same page surface is shared between tabs; switching hides the previous tab and shows the next without reloading it. There is no claim of lower memory or faster performance than Chrome, especially in this debug build.
+Run the executable without arguments for the new-tab screen or pass an HTTP(S) URL (flags such as `--private` may come before or after it). Ctrl+L focuses the address bar. Enter navigates or searches. Ctrl+T / Ctrl+W open and close tabs. Ctrl+Up / Ctrl+Down cycle the list. Ctrl+R reloads and Alt+Left / Alt+Right traverse history. Ctrl+wheel changes page zoom. The same page surface is shared between tabs; switching hides the previous tab and shows the next without reloading it. Measured speed and memory against Chrome are under Performance below; use the release build for any comparison.
 
 The Servo shell loads the built `dist/index.html` and assets via a dedicated, local-only resource delegate. Rebuild the frontend before rebuilding Rust when editing UI code. The original new tab and arcade use a separate content origin. The host implements a subset of the frontend's command/event contract; a visible button does not imply its native service is ported. No site receives that bridge. The Servo shell and pages share a process, not a security boundary.
 
@@ -29,6 +32,64 @@ Search verification pages. Google may ask unfamiliar clients to confirm they are
 
 Run Cargo from the repository root or from `servo-browser` so it picks up `.cargo/config.toml`. Stylo's compile-time worker stack is set to 8192 KiB; a complex Google search results page reproduced a fatal stack overflow on the 512 KiB default. The build does not turn off parallel layout.
 
+### Performance
+
+What the preview changes in the engine and the shell to load pages faster and use less memory. The engine changes are source patches, applied by `patches/vendor.mjs` (see `patches/README.md`):
+
+- **Lazy loading.** Servo 0.9 ignored `loading="lazy"`: it fetched and decoded every image and iframe on the page, and the load event waited for all of them. Backported from upstream (servo/servo#50809, #50842).
+- **Video without a media backend.** With no GStreamer, Servo's placeholder player never reported an error, so any page with a `<video>` waited for its load event forever. The element now fails at once as unsupported, as in a browser without that codec.
+- **Paced CSS animations.** Each frame of a CSS animation restyled and laid out the whole document. On Wikipedia, one small pulsing dot caused about 400 full layouts while the page loaded. Steady animations now update at a rate matched to what a layout of that page costs (at most a quarter of the time, never below 10 frames a second; cheap pages keep the full rate). Their first and last frames are never skipped.
+- **Layout threads.** Style and layout use half the logical cores (3 to 8) instead of Servo's fixed 3; the first layout of a large article is about 20% faster.
+- **Disk cache.** A persistent HTTP cache (256 MB, SQLite, oldest entries evicted first; upstream fix #50899 backported) is written when the browser closes. A revisit loads scripts, styles and images from disk; pages marked `max-age=0` (such as Wikipedia's HTML) still go to the network, as in Chrome.
+- **Memory.** Two earlier pages per tab stay alive for Back instead of Servo's 20. Hidden tabs are throttled by Servo; extension backgrounds start only when needed and close after 30 s idle.
+- **Heap.** The executable keeps the default Windows heap. The Segment Heap lowered private memory by a few percent but made DOM-heavy script 4 to 30% slower; mimalloc used 15 to 50% more memory. Both were measured and dropped.
+- **DOM removal.** Removing a node walked its whole subtree looking for `<slot>` elements, which only matter inside shadow trees. The walk now runs only there.
+- **Private sessions.** Servo 0.9 wrote IndexedDB data from private sessions into a `bottles` folder in the working directory, where it stayed after exit. Patched; see `patches/README.md`.
+
+Tried and not kept: cross-crate ThinLTO (no difference beyond noise, three times the build time), off-thread script compilation (`dom_script_asynch`, off upstream too, no clear gain) and Servo's async HTML tokenizer (no gain).
+
+Where the time goes on a cold load. On a local copy of the Wikipedia article (same file for both browsers), Servo reaches DOMContentLoaded sooner than Chrome (about 300 vs 380 ms) and, with the page's scripts removed, also fires the load event sooner (about 450 to 520 vs 530 to 600 ms). With scripts, the load event comes later (about 700 vs 430 to 550 ms): the page's main thread is busy almost without a break until then. Plain JavaScript is not the cause (SpiderMonkey matches V8 on loops and object code). DOM calls are: in Servo they cost 3 to 10 times more than in Chrome, and `innerHTML` about 100 times more (`bench/dom.html`, 20,000 nodes). Sampling profiles show that cost spread across rooting, node insertion and removal, element creation and the HTML fragment parser, with no single hot spot left to remove.
+
+Diagnostics: `ZRO_SAMPLE=<file>` samples the page's script thread for `ZRO_SAMPLE_SECS` seconds; with a `ZRO_LINK_MAP=1` build, `node bench/symbolize.mjs <file> target/release/deps/zro_servo.map` prints the hottest functions. `ZRO_PREFS='{"pref_name": value}'` overrides any Servo preference, `ZRO_SERVO_TIME_PROFILE=<file>` writes Servo's per-category time profile, `ZRO_LAYOUT_THREADS=<n>` overrides the thread count, `ZRO_SERVO_LOG=<filter>` turns on engine logs (for example `net=debug`).
+
+Measured on a Ryzen 9 5900HS laptop (release build, Chrome 159 headless, ranges over 3 to 5 runs). Same local copy of the Wikipedia article for both browsers, so the network does not decide the result:
+
+| ms | Chrome DCL / load | Servo DCL / load |
+|---|---|---|
+| Article as served | 375-439 / 425-546 | 300-340 / 700-790 |
+| Article without its scripts | 62-99 / 529-599 | 144-180 / 451-525 |
+
+DOM micro-benchmark (`bench/dom.html`, 20,000 nodes), best of two runs, ms:
+
+| | createElement | className | textContent | appendChild (connected) | remove | innerHTML (3,000 fragments) |
+|---|---|---|---|---|---|---|
+| Chrome | 12.5 | 10.4 | 20.4 | 3.8 | 1.6 | 3.8 |
+| Servo | 37.7 | 45.2 | 56.3 | 23.7 | 45.4 | 401 |
+
+Live sites (`node bench/run.mjs`) depend on the network as much as on the browser: in one evening run Chrome itself was two to three times slower than in a morning run, so compare only runs taken together. Interleaved with the previous build, this build loaded w3schools.com faster (load 4.2 to 5.0 s against 5.6 to 6.0 s on that slow network).
+
+### Extensions
+
+The preview runs the Chrome extensions production zro has installed. It reads them from their folders (never writes there) and keeps its own list, settings and extension storage in the profile, so production zro is not affected. Extensions installed in production later appear at the next start. Settings > Extensions can turn one off or remove it; removing asks first, deletes only the preview's copy of its data, and keeps it out of the preview from then on. `ZRO_SERVO_EXTENSIONS=C:\path\one;C:\path\two` adds unpacked folders for development, and `--no-extensions` starts without any.
+
+What works:
+
+- Content scripts from the manifest and from `chrome.scripting.registerContentScripts`: `matches`, exclusions and globs, `run_at`, `all_frames`, `world`, and CSS. Scripts up to 256 KB are installed with the page; larger ones (RoValra's is 10 MB) are sent only to pages they match, instead of being parsed on every page.
+- `chrome.storage` (`local`, `sync`, `session`) with `onChanged`, saved to the profile.
+- Messaging between content scripts and the background (`runtime.sendMessage`, `onMessage`, `tabs.sendMessage`), `i18n`, `runtime.getURL`, `getManifest`, `web_accessible_resources`.
+- Background service workers, scripts and pages, started on demand the way Chrome treats MV3 service workers: after an install or update (`onInstalled`), at launch only if they listen for `onStartup`, and when a message, alarm or tab event they listen for arrives (tab events only for sites the extension has access to). Each closes after 30 idle seconds, so idle extensions cost no memory.
+- `alarms`, `tabs` (query, get, create, update, reload), `windows`, `scripting.executeScript` and `insertCSS`, `action` popups (opened in a tab), options pages, `management.getSelf`, `permissions`.
+- `declarativeNetRequest`: static rulesets, dynamic and session rules with `block`, `allow`, `allowAllRequests`, `upgradeScheme` and `redirect`. uBlock Origin Lite's default lists (18,230 rules) load on a background thread and are indexed by domain and by a token from each URL filter, so a request only looks at rules that could match it.
+
+Differences from Chrome, all coming from Servo not having isolated worlds:
+
+- Content scripts run in the page's own JavaScript world with a private `chrome` object. A page can see what they add to the DOM and to shared prototypes, as with Chrome's `world: "MAIN"`. Use extensions you trust, on sites you trust.
+- Extension files are exempt from the page's Content Security Policy, as `chrome-extension:` files are in Chrome (see `patches/README.md`). On sites that enforce Trusted Types (YouTube), HTML set by extension code is let through a private policy; the page's own code stays enforced.
+- A content script `fetch` that the page's policy refuses is retried from the extension's own origin, still under CORS. `import()` of an extension module gets the extension's `chrome`.
+- Not available: blocking `webRequest`, `modifyHeaders` rules, `identity` sign-in, the `cookies` API, long-lived ports (`runtime.connect` disconnects at once), offscreen documents, native messaging, and installing from the Web Store (install in production zro instead).
+
+External apps. A page may open `roblox-player:`, `steam:`, `mailto:` and a few other app links after a click (the Roblox Play button). Any other scheme is refused.
+
 ### Reproduce the engine checks
 
 ```powershell
@@ -36,8 +97,8 @@ Run Cargo from the repository root or from `servo-browser` so it picks up `.carg
 .\servo-browser\target\debug\zro-servo.exe --check-react
 ```
 
-Both checks first mount the bundled UI and arcade and submit through the React address bar, and always use throwaway storage. The local check also fails if any of the enabled web platform features is missing. The first runs a loopback server with JS modules, CSS Grid and a JSON endpoint. It sends a pointer down/up into the engine and checks handler results and history across a real tab switch. The second requests the public [React TodoMVC demo](https://todomvc.com/examples/react/dist/) and exercises a task through DOM events. Both checks are opt-in and use the same compositor as normal browsing; frames are written to `servo-browser/target/local.png` and `react.png`. No desktop screenshots or OS input are needed. A check exiting with a nonzero code is a failure.
+Both checks first mount the bundled UI and arcade and submit through the React address bar, and always use throwaway storage and no extensions. The local check also fails if any of the enabled web platform features is missing. The first runs a loopback server with JS modules, CSS Grid and a JSON endpoint. It sends a pointer down/up into the engine and checks handler results and history across a real tab switch. The second requests the public [React TodoMVC demo](https://todomvc.com/examples/react/dist/) and exercises a task through DOM events. Both checks are opt-in and use the same compositor as normal browsing; frames are written to `servo-browser/target/local.png` and `react.png`. No desktop screenshots or OS input are needed. A check exiting with a nonzero code is a failure.
 
-Parity snapshots: `zro-servo.exe --capture https://example.org` opens one page in a new tab with the profile (add `--private` for a clean one), waits 15 seconds, saves `target/capture.png` and prints a short report (title, page height, images, broken images, style sheets, loaded fonts). Compare it with the same page in Chrome at the same window size.
+Parity snapshots: `zro-servo.exe --capture https://example.org` opens one page in a new tab with the profile (add `--private` for a clean one), waits 15 seconds (`ZRO_CAPTURE_WAIT` changes that), saves `target/capture.png` and prints a short report (title, page height, images, broken images, style sheets, loaded fonts, requests blocked by extension rules, memory). `ZRO_CAPTURE_JS` adds a script whose result is printed; `ZRO_SERVO_CONSOLE=1` prints page console messages. Compare it with the same page in Chrome at the same window size.
 
 Optional network regression check: `zro-servo.exe --check-search` submits the literal query `lol` to Google. It cannot guarantee results or prevent Google from requesting verification. The saved `target/search.png` can include identifying information from the response; keep it private.

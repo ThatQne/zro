@@ -1,6 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod checks;
+mod dnr;
+mod ext;
+mod ext_host;
 mod input;
+#[cfg(windows)]
+mod sampler;
 mod toolbar;
 use euclid::{
     Scale,
@@ -57,6 +62,126 @@ struct Delegate {
     closed: RefCell<Vec<servo::WebViewId>>,
     crashed: RefCell<Vec<servo::WebViewId>>,
     dirty: Cell<bool>,
+    ext: Rc<ext::Extensions>,
+}
+
+/// Apps a page may open through a link after a click, as Chrome does once
+/// the user allows it. Anything else (ms-msdt:, search-ms:, file:) is refused.
+const EXTERNAL: &[&str] = &[
+    "roblox-player", "roblox", "roblox-studio", "roblox-studio-auth", "steam", "mailto",
+    "tel", "discord", "spotify", "zoommtg", "msteams", "slack",
+];
+
+fn open_external(url: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(url)
+        .spawn();
+}
+
+/// Ask before something that can't be undone, like production zro does.
+pub fn confirm(window: &Window, title: &str, text: &str) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        use winit::raw_window_handle::RawWindowHandle;
+        let owner = match window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as _,
+            _ => std::ptr::null_mut(),
+        };
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (t, b) = (wide(title), wide(text));
+        return MessageBoxW(owner, b.as_ptr(), t.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+            == IDYES;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// System memory for the tab scheduler, and this process's own use.
+pub fn memory_sample() -> Value {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::{ProcessStatus::*, SystemInformation::*, Threading::*};
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        let mut p: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        p.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let own = K32GetProcessMemoryInfo(GetCurrentProcess(), (&mut p as *mut PROCESS_MEMORY_COUNTERS_EX).cast(), p.cb) != 0;
+        if GlobalMemoryStatusEx(&mut m) != 0 {
+            return json!({
+                "total_mb": m.ullTotalPhys / 1048576,
+                "available_mb": m.ullAvailPhys / 1048576,
+                "process_mb": if own { p.WorkingSetSize as u64 / 1048576 } else { 0 },
+                "private_mb": if own { p.PrivateUsage as u64 / 1048576 } else { 0 },
+            });
+        }
+    }
+    Value::Null
+}
+
+impl Delegate {
+    /// Apply extension network rules to one request.
+    fn filter(&self, v: &WebView, load: servo::WebResourceLoad) {
+        let engine = self.ext.dnr.borrow();
+        if engine.count == 0 {
+            return;
+        }
+        let r = load.request();
+        let url = r.url.as_url();
+        if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+            return;
+        }
+        let host = url.host_str().unwrap_or("").trim_end_matches('.');
+        let main = r.is_for_main_frame;
+        let kind = dnr::kind(&format!("{:?}", r.destination), main);
+        let referrer = r.referrer_url.as_ref().and_then(|u| u.host_str().map(str::to_owned));
+        let page = v.url().and_then(|u| u.host_str().map(str::to_owned));
+        let initiator = if main { referrer } else { referrer.or(page) };
+        let method = r.method.as_str().to_ascii_lowercase();
+        let req = dnr::Request {
+            url: url.as_str(),
+            host,
+            kind,
+            initiator: initiator.as_deref(),
+            method: &method,
+        };
+        let empty = Default::default();
+        let allow = self.ext.allow_all.borrow();
+        let allowed = if main { &empty } else { allow.get(&v.id()).unwrap_or(&empty) };
+        let (outcome, allow_all) = engine.check(&req, allowed);
+        drop(allow);
+        if main {
+            let mut a = self.ext.allow_all.borrow_mut();
+            if allow_all.is_empty() {
+                a.remove(&v.id());
+            } else {
+                a.insert(v.id(), allow_all.into_iter().collect());
+            }
+        }
+        drop(engine);
+        match outcome {
+            dnr::Outcome::None => {}
+            dnr::Outcome::Block => {
+                self.ext.blocked.set(self.ext.blocked.get() + 1);
+                let response = servo::WebResourceResponse::new(url.clone());
+                load.intercept(response).cancel();
+            }
+            dnr::Outcome::Redirect(to) => {
+                let mut response = servo::WebResourceResponse::new(url.clone());
+                response.status_code = http::StatusCode::TEMPORARY_REDIRECT;
+                if let Ok(h) = http::HeaderValue::from_str(&to) {
+                    response.headers.insert(http::header::LOCATION, h);
+                }
+                load.intercept(response).finish();
+            }
+            dnr::Outcome::ExtensionPath(id, path) => {
+                self.ext.blocked.set(self.ext.blocked.get() + 1);
+                self.ext.serve_own(&id, &path, load);
+            }
+        }
+    }
 }
 
 impl WebViewDelegate for Delegate {
@@ -69,17 +194,45 @@ impl WebViewDelegate for Delegate {
             self.popups.borrow_mut().push((parent.id(), request));
         }
     }
-    fn request_navigation(&self, _: WebView, r: servo::NavigationRequest) {
-        if !matches!(r.url.scheme(), "https" | "http" | "about" | "data" | "blob") {
-            r.deny();
+    fn request_navigation(&self, v: WebView, r: servo::NavigationRequest) {
+        let scheme = r.url.scheme();
+        if matches!(scheme, "https" | "http" | "about" | "data" | "blob") {
+            return;
+        }
+        let clicked = self.gesture.get().is_some_and(|(id, time, _)| {
+            id == v.id() && time.elapsed() < Duration::from_secs(10)
+        });
+        if clicked && EXTERNAL.contains(&scheme) {
+            open_external(r.url.as_str());
+        }
+        r.deny();
+    }
+    fn show_console_message(&self, v: WebView, level: servo::ConsoleLogLevel, message: String) {
+        if let Some(rest) = message.strip_prefix("\u{1}zx\u{1}") {
+            if let Ok(m) = serde_json::from_str::<Value>(rest) {
+                if m["s"].as_str() == Some(self.ext.secret.as_str()) {
+                    self.ext.inbox.borrow_mut().push((v, m));
+                }
+            }
+            return;
+        }
+        if self.ext.console {
+            eprintln!("[{level:?}] {message}");
         }
     }
     fn notify_new_frame_ready(&self, _: WebView) {
         self.dirty.set(true);
         self.window.request_redraw();
     }
-    fn load_web_resource(&self, _: WebView, load: servo::WebResourceLoad) {
-        toolbar::new_tab(load);
+    fn load_web_resource(&self, v: WebView, load: servo::WebResourceLoad) {
+        let host = load.request().url.as_url().host_str().unwrap_or("");
+        if host.ends_with(ext::SUFFIX) {
+            self.ext.serve(&v, load);
+        } else if host == "zro-new.invalid" {
+            toolbar::new_tab(load);
+        } else {
+            self.filter(&v, load);
+        }
     }
     fn notify_page_title_changed(&self, v: WebView, title: Option<String>) {
         if let Some(title) = title {
@@ -143,6 +296,8 @@ struct Browser {
     pointer: DevicePoint,
     mods: ModifiersState,
     test: Option<checks::Check>,
+    ext: Rc<ext::Extensions>,
+    host: ext_host::Host,
 }
 fn blank() -> Url {
     Url::parse("about:blank").unwrap()
@@ -194,14 +349,18 @@ fn destination(text: &str) -> Option<Url> {
 /// `--private` and the engine checks use throwaway storage instead.
 /// `ZRO_SERVO_PROFILE` points it elsewhere, for tests.
 fn profile_dir() -> Option<std::path::PathBuf> {
-    let dir = match std::env::var_os("ZRO_SERVO_PROFILE") {
+    let dir = profile_path()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn profile_path() -> Option<std::path::PathBuf> {
+    Some(match std::env::var_os("ZRO_SERVO_PROFILE") {
         Some(dir) => std::path::PathBuf::from(dir),
         None => std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join("zro-servo")
             .join("profile"),
-    };
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+    })
 }
 
 /// First command-line argument that is not a `--flag`.
@@ -214,10 +373,28 @@ fn startup_target() -> Option<String> {
 /// constructable stylesheets, IndexedDB, modern CSS layout). APIs that need
 /// embedder UI this shell does not have (notifications, clipboard prompts,
 /// geolocation) stay off.
-fn web_preferences() -> servo::Preferences {
+fn web_preferences(profile: Option<&std::path::Path>) -> servo::Preferences {
     servo::Preferences {
         network_local_directory_listing_enabled: false,
-        network_http_cache_size: 1024,
+        // Bodies kept in RAM; the disk cache below holds the rest, so a large
+        // in-memory cache would only cost memory.
+        network_http_cache_size: 512,
+        // Persistent HTTP cache (SQLite, LRU by size) so a repeat visit
+        // reads scripts, styles and images from disk instead of the network.
+        network_http_disk_cache: profile
+            .map(|p| p.join("http-cache.sqlite3").to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        network_http_disk_cache_size: 256 * 1024 * 1024,
+        // Servo keeps up to 20 earlier pages per tab fully alive for Back.
+        // Keep the two most recent ones, like a small back/forward cache;
+        // older entries reload, mostly from the disk cache.
+        session_history_max_length: 2,
+        // Style and layout run on a thread pool. Servo's default of 3 leaves
+        // most of a modern CPU idle; half the logical cores, up to 8, cut the
+        // first layout of a large page (Wikipedia) by about 20% in our tests.
+        layout_threads: std::thread::available_parallelism()
+            .map(|n| (n.get() as u64 / 2).clamp(3, 8))
+            .unwrap_or(3),
         dom_webgl2_enabled: true,
         dom_adoptedstylesheet_enabled: true,
         dom_fontface_enabled: true,
@@ -270,7 +447,39 @@ impl Browser {
             || std::env::args().any(|a| a == "--private");
         opts.config_dir = if private { None } else { profile_dir() };
         opts.temporary_storage = opts.config_dir.is_none();
-        let preferences = web_preferences();
+        // Diagnosis: ZRO_SERVO_TIME_PROFILE=<file> writes Servo's per-category
+        // time profile (script, layout, style, painting) there.
+        if let Some(path) = std::env::var_os("ZRO_SERVO_TIME_PROFILE") {
+            opts.time_profiling = Some(servo::OutputOptions::FileName(
+                path.to_string_lossy().into_owned(),
+            ));
+        }
+        // Engine checks run without extensions; captures and normal runs use
+        // the ones production zro has installed.
+        let ext = Rc::new(ext::Extensions::load(
+            opts.config_dir.clone(),
+            test.as_ref().is_none_or(|t| t.uses_profile())
+                && !std::env::args().any(|a| a == "--no-extensions"),
+        ));
+        let mut preferences = web_preferences(opts.config_dir.as_deref());
+        // Override for measuring: ZRO_LAYOUT_THREADS=<n>.
+        if let Some(n) = std::env::var("ZRO_LAYOUT_THREADS").ok().and_then(|v| v.parse().ok()) {
+            preferences.layout_threads = n;
+        }
+        // Override for measuring: ZRO_PREFS='{"pref_name": value, ...}'.
+        if let Ok(json) = std::env::var("ZRO_PREFS") {
+            let merged = serde_json::from_str::<serde_json::Value>(&json).and_then(|over| {
+                let mut all = serde_json::to_value(&preferences)?;
+                if let (Some(all), Some(over)) = (all.as_object_mut(), over.as_object()) {
+                    all.extend(over.clone());
+                }
+                serde_json::from_value(all)
+            });
+            match merged {
+                Ok(merged) => preferences = merged,
+                Err(error) => eprintln!("ZRO_PREFS ignored: {error}"),
+            }
+        }
         let servo = ServoBuilder::default()
             .opts(opts)
             .preferences(preferences)
@@ -284,7 +493,9 @@ impl Browser {
             gesture: Default::default(),
             closed: Default::default(),
             crashed: Default::default(),
+            ext: ext.clone(),
         });
+        ext.install(&servo);
         let chrome = Rc::new(toolbar::Shell {
             window: window.clone(),
             dirty: Cell::new(true),
@@ -327,6 +538,8 @@ impl Browser {
             pointer: DevicePoint::new(-1., -1.),
             mods: Default::default(),
             test,
+            ext,
+            host: ext_host::Host::new(),
         }
     }
 
@@ -362,6 +575,13 @@ impl Browser {
         let old = self.tabs.remove(i);
         self.ids.remove(i);
         old.hide();
+        let tab_id = self.ext.tab_id(old.id());
+        self.bg_event("tabs.onRemoved", json!([tab_id, {"windowId":1,"isWindowClosing":false}]));
+        for h in self.ext.hosts.borrow_mut().values_mut() {
+            h.remove(&old.id());
+        }
+        self.ext.allow_all.borrow_mut().remove(&old.id());
+        self.ext.tab_ids.borrow_mut().remove(&old.id());
         self.delegate
             .crashed
             .borrow_mut()
@@ -380,10 +600,16 @@ impl Browser {
     fn command(&mut self, cmd: &str, args: Value) {
         let id = args["id"].as_str().unwrap_or("");
         let tab = self.ids.iter().position(|t| t == id);
+        let ext = self.ext.clone();
         let url = || {
             let s = args["url"].as_str()?;
             if s == "zro://newtab" {
                 return Url::parse(toolbar::NEW).ok();
+            }
+            if s.starts_with("chrome-extension://") || s.contains(ext::SUFFIX) {
+                return ext
+                    .grant(s)
+                    .filter(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| h.ends_with(ext::SUFFIX)));
             }
             let u = Url::parse(s).ok()?;
             (u == blank()
@@ -409,6 +635,7 @@ impl Browser {
                 let Some(u) = url() else { return };
                 let page = WebViewBuilder::new(&self.servo, self.surface.clone())
                     .delegate(self.delegate.clone())
+                    .user_content_manager(self.ext.install_once(&self.servo))
                     .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))
                     .url(u)
                     .build();
@@ -465,6 +692,39 @@ impl Browser {
             "minimize_window" => self.window.set_minimized(true),
             "close_window" => self.quit = true,
             "error" => eprintln!("Chrome error: {}", args["message"]),
+            "call" => {
+                let name = args["cmd"].as_str().unwrap_or("").to_string();
+                let result = if name == "remove_extension" {
+                    let ext_id = args["args"]["extId"].as_str().unwrap_or("");
+                    let label = self
+                        .ext
+                        .list
+                        .borrow()
+                        .iter()
+                        .find(|x| x.id == ext_id)
+                        .map(|x| x.name.clone())
+                        .unwrap_or_else(|| ext_id.to_string());
+                    if confirm(
+                        &self.window,
+                        "Remove extension?",
+                        &format!("Remove \"{label}\" from the Servo preview? Its settings here are deleted. Production zro keeps its copy."),
+                    ) {
+                        self.ui_call(&name, &args["args"])
+                    } else {
+                        Ok(json!(false))
+                    }
+                } else {
+                    self.ui_call(&name, &args["args"])
+                };
+                let (ok, value) = match result {
+                    Ok(v) => (true, v),
+                    Err(e) => (false, json!(e)),
+                };
+                self.ui.evaluate_javascript(
+                    format!("window.__zroReply?.({},{ok},{value})", args["n"]),
+                    |_| {},
+                );
+            }
             _ => (),
         }
         self.window.request_redraw();
@@ -504,12 +764,14 @@ impl Browser {
             let v = request
                 .builder(self.surface.clone())
                 .delegate(self.delegate.clone())
+                .user_content_manager(self.ext.install_once(&self.servo))
                 .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))
                 .build();
             v.hide();
             self.pending_popup = Some((v, background));
         }
         for (id, event, mut payload) in self.delegate.updates.take() {
+            self.page_event(id, event);
             if let Some(i) = self.tabs.iter().position(|v| v.id() == id) {
                 payload["id"] = json!(self.ids[i]);
                 self.emit(event, payload);
@@ -527,6 +789,9 @@ impl Browser {
                 }
             }
         }
+        // After navigation updates, so a new page's scripts register after
+        // the old page's registrations are cleared.
+        self.ext_process();
     }
 
     fn draw(&mut self) {
@@ -851,6 +1116,10 @@ impl ApplicationHandler<Wake> for App {
                 el.exit();
                 return;
             }
+            el.set_control_flow(match b.ext_tick() {
+                Some(t) => ControlFlow::WaitUntil(t),
+                None => ControlFlow::Wait,
+            });
             if let Some(mut test) = b.test.take() {
                 // Only the real waker may drive Servo. A test-only pump would
                 // mask a broken event loop when the visible window is idle.
@@ -869,11 +1138,23 @@ impl ApplicationHandler<Wake> for App {
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(mut b) = self.browser.take() {
+            b.ext.flush();
+            b.host.bgs.clear();
             b.tabs.clear();
+            // Servo writes its HTTP cache to disk only when asked: the
+            // memory cache moves there so the next launch starts warm.
+            if b.ext.persistent() {
+                b.servo.network_manager().store_http_cache_to_disk();
+            }
         }
     }
 }
 fn main() {
+    #[cfg(windows)]
+    sampler::start();
+    if let Ok(filter) = std::env::var("ZRO_SERVO_LOG") {
+        env_logger::Builder::new().parse_filters(&filter).format_timestamp_millis().init();
+    }
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let el = EventLoop::with_user_event().build().unwrap();
     let mut app = App {

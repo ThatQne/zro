@@ -1,0 +1,19 @@
+<!-- DOM micro-benchmark: open in Servo (zro-servo.exe --capture <url> with ZRO_CAPTURE_JS=R) and in Chrome; results in document.title and window.R, milliseconds. -->
+<!doctype html><title>d</title><body><script>
+const r={};const N=20000;let t,els=[];
+const T=(k,f)=>{t=performance.now();f();r[k]=Math.round((performance.now()-t)*10)/10};
+T('create',()=>{for(let i=0;i<N;i++)els.push(document.createElement('span'))});
+T('className',()=>{for(let i=0;i<N;i++)els[i].className='c'+(i%7)});
+T('textContent',()=>{for(let i=0;i<N;i++)els[i].textContent='t'+i});
+const d=document.createElement('div');
+T('appendDetached',()=>{for(let i=0;i<N;i++)d.appendChild(els[i])});
+T('attach',()=>document.body.appendChild(d));
+T('qsa',()=>d.querySelectorAll('.c3').length);
+T('getById',()=>{for(let i=0;i<N;i++)document.getElementById('x')});
+T('setAttrConnected',()=>{for(let i=0;i<5000;i++)els[i].setAttribute('data-x',i)});
+T('classListConnected',()=>{for(let i=0;i<5000;i++)els[i].classList.add('k')});
+T('appendConnected',()=>{const p=document.createElement('div');document.body.appendChild(p);for(let i=0;i<5000;i++)p.appendChild(document.createElement('i'))});
+T('innerHTML',()=>{const p=document.createElement('div');document.body.appendChild(p);p.innerHTML='<p class=a>x<b>y</b></p>'.repeat(3000)});
+T('remove',()=>d.remove());
+window.R=JSON.stringify(r);document.title=window.R;
+</script>

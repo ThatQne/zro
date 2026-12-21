@@ -1,0 +1,30 @@
+diff --git a/client_storage.rs b/client_storage.rs
+index 913df3d..97913d2 100644
+--- a/client_storage.rs
++++ b/client_storage.rs
+@@ -73,7 +73,11 @@ impl SqliteEngine {
+         Self::init(&connection)?;
+         Ok(SqliteEngine {
+             connection,
+-            base_dir: PathBuf::new(),
++            // zro: an empty base put IndexedDB files in the working
++            // directory, where they outlived the session.
++            base_dir: std::env::temp_dir()
++                .join("servo-clientstorage")
++                .join(uuid::Uuid::new_v4().to_string()),
+         })
+     }
+ 
+@@ -703,8 +707,10 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
+         thread::Builder::new()
+             .name("ClientStorageThread".to_owned())
+             .spawn(move || {
+-                // Keep temp_dir alive while the thread runs.
+-                let _ = temp_dir;
++                // Keep temp_dir alive while the thread runs. zro: `let _ =`
++                // does not capture it in a closure, so the directory was
++                // deleted before the engine opened its database there.
++                let _temp_dir = temp_dir;
+                 let engine = SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
+                     warn!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
+                     SqliteEngine::memory().unwrap()

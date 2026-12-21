@@ -2,12 +2,24 @@
 // or native API injection into content pages, including the new tab.
 (() => {
   let seq = 0;
-  const commands = [], callbacks = new Map(), listeners = new Map(), pages = new Map();
+  const commands = [], callbacks = new Map(), listeners = new Map(), pages = new Map(), calls = new Map();
   const send = (cmd, args = {}) => {
     commands.push([cmd, args]);
     document.title = 'zro:' + (++seq);
   };
   window.__zroDrain = () => commands.splice(0);
+  // Commands the shell answers.
+  const call = (cmd, args) => new Promise((resolve, reject) => {
+    const n = ++seq;
+    calls.set(n, { resolve, reject });
+    send('call', { n, cmd, args });
+  });
+  window.__zroReply = (n, ok, value) => {
+    const c = calls.get(n);
+    if (!c) return;
+    calls.delete(n);
+    ok ? c.resolve(value) : c.reject(new Error(String(value)));
+  };
   window.__zroEmit = (event, payload) => {
     if (event === 'page-closed') {
       if (payload.active) window.__zroEmit('shortcut', { combo: 'close-tab' });
@@ -51,10 +63,16 @@
         case 'minimize_window': case 'maximize_window': case 'close_window':
         case 'start_drag': case 'focus_main':
           send(cmd, args); return;
-        case 'list_extensions': case 'list_downloads': case 'list_passwords':
+        case 'list_extensions': case 'get_extension_icon': case 'set_extension_enabled':
+        case 'remove_extension': case 'reload_extension': case 'open_extension_popup':
+        case 'get_shield_stats': case 'get_resource_sample':
+          return call(cmd, args);
+        case 'list_downloads': case 'list_passwords':
         case 'list_ollama_models': case 'list_openai_models': case 'search_suggest':
         case 'get_performance_trace': case 'get_cookies': return [];
-        case 'get_shield_stats': return { blocked: 0, scrubbed: 0, ready: false };
+        // Servo already throttles hidden WebViews (timers, animation frames),
+        // which is what freezing a background tab means.
+        case 'suspend_tab': case 'resume_tab': return;
         case 'log_js': case 'set_background_budget': return;
         default: throw new Error(cmd + ' is unavailable in the Servo preview');
       }
