@@ -1,0 +1,412 @@
+diff --git a/lib.rs b/lib.rs
+index 765ba73..850f64d 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -19,6 +19,25 @@ static ALLOC: crate::tracking::AccountingAlloc<Allocator> =
+ #[cfg(feature = "allocation-tracking")]
+ mod tracking;
+ 
++// zro: per-thread small-block cache in front of the Windows heap.
++#[cfg(windows)]
++mod small_cache;
++
++#[cfg(windows)]
++pub use small_cache::thread_cache;
++
++/// Control of the calling thread's small-block cache (Windows only; a no-op elsewhere).
++#[cfg(not(windows))]
++pub mod thread_cache {
++    pub fn enable(_budget: usize, _keep: usize) {}
++    pub fn idle() {}
++    pub fn trim(_keep: usize) {}
++    pub fn disable() {}
++    pub fn cached_bytes() -> usize {
++        0
++    }
++}
++
+ pub fn is_tracking_unmeasured() -> bool {
+     cfg!(feature = "allocation-tracking")
+ }
+@@ -191,7 +210,7 @@ mod platform {
+ 
+ #[cfg(windows)]
+ mod platform {
+-    pub use std::alloc::System as Allocator;
++    pub use crate::small_cache::Allocator;
+     use std::os::raw::c_void;
+ 
+     use windows_sys::Win32::Foundation::FALSE;
+diff --git a/small_cache.rs b/small_cache.rs
+new file mode 100644
+index 0000000..b0397e2
+--- /dev/null
++++ b/small_cache.rs
+@@ -0,0 +1,367 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: a per-thread cache of small freed blocks in front of the Windows
++//! process heap.
++//!
++//! A DOM node costs several small heap blocks (the node, its attribute
++//! storage, attribute values, text), and the garbage collector frees them in
++//! bulk when it sweeps. The process heap takes roughly 150-250 ns for each of
++//! those calls on this workload, which made the heap a third of the time of
++//! cloning DOM trees and nearly all of garbage collection time.
++//!
++//! Threads that opt in with [`thread_cache::enable`] keep freed blocks of up
++//! to 1 KiB on one singly linked list per 16-byte size class and hand them
++//! back out on the next allocation of that class, up to a byte budget. The
++//! owner trims the cache whenever it goes idle, so memory that is not being
++//! reused returns to the process heap. Every thread that has not opted in has
++//! a budget of 0 and goes straight to the heap, as before.
++//!
++//! Blocks are plain process-heap blocks rounded up to their class size (the
++//! heap's own granularity is 16 bytes, so the rounding costs no memory). That
++//! keeps them interchangeable: a block allocated on one thread may be freed
++//! into another thread's cache, or freed to the heap after travelling
++//! through a cache, and every block of a class is large enough for any layout
++//! of that class.
++
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::cell::UnsafeCell;
++use std::ffi::c_void;
++use std::ptr;
++use std::sync::atomic::{AtomicPtr, Ordering};
++
++use windows_sys::Win32::System::Memory::{
++    GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree, HeapReAlloc,
++};
++
++/// Size class width, and the alignment of every process-heap block on 64-bit Windows.
++const GRANULE: usize = 16;
++/// Number of size classes: blocks of up to `GRANULE * CLASSES` bytes are cached.
++const CLASSES: usize = 64;
++const MAX_SMALL: usize = GRANULE * CLASSES;
++
++struct Cache {
++    /// Head of each class's free list. The link to the next block is stored in
++    /// the first word of each free block, XORed with `key`.
++    heads: [*mut u8; CLASSES],
++    /// Bytes currently held on the free lists.
++    bytes: usize,
++    /// Most bytes the free lists may hold; 0 disables the cache.
++    budget: usize,
++    /// Bytes [`thread_cache::idle`] leaves cached.
++    keep: usize,
++    /// Per-thread value mixed into the stored links, so that a stray write to
++    /// freed memory does not turn into a chosen pointer on the next allocation.
++    key: usize,
++}
++
++thread_local! {
++    // No destructor, so accessing it never allocates and it is usable at any
++    // point of the thread's life, including while other thread-locals are
++    // being torn down.
++    static CACHE: UnsafeCell<Cache> = const {
++        UnsafeCell::new(Cache {
++            heads: [ptr::null_mut(); CLASSES],
++            bytes: 0,
++            budget: 0,
++            keep: 0,
++            key: 0,
++        })
++    };
++}
++
++static HEAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
++
++#[inline]
++fn heap() -> *mut c_void {
++    let heap = HEAP.load(Ordering::Relaxed);
++    if !heap.is_null() {
++        return heap;
++    }
++    let heap = unsafe { GetProcessHeap() };
++    HEAP.store(heap, Ordering::Relaxed);
++    heap
++}
++
++/// The size class of a block of `size` bytes, if it is small enough to cache.
++#[inline]
++fn class_of(size: usize) -> Option<usize> {
++    if size <= MAX_SMALL {
++        Some(size.saturating_sub(1) / GRANULE)
++    } else {
++        None
++    }
++}
++
++#[inline]
++fn class_size(class: usize) -> usize {
++    (class + 1) * GRANULE
++}
++
++#[inline]
++fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
++    // SAFETY: the cache is only ever touched by its own thread, and no
++    // reference to it outlives this call (nothing in here allocates).
++    CACHE.with(|cache| f(unsafe { &mut *cache.get() }))
++}
++
++impl Cache {
++    #[inline]
++    fn pop(&mut self, class: usize) -> *mut u8 {
++        let head = self.heads[class];
++        if head.is_null() {
++            return head;
++        }
++        // SAFETY: `head` is a free block of at least GRANULE bytes owned by this list.
++        let next = unsafe { (head as *const usize).read() } ^ self.key;
++        if next % GRANULE != 0 {
++            // The free block was written to after it was freed.
++            std::process::abort();
++        }
++        self.heads[class] = next as *mut u8;
++        self.bytes -= class_size(class);
++        head
++    }
++
++    /// Keep `block` for reuse; false if the budget is full.
++    #[inline]
++    fn push(&mut self, class: usize, block: *mut u8) -> bool {
++        let size = class_size(class);
++        if self.bytes + size > self.budget {
++            return false;
++        }
++        // SAFETY: `block` was just freed by its owner and is at least GRANULE bytes.
++        unsafe { (block as *mut usize).write(self.heads[class] as usize ^ self.key) };
++        self.heads[class] = block;
++        self.bytes += size;
++        true
++    }
++
++    /// Return cached blocks to the heap until at most `keep` bytes remain,
++    /// largest classes first.
++    fn trim(&mut self, keep: usize) {
++        let heap = heap();
++        for class in (0..CLASSES).rev() {
++            while self.bytes > keep {
++                let block = self.pop(class);
++                if block.is_null() {
++                    break;
++                }
++                unsafe { HeapFree(heap, 0, block as *const c_void) };
++            }
++        }
++    }
++}
++
++/// The global allocator: [`System`] for over-aligned layouts, the process
++/// heap with per-thread caching for everything else.
++pub struct Allocator;
++
++unsafe impl GlobalAlloc for Allocator {
++    #[inline]
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        if layout.align() > GRANULE {
++            return unsafe { System.alloc(layout) };
++        }
++        let Some(class) = class_of(layout.size()) else {
++            return unsafe { HeapAlloc(heap(), 0, layout.size()) as *mut u8 };
++        };
++        let block = with_cache(|cache| cache.pop(class));
++        if !block.is_null() {
++            return block;
++        }
++        unsafe { HeapAlloc(heap(), 0, class_size(class)) as *mut u8 }
++    }
++
++    #[inline]
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        if layout.align() > GRANULE {
++            return unsafe { System.alloc_zeroed(layout) };
++        }
++        let Some(class) = class_of(layout.size()) else {
++            return unsafe { HeapAlloc(heap(), HEAP_ZERO_MEMORY, layout.size()) as *mut u8 };
++        };
++        let block = with_cache(|cache| cache.pop(class));
++        if !block.is_null() {
++            unsafe { ptr::write_bytes(block, 0, layout.size()) };
++            return block;
++        }
++        unsafe { HeapAlloc(heap(), HEAP_ZERO_MEMORY, class_size(class)) as *mut u8 }
++    }
++
++    #[inline]
++    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
++        if layout.align() > GRANULE {
++            return unsafe { System.dealloc(block, layout) };
++        }
++        if let Some(class) = class_of(layout.size()) {
++            if with_cache(|cache| cache.push(class, block)) {
++                return;
++            }
++        }
++        unsafe { HeapFree(heap(), 0, block as *const c_void) };
++    }
++
++    #[inline]
++    unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++        if layout.align() > GRANULE {
++            return unsafe { System.realloc(block, layout, new_size) };
++        }
++        let new_class = class_of(new_size);
++        if new_class.is_some() && new_class == class_of(layout.size()) {
++            return block;
++        }
++        let bytes = new_class.map_or(new_size, class_size);
++        unsafe { HeapReAlloc(heap(), 0, block as *const c_void, bytes) as *mut u8 }
++    }
++}
++
++/// Control of the calling thread's cache.
++pub mod thread_cache {
++    use super::with_cache;
++
++    /// Start caching freed small blocks on this thread, holding at most
++    /// `budget` bytes while busy and `keep` bytes across [`idle`] calls.
++    pub fn enable(budget: usize, keep: usize) {
++        let local = 0u8;
++        let time = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_nanos() as usize)
++            .unwrap_or(0);
++        let key = time.rotate_left(29) ^ (&local as *const u8 as usize).rotate_left(7);
++        with_cache(|cache| {
++            if cache.budget == 0 && cache.bytes == 0 {
++                cache.key = key;
++            }
++            cache.budget = budget;
++            cache.keep = keep.min(budget);
++        });
++    }
++
++    /// The thread is about to wait for work: return what it cached beyond
++    /// its `keep` allowance to the heap.
++    #[inline]
++    pub fn idle() {
++        with_cache(|cache| {
++            if cache.bytes > cache.keep {
++                let keep = cache.keep;
++                cache.trim(keep);
++            }
++        });
++    }
++
++    /// Return cached blocks to the heap until at most `keep` bytes remain.
++    pub fn trim(keep: usize) {
++        with_cache(|cache| {
++            if cache.bytes > keep {
++                cache.trim(keep);
++            }
++        });
++    }
++
++    /// Return every cached block to the heap and stop caching on this thread.
++    pub fn disable() {
++        with_cache(|cache| {
++            cache.budget = 0;
++            cache.trim(0);
++        });
++    }
++
++    /// Bytes currently cached on this thread.
++    pub fn cached_bytes() -> usize {
++        with_cache(|cache| cache.bytes)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::thread_cache;
++
++    fn pattern(len: usize, seed: usize) -> Vec<u8> {
++        (0..len).map(|i| (i.wrapping_mul(31) ^ seed) as u8).collect()
++    }
++
++    #[test]
++    fn reuses_blocks_and_keeps_contents_intact() {
++        thread_cache::enable(1 << 20, 0);
++        for round in 0..4 {
++            let blocks: Vec<Vec<u8>> = (1..1500).map(|len| pattern(len, round)).collect();
++            for (index, block) in blocks.iter().enumerate() {
++                assert_eq!(*block, pattern(index + 1, round));
++            }
++            drop(blocks);
++            assert!(thread_cache::cached_bytes() > 0);
++            assert!(thread_cache::cached_bytes() <= 1 << 20);
++        }
++        thread_cache::disable();
++        assert_eq!(thread_cache::cached_bytes(), 0);
++    }
++
++    #[test]
++    fn zeroed_allocations_are_zero_after_reuse() {
++        thread_cache::enable(1 << 20, 0);
++        for len in [1, 15, 16, 17, 100, 1023, 1024] {
++            drop(vec![0xAAu8; len]);
++            assert!(vec![0u8; len].iter().all(|&byte| byte == 0));
++        }
++        thread_cache::disable();
++    }
++
++    #[test]
++    fn realloc_across_classes_and_sizes() {
++        thread_cache::enable(1 << 20, 0);
++        let mut bytes = Vec::new();
++        for i in 0..5000usize {
++            bytes.push(i as u8);
++        }
++        bytes.truncate(700);
++        bytes.shrink_to_fit();
++        bytes.truncate(20);
++        bytes.shrink_to_fit();
++        assert_eq!(bytes, (0..20).map(|i| i as u8).collect::<Vec<_>>());
++        let mut text = String::new();
++        for i in 0..400 {
++            text.push_str(&i.to_string());
++        }
++        assert!(text.starts_with("0123456789101112"));
++        thread_cache::disable();
++    }
++
++    #[test]
++    fn blocks_cross_threads_in_both_directions() {
++        thread_cache::enable(1 << 20, 0);
++        let foreign: Vec<Vec<u8>> = std::thread::spawn(|| (1..800).map(|len| pattern(len, 7)).collect())
++            .join()
++            .unwrap();
++        drop(foreign);
++        let ours: Vec<Vec<u8>> = (1..800).map(|len| pattern(len, 9)).collect();
++        let checked = std::thread::spawn(move || {
++            ours.iter().enumerate().all(|(index, block)| *block == pattern(index + 1, 9))
++        })
++        .join()
++        .unwrap();
++        assert!(checked);
++        thread_cache::disable();
++    }
++
++    #[test]
++    fn idle_trims_to_keep() {
++        thread_cache::enable(1 << 20, 4096);
++        drop((1..1000).map(|len| vec![1u8; len]).collect::<Vec<_>>());
++        assert!(thread_cache::cached_bytes() > 4096);
++        thread_cache::idle();
++        assert!(thread_cache::cached_bytes() <= 4096);
++        thread_cache::disable();
++    }
++
++    #[test]
++    fn disabled_threads_cache_nothing() {
++        std::thread::spawn(|| {
++            drop((1..1000).map(|len| vec![1u8; len]).collect::<Vec<_>>());
++            assert_eq!(thread_cache::cached_bytes(), 0);
++        })
++        .join()
++        .unwrap();
++    }
++}

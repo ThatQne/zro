@@ -43,3 +43,4 @@ servo-script = { path = "patches/servo-script" }
 servo-script-bindings = { path = "patches/servo-script-bindings" }
 servo-net = { path = "patches/servo-net" }
 servo-storage = { path = "patches/servo-storage" }
+servo-allocator = { path = "patches/servo-allocator" }

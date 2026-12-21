@@ -5,8 +5,8 @@ Servo 0.9.0 comes from crates.io. A few crates are replaced through
 
 ## Setup
 
-`servo-script`, `servo-script-bindings`, `servo-net` and `servo-storage` are
-not committed:
+`servo-script`, `servo-script-bindings`, `servo-net`, `servo-storage` and
+`servo-allocator` are not committed:
 only their `.diff` files are. After cloning, create them once:
 
 ```
@@ -101,6 +101,13 @@ modules on sites with strict policies such as YouTube. Search for
   memory for the rest of the task and every garbage collection traced them
   again; a non-empty map also forced a restyle pass. Now only connected
   elements record one.
+- Copying an element's attributes (cloning) cloned each value twice: once to
+  store and once for the attribute change steps. Every attribute but `style`
+  now clones its value once, and the change steps read the original in place
+  (`push_cloned_attribute`).
+- The script thread turns on the small-block cache from `servo-allocator`
+  (below) when it starts, trims it each time it waits for work, and empties
+  it when it exits.
 
 ## servo-script-bindings (`servo-script-bindings.diff`)
 
@@ -126,10 +133,33 @@ path, so every database went to `./bottles/` relative to wherever the
 browser was started, and stayed after exit. The directory is now kept for
 the thread's lifetime, and the fallback uses the system temp directory.
 
-## Not patched: the allocator
+## servo-allocator (`servo-allocator.diff`)
 
-mimalloc (v3, through `servo-allocator`) was tried in place of the Windows
-heap and measured worse: 15-50% more private memory on the same pages
+A cache of small freed blocks in front of the Windows heap, used by the
+script thread. Building DOM (cloning, `innerHTML`, `createElement`) allocates
+several blocks under 1 KiB per node: the node, its attribute storage and
+values, its text. Garbage collection frees them in bulk. The process heap
+took about 200 ns per call on this pattern, a third of the time of cloning a
+tree. Now freed blocks of up to 1 KiB go onto per-thread free lists, one per
+16-byte size class, and the next allocation of that class takes one back, up
+to 64 MiB. Each time the event loop waits for work, all but 4 MiB go back to
+the heap. Blocks stay ordinary process-heap blocks (sizes are rounded up to
+16 bytes, the heap's own granularity), so any block may be freed on another
+thread or straight to the heap. The links stored in free blocks are XORed
+with a per-thread key and checked on use, so a write to freed memory aborts
+the process rather than handing out a chosen pointer. `ZRO_ALLOC_CACHE_MB`
+and `ZRO_ALLOC_KEEP_MB` set the two sizes; `ZRO_ALLOC_CACHE_MB=0` turns the
+cache off. Other threads use the heap as before. Search for `small_cache`.
+
+Same build, cache on against off (medians of three alternating runs at high
+priority): a 4-second `createElement` loop made 2.03 million elements against
+1.37 million, a 6-second loop of small `innerHTML` sets did 686,000 against
+486,000, and cloning a 22-node card 2,000 times took 102 against 129 ms.
+Peak private memory did not change (Wikipedia 647 against 640-645 MB, a
+6-second cloning loop 667-678 against 663-667 MB).
+
+Replacing the allocator was tried first. mimalloc (v3, through
+`servo-allocator`) was tried in place of the Windows heap and measured worse: 15-50% more private memory on the same pages
 (Wikipedia 640 to 880 MB, w3schools 1,298 to 1,930 MB), with its options
 tuned or not. The Windows Segment Heap (opted into through the application
 manifest) lowered private memory by a few percent but made DOM-heavy script

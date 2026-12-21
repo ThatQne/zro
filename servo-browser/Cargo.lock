@@ -6171,8 +6171,6 @@ dependencies = [
 [[package]]
 name = "servo-allocator"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da04114f53058c0df1a769beab033eb8e4a2981d23dcd6bade39914f048394e"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -7224,6 +7222,7 @@ dependencies = [
  "selectors",
  "serde",
  "serde_json",
+ "servo-allocator",
  "servo-background-hang-monitor-api",
  "servo-base",
  "servo-canvas-traits",

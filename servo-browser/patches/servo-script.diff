@@ -1,3 +1,17 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4ea867c..46b4033 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -341,6 +341,9 @@ features = ["derive"]
+ version = "1.0"
+ features = ["preserve_order"]
+ 
++[dependencies.servo-allocator]
++version = "=0.9.0"
++
+ [dependencies.servo-background-hang-monitor-api]
+ version = "=0.9.0"
+ 
 diff --git a/dom/document/animation_manager.rs b/dom/document/animation_manager.rs
 index 3def9ec..9095d3b 100644
 --- a/dom/document/animation_manager.rs
@@ -144,6 +158,24 @@ index d8df9ba..c14b9c5 100644
              page_showing: Cell::new(false),
              salvageable: Cell::new(true),
              active_parser_was_aborted: Cell::new(false),
+diff --git a/dom/element/attributes/accessors.rs b/dom/element/attributes/accessors.rs
+index 466d617..ff55ac4 100644
+--- a/dom/element/attributes/accessors.rs
++++ b/dom/element/attributes/accessors.rs
+@@ -381,6 +381,13 @@ impl Element {
+         let attribute_count = self.attrs().borrow().len();
+         target_element.attrs().reserve_exact(attribute_count);
+         for attr in self.attrs().borrow().iter() {
++            // zro: everything but `style` copies its value as is, so clone it
++            // once, straight into the copy.
++            if *attr.local_name() != local_name!("style") {
++                let value = attr.value();
++                target_element.push_cloned_attribute(cx, attr, &value);
++                continue;
++            }
+             // Step 2.5.1. Let copyAttribute be the result of cloning a single node given attribute, document, and null.
+             let new_value = self.compute_attribute_value_with_style_fast_path(attr);
+             // Step 2.5.2. Append copyAttribute to copy.
 diff --git a/dom/element/create.rs b/dom/element/create.rs
 index c734abe..530dcd4 100644
 --- a/dom/element/create.rs
@@ -177,7 +209,7 @@ index c734abe..530dcd4 100644
      // Step 4. If definition is non-null...
      if let Some(definition) = definition {
 diff --git a/dom/element/element.rs b/dom/element/element.rs
-index 7b5d850..88ca3af 100644
+index 7b5d850..f921694 100644
 --- a/dom/element/element.rs
 +++ b/dom/element/element.rs
 @@ -124,7 +124,7 @@ use crate::dom::bindings::str::DOMString;
@@ -250,7 +282,52 @@ index 7b5d850..88ca3af 100644
          self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
      }
  
-@@ -2974,9 +3021,6 @@ impl Element {
+@@ -2280,6 +2327,44 @@ impl Element {
+         self.handle_attribute_changes(cx, attr_ref, None, Some(&*attr_ref.value()));
+     }
+ 
++    /// zro: append a copy of `source`, an attribute of another element whose
++    /// value is `value`, cloning the value once. [`Self::push_new_attribute`]
++    /// needs two clones (one to store, one for the attribute change steps);
++    /// here the change steps read `value` in place through a non-owning view.
++    /// The caller keeps `value` borrowed from the other element for the whole
++    /// call, so it cannot change or be freed meanwhile. Not for `style`, whose
++    /// copy needs its own declaration block.
++    #[expect(unsafe_code)]
++    pub(crate) fn push_cloned_attribute(
++        &self,
++        cx: &mut JSContext,
++        source: AttrRef<'_>,
++        value: &AttrValue,
++    ) {
++        let identifier = AttrName::new(
++            source.local_name().clone(),
++            source.name().clone(),
++            source.namespace().clone(),
++            source.prefix().cloned(),
++        );
++        let mut view = mem::ManuallyDrop::new(ContentAttributeData {
++            identifier: identifier.clone(),
++            // SAFETY: a bitwise copy that is never dropped, read only while
++            // the caller's borrow keeps the original unchanged and alive.
++            value: unsafe { std::ptr::read(value) },
++        });
++        let attr_ref = AttrRef::Raw(&view);
++        self.will_mutate_attr(cx.no_gc(), attr_ref);
++        self.attrs.push_raw(ContentAttributeData {
++            identifier,
++            value: value.clone(),
++        });
++        self.handle_attribute_changes(cx, attr_ref, None, Some(value));
++        // SAFETY: the view's name is its own; its value belongs to `source`
++        // and is left alone.
++        unsafe { std::ptr::drop_in_place(&mut view.identifier) };
++    }
++
+     /// <https://dom.spec.whatwg.org/#handle-attribute-changes>
+     fn handle_attribute_changes(
+         &self,
+@@ -2974,9 +3059,6 @@ impl Element {
          markup: DOMString,
          cx: &mut JSContext,
      ) -> Fallible<DomRoot<DocumentFragment>> {
@@ -260,7 +337,7 @@ index 7b5d850..88ca3af 100644
          // Step 3.
          // See https://github.com/w3c/DOM-Parsing/issues/61.
          let context_document = {
-@@ -2986,6 +3030,33 @@ impl Element {
+@@ -2986,6 +3068,33 @@ impl Element {
                  self.owner_document()
              }
          };
@@ -294,7 +371,7 @@ index 7b5d850..88ca3af 100644
          let fragment = DocumentFragment::new(cx, &context_document);
          // Step 4.
          for child in new_children {
-@@ -5836,7 +5907,14 @@ impl Element {
+@@ -5836,7 +5945,14 @@ impl Element {
  
          // Add a pending restyle for this node which captures a snapshot of the state
          // before the change.
@@ -1498,3 +1575,58 @@ index 8627df2..bca76fd 100644
  
          self.handle_accessibility_actions(reflow_result.pending_accessibility_actions, cx);
  
+diff --git a/event_loop/script_thread.rs b/event_loop/script_thread.rs
+index be62025..594fe85 100644
+--- a/event_loop/script_thread.rs
++++ b/event_loop/script_thread.rs
+@@ -487,6 +487,16 @@ impl Drop for ScriptMemoryFailsafe<'_> {
+     }
+ }
+ 
++/// zro: a size for the script thread's small-block cache, in bytes, from the
++/// environment variable `name` (in MiB) or `default_mib`.
++fn alloc_cache_megabytes(name: &str, default_mib: usize) -> usize {
++    std::env::var(name)
++        .ok()
++        .and_then(|value| value.trim().parse::<usize>().ok())
++        .unwrap_or(default_mib)
++        .saturating_mul(1 << 20)
++}
++
+ impl ScriptThreadFactory for ScriptThread {
+     fn create(
+         state: InitialScriptState,
+@@ -508,6 +518,13 @@ impl ScriptThreadFactory for ScriptThread {
+                     script_thread_id = script_thread_id.to_string()
+                 );
+                 thread_state::initialize(ThreadState::SCRIPT);
++                // zro: reuse freed DOM-sized blocks on this thread instead of
++                // going through the process heap for each one (see
++                // servo-allocator's small_cache).
++                servo_allocator::thread_cache::enable(
++                    alloc_cache_megabytes("ZRO_ALLOC_CACHE_MB", 64),
++                    alloc_cache_megabytes("ZRO_ALLOC_KEEP_MB", 4),
++                );
+                 PipelineNamespace::install(state.pipeline_namespace_id);
+                 ScriptEventLoopId::install(state.id);
+                 let memory_profiler_sender = state.memory_profiler_sender.clone();
+@@ -534,6 +551,8 @@ impl ScriptThreadFactory for ScriptThread {
+                     CommonScriptMsg::CollectReports,
+                 );
+ 
++                servo_allocator::thread_cache::disable();
++
+                 // This must always be the very last operation performed before the thread completes
+                 failsafe.neuter();
+             })
+@@ -1389,6 +1408,10 @@ impl ScriptThread {
+         // Notify the background-hang-monitor we are waiting for an event.
+         self.background_hang_monitor.notify_wait();
+ 
++        // zro: hand blocks cached during the last batch back to the heap
++        // before possibly sleeping.
++        servo_allocator::thread_cache::idle();
++
+         // Receive at least one message so we don't spinloop.
+         debug!("Waiting for event.");
+         let fully_active = self.get_fully_active_document_ids();

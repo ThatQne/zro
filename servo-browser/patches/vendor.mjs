@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const VERSION = '0.9.0';
-const CRATES = ['servo-script', 'servo-script-bindings', 'servo-net', 'servo-storage'];
+const CRATES = ['servo-script', 'servo-script-bindings', 'servo-net', 'servo-storage', 'servo-allocator'];
 const force = process.argv.includes('--force');
 
 const registry = join(process.env.CARGO_HOME || join(homedir(), '.cargo'), 'registry', 'src');
