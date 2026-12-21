@@ -92,8 +92,92 @@ index 3def9ec..9095d3b 100644
      pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {
          let pipeline_id = window.pipeline_id();
          let mut sets = self.sets.sets.write();
+diff --git a/dom/document/document.rs b/dom/document/document.rs
+index d8df9ba..c14b9c5 100644
+--- a/dom/document/document.rs
++++ b/dom/document/document.rs
+@@ -588,6 +588,12 @@ pub(crate) struct Document {
+     tti_window: DomRefCell<InteractiveWindow>,
+     /// <https://html.spec.whatwg.org/multipage/#throw-on-dynamic-markup-insertion-counter>
+     throw_on_dynamic_markup_insertion_counter: Cell<u64>,
++    /// zro: how many fragment parses are creating nodes in this document; see
++    /// `ServoParser::parse_html_fragment`.
++    fragment_parsing: Cell<u32>,
++    /// zro: the html root element the fragment parser's tree builder needs.
++    /// It is never inserted or given to script, so one is reused.
++    fragment_parser_root: MutNullableDom<Element>,
+     /// <https://html.spec.whatwg.org/multipage/#page-showing>
+     page_showing: Cell<bool>,
+     /// Whether the document is salvageable.
+@@ -3320,6 +3326,25 @@ impl Document {
+         }
+     }
+ 
++    /// zro: true while the fragment parser creates nodes in this document.
++    pub(crate) fn is_fragment_parsing(&self) -> bool {
++        self.fragment_parsing.get() > 0
++    }
++
++    pub(crate) fn fragment_parser_root(&self) -> Option<DomRoot<Element>> {
++        self.fragment_parser_root.get()
++    }
++
++    pub(crate) fn set_fragment_parser_root(&self, root: &Element) {
++        self.fragment_parser_root.set(Some(root));
++    }
++
++    pub(crate) fn set_fragment_parsing(&self, parsing: bool) {
++        let depth = self.fragment_parsing.get();
++        self.fragment_parsing
++            .set(if parsing { depth + 1 } else { depth.saturating_sub(1) });
++    }
++
+     pub(crate) fn increment_throw_on_dynamic_markup_insertion_counter(&self) {
+         let counter = self.throw_on_dynamic_markup_insertion_counter.get();
+         self.throw_on_dynamic_markup_insertion_counter
+@@ -4469,6 +4494,8 @@ impl Document {
+             interactive_time: DomRefCell::new(interactive_time),
+             tti_window: DomRefCell::new(InteractiveWindow::default()),
+             throw_on_dynamic_markup_insertion_counter: Cell::new(0),
++            fragment_parsing: Cell::new(0),
++            fragment_parser_root: Default::default(),
+             page_showing: Cell::new(false),
+             salvageable: Cell::new(true),
+             active_parser_was_aborted: Cell::new(false),
+diff --git a/dom/element/create.rs b/dom/element/create.rs
+index c734abe..530dcd4 100644
+--- a/dom/element/create.rs
++++ b/dom/element/create.rs
+@@ -191,12 +191,21 @@ fn create_html_element(
+ 
+     // Step 3. Let definition be the result of looking up a custom element
+     // definition given registry, namespace, localName, and is.
+-    let definition = CustomElementRegistry::lookup_custom_element_definition(
+-        registry.as_deref(),
+-        &name.ns,
+-        &name.local,
+-        is.as_ref(),
+-    );
++    //
++    // zro: the fragment parser creates its elements directly in the context
++    // document. The spec creates them in a separate document that has no
++    // custom element definitions, so look none up: such elements stay
++    // "undefined" and are upgraded once inserted into a connected tree.
++    let definition = if document.is_fragment_parsing() {
++        None
++    } else {
++        CustomElementRegistry::lookup_custom_element_definition(
++            registry.as_deref(),
++            &name.ns,
++            &name.local,
++            is.as_ref(),
++        )
++    };
+ 
+     // Step 4. If definition is non-null...
+     if let Some(definition) = definition {
 diff --git a/dom/element/element.rs b/dom/element/element.rs
-index 7b5d850..7ae805f 100644
+index 7b5d850..f1eafd6 100644
 --- a/dom/element/element.rs
 +++ b/dom/element/element.rs
 @@ -1882,6 +1882,48 @@ impl Element {
@@ -145,6 +229,36 @@ index 7b5d850..7ae805f 100644
      pub(crate) fn local_name(&self) -> &LocalName {
          &self.local_name
      }
+@@ -2974,9 +3016,6 @@ impl Element {
+         markup: DOMString,
+         cx: &mut JSContext,
+     ) -> Fallible<DomRoot<DocumentFragment>> {
+-        // Steps 1-2.
+-        // TODO(#11995): XML case.
+-        let new_children = ServoParser::parse_html_fragment(cx, self, markup, false);
+         // Step 3.
+         // See https://github.com/w3c/DOM-Parsing/issues/61.
+         let context_document = {
+@@ -2986,6 +3025,19 @@ impl Element {
+                 self.owner_document()
+             }
+         };
++        // zro: when the fragment belongs to the context element's own HTML
++        // document, the parser builds it in place: no node is moved into it
++        // afterwards. A template's contents belong to another document.
++        if context_document.is_html_document() &&
++            std::ptr::eq(&*context_document, &*self.owner_document())
++        {
++            let fragment = DocumentFragment::new(cx, &context_document);
++            ServoParser::parse_html_fragment_into(cx, self, markup, false, &fragment);
++            return Ok(fragment);
++        }
++        // Steps 1-2.
++        // TODO(#11995): XML case.
++        let new_children = ServoParser::parse_html_fragment(cx, self, markup, false);
+         let fragment = DocumentFragment::new(cx, &context_document);
+         // Step 4.
+         for child in new_children {
 diff --git a/dom/html/embedded_content/htmliframeelement.rs b/dom/html/embedded_content/htmliframeelement.rs
 index 1c305cb..5228691 100644
 --- a/dom/html/embedded_content/htmliframeelement.rs
@@ -638,11 +752,66 @@ index 6135717..0419c81 100644
                  }
              },
          }
+diff --git a/dom/mutationobserver/mutationobserver.rs b/dom/mutationobserver/mutationobserver.rs
+index 8e4f14b..f72d5d1 100644
+--- a/dom/mutationobserver/mutationobserver.rs
++++ b/dom/mutationobserver/mutationobserver.rs
+@@ -108,6 +108,12 @@ impl MutationObserver {
+     ) where
+         F: FnOnce() -> Mutation<'a>,
+     {
++        // zro: a thread-wide check first. Finding the target's global is
++        // much slower and ran on every DOM mutation of pages that never
++        // create a MutationObserver.
++        if !ANY_MUTATION_OBSERVER.get() {
++            return;
++        }
+         if !target.global().as_window().get_exists_mut_observer() {
+             return;
+         }
+@@ -243,6 +249,17 @@ impl MutationObserver {
+     }
+ }
+ 
++thread_local! {
++    /// zro: whether a MutationObserver was ever created on this thread.
++    static ANY_MUTATION_OBSERVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// zro: false if no MutationObserver was ever created on this thread, so
++/// no mutation record can be observed.
++pub(crate) fn any_mutation_observer() -> bool {
++    ANY_MUTATION_OBSERVER.get()
++}
++
+ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
+     /// <https://dom.spec.whatwg.org/#dom-mutationobserver-mutationobserver>
+     fn Constructor(
+@@ -252,6 +269,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
+         callback: RootedCallback<MutationCallback>,
+     ) -> Fallible<DomRoot<MutationObserver>> {
+         global.set_exists_mut_observer();
++        ANY_MUTATION_OBSERVER.set(true);
+         let observer = MutationObserver::new_with_proto(cx, global, proto, callback);
+         ScriptThread::mutation_observers().add_mutation_observer(&observer);
+         Ok(observer)
 diff --git a/dom/node/node.rs b/dom/node/node.rs
-index bf1ecf2..25c37eb 100644
+index bf1ecf2..b8e6f87 100644
 --- a/dom/node/node.rs
 +++ b/dom/node/node.rs
-@@ -3326,9 +3326,12 @@ impl Node {
+@@ -3197,7 +3197,10 @@ impl Node {
+         rooted_vec!(let mut added_nodes);
+         let added_nodes = if let Some(node) = node.as_ref() {
+             if let NodeTypeId::DocumentFragment(_) = node.type_id() {
+-                added_nodes.extend(node.children().map(|child| Dom::from_ref(&*child)));
++                // zro: the list only feeds the mutation record below.
++                if crate::dom::mutationobserver::mutationobserver::any_mutation_observer() {
++                    added_nodes.extend(node.children().map(|child| Dom::from_ref(&*child)));
++                }
+                 added_nodes.as_ref_slice()
+             } else {
+                 from_ref(node)
+@@ -3326,9 +3329,12 @@ impl Node {
          }
  
          // Step 10. If node has an inclusive descendant that is a slot:
@@ -658,6 +827,317 @@ index bf1ecf2..25c37eb 100644
          if has_slot_descendant {
              // Step 10.1 Run assign slottables for a tree with parent’s root.
              parent
+diff --git a/dom/servoparser/html.rs b/dom/servoparser/html.rs
+index 89690b9..bf21190 100644
+--- a/dom/servoparser/html.rs
++++ b/dom/servoparser/html.rs
+@@ -61,6 +61,10 @@ impl Tokenizer {
+             script: Default::default(),
+             parsing_algorithm,
+             custom_element_reaction_stack,
++            fragment_root: None,
++            fragment_declarative_shadow_roots: None,
++            fragment_html: Default::default(),
++            fragment_root_pending: Cell::new(true),
+         };
+ 
+         let quirks_mode = match document.quirks_mode() {
+@@ -99,6 +103,67 @@ impl Tokenizer {
+         Tokenizer { inner }
+     }
+ 
++    /// zro: a fragment parser that creates its nodes in `document` (the
++    /// context element's document) and builds the tree under `root`, a
++    /// DocumentFragment of that document, instead of in a new Document.
++    /// Nothing it builds is connected, so no node runs the connected
++    /// insertion and removal steps twice on its way into the page.
++    pub(crate) fn new_detached_fragment(
++        document: &Document,
++        root: &Node,
++        url: ServoUrl,
++        fragment_context: super::FragmentContext,
++        allow_declarative_shadow_roots: bool,
++    ) -> Self {
++        let sink = Sink {
++            base_url: url,
++            document: Dom::from_ref(document),
++            current_line: Cell::new(1),
++            script: Default::default(),
++            parsing_algorithm: ParsingAlgorithm::Fragment,
++            custom_element_reaction_stack: document.custom_element_reaction_stack(),
++            fragment_root: Some(Dom::from_ref(root)),
++            fragment_declarative_shadow_roots: Some(allow_declarative_shadow_roots),
++            fragment_html: Default::default(),
++            fragment_root_pending: Cell::new(true),
++        };
++        let quirks_mode = match document.quirks_mode() {
++            StyleContextQuirksMode::Quirks => HTML5EverQuirksMode::Quirks,
++            StyleContextQuirksMode::LimitedQuirks => HTML5EverQuirksMode::LimitedQuirks,
++            StyleContextQuirksMode::NoQuirks => HTML5EverQuirksMode::NoQuirks,
++        };
++        // Scripting follows the context document, as in Chrome and Firefox:
++        // innerHTML on a page with scripting parses <noscript> as raw text.
++        let options = TreeBuilderOpts {
++            scripting_enabled: fragment_context.context_element_allows_scripting,
++            iframe_srcdoc: document.url().as_str() == "about:srcdoc",
++            quirks_mode,
++            ..Default::default()
++        };
++        let tree_builder = TreeBuilder::new_for_fragment(
++            sink,
++            Dom::from_ref(fragment_context.context_elem),
++            fragment_context.form_elem.map(Dom::from_ref),
++            options,
++        );
++        let tokenizer_options = TokenizerOpts {
++            initial_state: Some(tree_builder.tokenizer_state_for_context_elem(
++                fragment_context.context_element_allows_scripting,
++            )),
++            ..Default::default()
++        };
++        Tokenizer {
++            inner: HtmlTokenizer::new(tree_builder, tokenizer_options),
++        }
++    }
++
++    /// zro: tokenizes all of `input` and ends the parse. Script elements of
++    /// a fragment are already started, so a script result needs nothing.
++    pub(crate) fn parse_to_end(&self, input: &BufferQueue) {
++        while !matches!(self.inner.feed(input), TokenizerResult::Done) {}
++        self.inner.end();
++    }
++
+     pub(crate) fn feed(&self, input: &BufferQueue) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
+         match self.inner.feed(input) {
+             TokenizerResult::Done => TokenizerResult::Done,
+diff --git a/dom/servoparser/mod.rs b/dom/servoparser/mod.rs
+index a78f946..fade89d 100644
+--- a/dom/servoparser/mod.rs
++++ b/dom/servoparser/mod.rs
+@@ -64,6 +64,7 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
++use script_bindings::trace::RootedTraceableBox;
+ use crate::dom::bindings::settings_stack::is_execution_stack_empty;
+ use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::characterdata::CharacterData;
+@@ -242,6 +243,45 @@ impl ServoParser {
+         }
+     }
+ 
++    /// zro: parses `input` as a fragment in `context`, whose document must be
++    /// an HTML document, straight into `fragment`, a DocumentFragment of that
++    /// document. See `parse_html_fragment`.
++    pub(crate) fn parse_html_fragment_into(
++        cx: &mut JSContext,
++        context: &Element,
++        input: DOMString,
++        allow_declarative_shadow_roots: bool,
++        fragment: &DocumentFragment,
++    ) {
++        let context_node = context.upcast::<Node>();
++        let context_document = context_node.owner_doc();
++        debug_assert!(context_document.is_html_document());
++        // Step 11. The form element pointer.
++        let form = context_node
++            .inclusive_ancestors(ShadowIncluding::No)
++            .find(|element| element.is::<HTMLFormElement>());
++        let fragment_context = FragmentContext {
++            context_elem: context_node,
++            form_elem: form.as_deref(),
++            context_element_allows_scripting: context_document.scripting_enabled(),
++        };
++        let parsing = FragmentParsing::enter(&context_document);
++        let tokenizer = RootedTraceableBox::new(self::html::Tokenizer::new_detached_fragment(
++            &context_document,
++            fragment.upcast(),
++            context_document.url(),
++            fragment_context,
++            allow_declarative_shadow_roots,
++        ));
++        let queue = BufferQueue::default();
++        let text = String::from(input);
++        if !text.is_empty() {
++            queue.push_back(StrTendril::from(text));
++        }
++        tokenizer.parse_to_end(&queue);
++        drop(parsing);
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#parsing-html-fragments>
+     pub(crate) fn parse_html_fragment<'el>(
+         cx: &mut JSContext,
+@@ -254,6 +294,32 @@ impl ServoParser {
+         let window = context_document.window();
+         let url = context_document.url();
+ 
++        // zro: parse straight into a DocumentFragment of the context document,
++        // as Chrome does, instead of building a new Document, a ServoParser and
++        // the new document's whole tree, then adopting every node out of it.
++        // That cost about 45 us per call before any markup was parsed (a new
++        // Document per call, its load steps, and garbage collections tracing
++        // the dead Documents), and every parsed node ran the connected
++        // insertion and removal steps of the throwaway document. Differences
++        // from the spec's separate document are handled where they would be
++        // observable: no custom element definitions are looked up
++        // (`Document::is_fragment_parsing`), the context document's quirks
++        // mode and doctype are never touched, and the declarative shadow root
++        // switch comes from the caller. XML documents keep the original path.
++        if context_document.is_html_document() {
++            let fragment = DocumentFragment::new(cx, &context_document);
++            Self::parse_html_fragment_into(
++                cx,
++                context,
++                input,
++                allow_declarative_shadow_roots,
++                &fragment,
++            );
++            return FragmentParsingResult {
++                inner: fragment.upcast::<Node>().children(),
++            };
++        }
++
+         // Step 1. Let document be a Document node whose type is "html".
+         let loader = DocumentLoader::new_with_threads(
+             context_document.loader().resource_threads().clone(),
+@@ -834,6 +900,23 @@ impl ServoParser {
+     }
+ }
+ 
++/// zro: marks a document as the target of a fragment parse while alive,
++/// including when parsing unwinds.
++struct FragmentParsing<'a>(&'a Document);
++
++impl<'a> FragmentParsing<'a> {
++    fn enter(document: &'a Document) -> Self {
++        document.set_fragment_parsing(true);
++        FragmentParsing(document)
++    }
++}
++
++impl Drop for FragmentParsing<'_> {
++    fn drop(&mut self) {
++        self.0.set_fragment_parsing(false);
++    }
++}
++
+ struct FragmentParsingResult<I>
+ where
+     I: Iterator<Item = DomRoot<Node>>,
+@@ -1836,6 +1919,18 @@ pub(crate) struct Sink {
+     parsing_algorithm: ParsingAlgorithm,
+     #[conditional_malloc_size_of]
+     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
++    /// zro: for a fragment parsed straight into the context document, the
++    /// DocumentFragment the tree builder treats as its document.
++    fragment_root: Option<Dom<Node>>,
++    /// zro: whether that fragment parse allows declarative shadow roots.
++    fragment_declarative_shadow_roots: Option<bool>,
++    /// zro: the html root element the tree builder makes for that fragment
++    /// parse. It is never inserted: nodes appended to it go into
++    /// `fragment_root`, which so holds exactly the fragment's nodes.
++    fragment_html: MutNullableDom<Node>,
++    /// zro: true until the tree builder of a fragment parse has created its
++    /// html root, its first element.
++    fragment_root_pending: Cell<bool>,
+ }
+ 
+ impl Sink {
+@@ -1866,6 +1961,9 @@ impl TreeSink for Sink {
+         Self: 'a;
+ 
+     fn get_document(&self) -> Dom<Node> {
++        if let Some(root) = &self.fragment_root {
++            return Dom::from_ref(&**root);
++        }
+         Dom::from_ref(self.document.upcast())
+     }
+ 
+@@ -1913,6 +2011,11 @@ impl TreeSink for Sink {
+         } else {
+             self.parsing_algorithm
+         };
++        // zro: reuse the document's fragment parser root (see `fragment_html`).
++        let fragment_root = self.fragment_root.is_some() && self.fragment_root_pending.replace(false);
++        if fragment_root && let Some(root) = self.document.fragment_parser_root() {
++            return Dom::from_ref(root.upcast());
++        }
+         let element = create_element_for_token(
+             cx,
+             name,
+@@ -1923,6 +2026,9 @@ impl TreeSink for Sink {
+             &self.custom_element_reaction_stack,
+             flags.had_duplicate_attributes,
+         );
++        if fragment_root {
++            self.document.set_fragment_parser_root(&element);
++        }
+         Dom::from_ref(element.upcast())
+     }
+ 
+@@ -2015,6 +2121,10 @@ impl TreeSink for Sink {
+     }
+ 
+     fn set_quirks_mode(&self, mode: QuirksMode) {
++        // zro: a fragment parse must not change the context document.
++        if self.fragment_root.is_some() {
++            return;
++        }
+         let mode = match mode {
+             QuirksMode::Quirks => ServoQuirksMode::Quirks,
+             QuirksMode::LimitedQuirks => ServoQuirksMode::LimitedQuirks,
+@@ -2030,6 +2140,29 @@ impl TreeSink for Sink {
+         let mut cx = unsafe { temp_cx() };
+         let cx = &mut cx;
+ 
++        // zro: in a fragment parse, what the tree builder appends to its
++        // document is the html root element (kept aside) or a comment after
++        // </html> (dropped, as the spec drops it from the result), and what it
++        // appends to the html root goes into the fragment.
++        let parent = match &self.fragment_root {
++            Some(root) if parent == root => {
++                if let NodeOrText::AppendNode(node) = &child &&
++                    self.fragment_html.get().is_none()
++                {
++                    self.fragment_html.set(Some(&**node));
++                }
++                return;
++            },
++            Some(root) if self
++                .fragment_html
++                .get()
++                .is_some_and(|html| std::ptr::eq(&*html, &**parent)) =>
++            {
++                root
++            },
++            _ => parent,
++        };
++
+         insert(
+             cx,
+             parent,
+@@ -2065,6 +2198,10 @@ impl TreeSink for Sink {
+         let mut cx = unsafe { temp_cx() };
+         let cx = &mut cx;
+ 
++        // zro: a fragment parse must not change the context document.
++        if self.fragment_root.is_some() {
++            return;
++        }
+         let doc = &*self.document;
+         let doctype = DocumentType::new(
+             cx,
+@@ -2151,6 +2288,9 @@ impl TreeSink for Sink {
+     }
+ 
+     fn allow_declarative_shadow_roots(&self, intended_parent: &Dom<Node>) -> bool {
++        if let Some(allow) = self.fragment_declarative_shadow_roots {
++            return allow;
++        }
+         intended_parent.owner_doc().allow_declarative_shadow_roots()
+     }
+ 
 diff --git a/dom/servoparser/prefetch.rs b/dom/servoparser/prefetch.rs
 index de050c3..522b415 100644
 --- a/dom/servoparser/prefetch.rs
@@ -675,6 +1155,21 @@ index de050c3..522b415 100644
                  if let Some(url) = self.get_url(tag, local_name!("src")) {
                      debug!("Prefetch {} {}", tag.name, url);
                      let request = create_a_potential_cors_request(
+diff --git a/dom/servoparser/xml.rs b/dom/servoparser/xml.rs
+index 27fbb68..3b8d779 100644
+--- a/dom/servoparser/xml.rs
++++ b/dom/servoparser/xml.rs
+@@ -36,6 +36,10 @@ impl Tokenizer {
+             script: Default::default(),
+             parsing_algorithm: ParsingAlgorithm::Normal,
+             custom_element_reaction_stack: document.custom_element_reaction_stack(),
++            fragment_root: None,
++            fragment_declarative_shadow_roots: None,
++            fragment_html: Default::default(),
++            fragment_root_pending: Cell::new(true),
+         };
+ 
+         let tb = XmlTreeBuilder::new(sink, Default::default());
 diff --git a/dom/window/window.rs b/dom/window/window.rs
 index 8627df2..bca76fd 100644
 --- a/dom/window/window.rs

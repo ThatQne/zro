@@ -44,13 +44,15 @@ What the preview changes in the engine and the shell to load pages faster and us
 - **Memory.** Two earlier pages per tab stay alive for Back instead of Servo's 20. Hidden tabs are throttled by Servo; extension backgrounds start only when needed and close after 30 s idle.
 - **Heap.** The executable keeps the default Windows heap. The Segment Heap lowered private memory by a few percent but made DOM-heavy script 4 to 30% slower; mimalloc used 15 to 50% more memory. Both were measured and dropped.
 - **DOM removal.** Removing a node walked its whole subtree looking for `<slot>` elements, which only matter inside shadow trees. The walk now runs only there.
+- **innerHTML.** Servo parsed every `innerHTML` (and `outerHTML`, `insertAdjacentHTML`) into a new throwaway Document with a full page parser, then moved each node into the page. It now parses straight into the page's document, as Chrome does. A small `innerHTML` is about 4 to 5 times faster, and one that creates 12,000 nodes went from about 490 ms to 37 ms (Chromium: 4 ms). The same 38 behaviour checks (custom elements, scripts, templates, tables, forms, shadow roots, mutation records) give the same results as in Chromium; `<noscript>` content now parses as in Chromium too.
+- **Mutation observers.** Pages that never create a `MutationObserver` skip the observer lookup on every DOM change.
 - **Private sessions.** Servo 0.9 wrote IndexedDB data from private sessions into a `bottles` folder in the working directory, where it stayed after exit. Patched; see `patches/README.md`.
 
 Tried and not kept: cross-crate ThinLTO (no difference beyond noise, three times the build time), off-thread script compilation (`dom_script_asynch`, off upstream too, no clear gain) and Servo's async HTML tokenizer (no gain).
 
-Where the time goes on a cold load. On a local copy of the Wikipedia article (same file for both browsers), Servo reaches DOMContentLoaded sooner than Chrome (about 300 vs 380 ms) and, with the page's scripts removed, also fires the load event sooner (about 450 to 520 vs 530 to 600 ms). With scripts, the load event comes later (about 700 vs 430 to 550 ms): the page's main thread is busy almost without a break until then. Plain JavaScript is not the cause (SpiderMonkey matches V8 on loops and object code). DOM calls are: in Servo they cost 3 to 10 times more than in Chrome, and `innerHTML` about 100 times more (`bench/dom.html`, 20,000 nodes). Sampling profiles show that cost spread across rooting, node insertion and removal, element creation and the HTML fragment parser, with no single hot spot left to remove.
+Where the time goes on a cold load. On a local copy of the Wikipedia article (same file for both browsers), Servo reaches DOMContentLoaded sooner than Chrome (about 300 vs 380 ms) and, with the page's scripts removed, also fires the load event sooner (about 450 to 520 vs 530 to 600 ms). With scripts, the load event comes later (about 700 vs 430 to 550 ms): the page's main thread is busy almost without a break until then. Plain JavaScript is not the cause (SpiderMonkey matches V8 on loops and object code). DOM calls are: in Servo they cost 3 to 10 times more than in Chrome (`bench/dom.html`, below). `innerHTML` was about 100 times slower and is now about 10 times (see innerHTML above). Most of what remains is structural: Servo creates a JavaScript object for every node as it creates the node, where Chrome creates one only when script first touches the node, and every node goes through the garbage collector.
 
-Diagnostics: `ZRO_SAMPLE=<file>` samples the page's script thread for `ZRO_SAMPLE_SECS` seconds; with a `ZRO_LINK_MAP=1` build, `node bench/symbolize.mjs <file> target/release/deps/zro_servo.map` prints the hottest functions. `ZRO_PREFS='{"pref_name": value}'` overrides any Servo preference, `ZRO_SERVO_TIME_PROFILE=<file>` writes Servo's per-category time profile, `ZRO_LAYOUT_THREADS=<n>` overrides the thread count, `ZRO_SERVO_LOG=<filter>` turns on engine logs (for example `net=debug`).
+Diagnostics: `ZRO_SAMPLE=<file>` records call stacks of the page's script thread for `ZRO_SAMPLE_SECS` seconds (about a thousand a second, no admin rights needed); with a `ZRO_LINK_MAP=1` build, `node bench/symbolize.mjs <file> target/release/deps/zro_servo.map` prints self and total time per function, and `--focus <name>` shows what one function spends its time in. `ZRO_PREFS='{"pref_name": value}'` overrides any Servo preference, `ZRO_SERVO_TIME_PROFILE=<file>` writes Servo's per-category time profile, `ZRO_LAYOUT_THREADS=<n>` overrides the thread count, `ZRO_SERVO_LOG=<filter>` turns on engine logs (for example `net=debug`).
 
 Measured on a Ryzen 9 5900HS laptop (release build, Chrome 159 headless, ranges over 3 to 5 runs). Same local copy of the Wikipedia article for both browsers, so the network does not decide the result:
 
@@ -59,12 +61,13 @@ Measured on a Ryzen 9 5900HS laptop (release build, Chrome 159 headless, ranges 
 | Article as served | 375-439 / 425-546 | 300-340 / 700-790 |
 | Article without its scripts | 62-99 / 529-599 | 144-180 / 451-525 |
 
-DOM micro-benchmark (`bench/dom.html`, 20,000 nodes), best of two runs, ms:
+DOM micro-benchmark (`bench/dom.html`, 20,000 nodes; the innerHTML case is one call that creates 12,000 nodes), ms, best of two or three runs taken in the same session:
 
-| | createElement | className | textContent | appendChild (connected) | remove | innerHTML (3,000 fragments) |
+| | createElement | className | textContent | appendChild (connected) | remove | innerHTML |
 |---|---|---|---|---|---|---|
-| Chrome | 12.5 | 10.4 | 20.4 | 3.8 | 1.6 | 3.8 |
-| Servo | 37.7 | 45.2 | 56.3 | 23.7 | 45.4 | 401 |
+| Chromium | 8.0 | 6.3 | 7.5 | 3.4 | 1.6 | 3.9 |
+| zro Servo, previous build | 29.0 | 30.3 | 40.5 | 15.2 | 53.0 | 485.7 |
+| zro Servo, this build | 26.1 | 29.2 | 30.9 | 13.4 | 27.2 | 36.8 |
 
 Live sites (`node bench/run.mjs`) depend on the network as much as on the browser: in one evening run Chrome itself was two to three times slower than in a morning run, so compare only runs taken together. Interleaved with the previous build, this build loaded w3schools.com faster (load 4.2 to 5.0 s against 5.6 to 6.0 s on that slow network).
 

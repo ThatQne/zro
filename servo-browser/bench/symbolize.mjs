@@ -1,11 +1,24 @@
-// Names the addresses recorded by the opt-in sampler (src/sampler.rs) using
-// the linker map written by a ZRO_LINK_MAP=1 build, and prints a flat
-// self-time profile.
-// Usage: node symbolize.mjs <samples.txt> <zro-servo.map> [top=40] [thread filter]
+// Names the stacks recorded by the opt-in sampler (src/sampler.rs) using the
+// linker map written by a ZRO_LINK_MAP=1 build, and prints a profile:
+// self time (innermost frame) and total time (anywhere on the stack).
+//
+// Usage: node symbolize.mjs <samples.txt> <zro-servo.map> [options]
+//   --top N           rows to print (40)
+//   --thread TEXT     only threads whose name contains TEXT
+//   --focus TEXT      only samples with a function containing TEXT on the
+//                     stack, and print what that function spends its time in
+//                     (the frames it calls, total time)
 import { readFileSync } from 'node:fs';
 
-const [samplesPath, mapPath, topArg, threadFilter] = process.argv.slice(2);
-const top = Number(topArg || 40);
+const args = process.argv.slice(2);
+const option = (name, fallback) => {
+  const i = args.indexOf(name);
+  return i < 0 ? fallback : args.splice(i, 2)[1];
+};
+const top = Number(option('--top', 40));
+const threadFilter = option('--thread', '');
+const focus = option('--focus', '');
+const [samplesPath, mapPath] = args;
 
 const map = readFileSync(mapPath, 'latin1').split(/\r?\n/);
 let preferred = 0x140000000n;
@@ -42,30 +55,68 @@ const demangle = name => {
     .replace(/\$u7d\$/g, '}').replace(/\$C\$/g, ',').replace(/\.\./g, '::');
 };
 
-const lookup = rva => {
+const lookupExe = rva => {
   let lo = 0, hi = symbols.length - 1, found = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     if (symbols[mid][0] <= rva) { found = mid; lo = mid + 1; } else hi = mid - 1;
   }
-  if (found < 0 || rva - symbols[found][0] > 1 << 20) return '[outside the executable: JIT code or system DLL]';
+  if (found < 0 || rva - symbols[found][0] > 1 << 20) return '[executable, no symbol]';
   return demangle(symbols[found][1]);
 };
 
 const lines = readFileSync(samplesPath, 'utf8').trim().split(/\r?\n/);
 const base = BigInt(lines.shift().split('\t')[1]);
-const byFunction = new Map();
+const modules = [];
+const cache = new Map();
+const name = text => {
+  let n = cache.get(text);
+  if (n) return n;
+  const address = BigInt(text);
+  const module = modules.find(m => address >= m.base && address < m.end);
+  if (!module) n = '[JIT code or memory outside any module]';
+  else if (module.base === base) n = lookupExe(Number(address - base));
+  else n = `[${module.name}]`;
+  cache.set(text, n);
+  return n;
+};
+
+const selfTime = new Map();
+const totalTime = new Map();
+const callees = new Map();
 let total = 0;
 for (const line of lines) {
-  const [count, thread, rip, module] = line.split('\t');
+  const fields = line.split('\t');
+  if (fields[0] === 'module') {
+    const b = BigInt(fields[2]);
+    modules.push({ name: fields[1], base: b, end: b + BigInt(fields[3]) });
+    continue;
+  }
+  const [count, thread, stackText] = fields;
   if (threadFilter && !thread.includes(threadFilter)) continue;
+  const stack = stackText.split(',').map(name);
   const n = Number(count);
+  if (focus) {
+    // The outermost frame matching the focus; the frame inside it is the
+    // function it was calling.
+    let at = -1;
+    for (let i = stack.length - 1; i >= 0; i--) if (stack[i].includes(focus)) { at = i; break; }
+    if (at < 0) continue;
+    const callee = at === 0 ? '(self)' : stack[at - 1];
+    callees.set(callee, (callees.get(callee) || 0) + n);
+  }
   total += n;
-  const name = module === '?' ? '[JIT code or other memory outside any module]'
-    : module ? `[${module}]` : lookup(Number(BigInt(rip) - base));
-  byFunction.set(name, (byFunction.get(name) || 0) + n);
+  selfTime.set(stack[0], (selfTime.get(stack[0]) || 0) + n);
+  for (const f of new Set(stack)) totalTime.set(f, (totalTime.get(f) || 0) + n);
 }
-console.log(`${total} samples`);
-for (const [name, n] of [...byFunction].sort((a, b) => b[1] - a[1]).slice(0, top)) {
-  console.log(`${(100 * n / total).toFixed(1).padStart(5)}%  ${name.slice(0, 150)}`);
-}
+
+const print = (title, m) => {
+  console.log(`\n${title}`);
+  for (const [f, n] of [...m].sort((a, b) => b[1] - a[1]).slice(0, top)) {
+    console.log(`${(100 * n / total).toFixed(1).padStart(5)}%  ${f.slice(0, 160)}`);
+  }
+};
+console.log(`${total} samples${focus ? ` with "${focus}" on the stack` : ''}`);
+if (focus) print(`Called from the outermost "${focus}" frame (total time):`, callees);
+print('Total time (function anywhere on the stack):', totalTime);
+print('Self time (innermost frame):', selfTime);

@@ -52,6 +52,25 @@ modules on sites with strict policies such as YouTube. Search for
 - Node removal walked the removed node's whole subtree looking for `<slot>`
   elements, on every removal. Only a slot inside a shadow tree can have
   assigned nodes, so the walk now runs only when the parent is in one.
+- Fragment parsing (`innerHTML`, `outerHTML`, `insertAdjacentHTML`,
+  `createContextualFragment`, `setHTMLUnsafe`): Servo built a new Document,
+  a full page parser and the document's tree for every call, ran that
+  document's load steps, then moved every node into the page, so each node
+  ran the connected insertion and removal steps of a throwaway document. A
+  small `innerHTML` cost about 40 µs before any markup was parsed, a third of
+  it garbage collection tracing the dead Documents. The tree builder now
+  works straight into a DocumentFragment of the page's document, as Chrome
+  does, and the fragment's top-level nodes are appended to it directly (the
+  tree builder's `html` root is never inserted, and one is reused per
+  document). What the separate document guaranteed is kept: no custom element
+  definition is looked up while parsing (elements upgrade once connected),
+  the page's quirks mode and doctype are never touched, and declarative
+  shadow roots follow the caller. One change matches Chrome and Firefox
+  rather than Servo 0.9: `<noscript>` content is raw text when the page has
+  scripting, so it parses the same way the page's own markup does. XML
+  documents keep the old path. Search for `parse_html_fragment_into`.
+- Pages that never create a `MutationObserver` no longer look up the
+  mutated node's global on every DOM change before finding that out.
 
 ## servo-script-bindings (`servo-script-bindings.diff`)
 
