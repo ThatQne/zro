@@ -177,9 +177,18 @@ index c734abe..530dcd4 100644
      // Step 4. If definition is non-null...
      if let Some(definition) = definition {
 diff --git a/dom/element/element.rs b/dom/element/element.rs
-index 7b5d850..f1eafd6 100644
+index 7b5d850..88ca3af 100644
 --- a/dom/element/element.rs
 +++ b/dom/element/element.rs
+@@ -124,7 +124,7 @@ use crate::dom::bindings::str::DOMString;
+ use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
+ use crate::dom::customelementregistry::{
+     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
+-    CustomElementState, is_valid_custom_element_name,
++    CustomElementState, is_valid_custom_element_name, try_upgrade_element,
+ };
+ use crate::dom::document::Document;
+ use crate::dom::document::focus::FocusableArea;
 @@ -1882,6 +1882,48 @@ impl Element {
          self.is_html_element() && self.upcast::<Node>().is_in_html_doc()
      }
@@ -229,7 +238,19 @@ index 7b5d850..f1eafd6 100644
      pub(crate) fn local_name(&self) -> &LocalName {
          &self.local_name
      }
-@@ -2974,9 +3016,6 @@ impl Element {
+@@ -1910,6 +1952,11 @@ impl Element {
+         registry: Option<&CustomElementRegistry>,
+         no_gc: &NoGC,
+     ) {
++        // zro: cloning sets a null registry on every copy. Don't allocate the
++        // rare data (a few hundred bytes per element) only to store null in it.
++        if registry.is_none() && self.custom_element_registry().is_none() {
++            return;
++        }
+         self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
+     }
+ 
+@@ -2974,9 +3021,6 @@ impl Element {
          markup: DOMString,
          cx: &mut JSContext,
      ) -> Fallible<DomRoot<DocumentFragment>> {
@@ -239,7 +260,7 @@ index 7b5d850..f1eafd6 100644
          // Step 3.
          // See https://github.com/w3c/DOM-Parsing/issues/61.
          let context_document = {
-@@ -2986,6 +3025,19 @@ impl Element {
+@@ -2986,6 +3030,33 @@ impl Element {
                  self.owner_document()
              }
          };
@@ -251,6 +272,20 @@ index 7b5d850..f1eafd6 100644
 +        {
 +            let fragment = DocumentFragment::new(cx, &context_document);
 +            ServoParser::parse_html_fragment_into(cx, self, markup, false, &fragment);
++            // zro: the previous path appended each parsed node to the fragment, and
++            // inserting tries to upgrade every element, connected or not (as Chrome
++            // does for createContextualFragment). Upgrades are skipped while parsing,
++            // so try them once now, in tree order.
++            for node in fragment
++                .upcast::<Node>()
++                .traverse_preorder(ShadowIncluding::Yes)
++            {
++                if let Some(element) = node.downcast::<Element>() &&
++                    !element.is_custom()
++                {
++                    try_upgrade_element(cx, element);
++                }
++            }
 +            return Ok(fragment);
 +        }
 +        // Steps 1-2.
@@ -259,6 +294,106 @@ index 7b5d850..f1eafd6 100644
          let fragment = DocumentFragment::new(cx, &context_document);
          // Step 4.
          for child in new_children {
+@@ -5836,7 +5907,14 @@ impl Element {
+ 
+         // Add a pending restyle for this node which captures a snapshot of the state
+         // before the change.
+-        {
++        // zro: only for a connected element, as for attribute changes
++        // (`Document::element_attr_will_change`): a disconnected one is fully
++        // restyled once connected, and `drain_pending_restyles` drops its entry.
++        // The entry held the element, and through it its whole detached tree,
++        // alive until the next reflow, so building or cloning trees off the
++        // document (links, form controls, custom elements) kept every copy alive
++        // and made each garbage collection trace them all again.
++        if self.upcast::<Node>().is_connected() {
+             let document = self.owner_document_unrooted(no_gc);
+             let mut entry = document.ensure_pending_restyle(self);
+             if entry.snapshot.is_none() {
+diff --git a/dom/form/validitystate.rs b/dom/form/validitystate.rs
+index bf71cb6..ece6c31 100644
+--- a/dom/form/validitystate.rs
++++ b/dom/form/validitystate.rs
+@@ -150,12 +150,21 @@ impl ValidityState {
+     }
+ 
+     pub(crate) fn update_pseudo_classes(&self, cx: &mut JSContext) {
+-        if self.element.is_instance_validatable(cx.no_gc()) {
+-            let invalid_flags = self.invalid_flags();
++        Self::update_pseudo_classes_for(cx, &self.element, self.invalid_flags());
++    }
++
++    /// zro: the pseudo-class update of [Self::update_pseudo_classes], for an element whose
++    /// ValidityState has not been created yet, given the flags it would hold.
++    pub(crate) fn update_pseudo_classes_for(
++        cx: &mut JSContext,
++        element: &Element,
++        invalid_flags: ValidationFlags,
++    ) {
++        if element.is_instance_validatable(cx.no_gc()) {
+             let is_valid = invalid_flags.is_empty();
+-            self.element
++            element
+                 .set_state(cx.no_gc(), ElementState::VALID, is_valid);
+-            self.element
++            element
+                 .set_state(cx.no_gc(), ElementState::INVALID, !is_valid);
+ 
+             // https://html.spec.whatwg.org/multipage/#selector-in-range
+@@ -164,13 +173,12 @@ impl ValidityState {
+             // > nor suffering from an overflow.
+             //
+             // We check if element is a candidate for constraint validation above.
+-            let has_range = self
+-                .element
++            let has_range = element
+                 .as_maybe_validatable()
+                 .is_some_and(|validatable| validatable.has_range_limitations());
+             let out_of_range = invalid_flags
+                 .intersects(ValidationFlags::RANGE_UNDERFLOW | ValidationFlags::RANGE_OVERFLOW);
+-            self.element.set_state(
++            element.set_state(
+                 cx.no_gc(),
+                 ElementState::INRANGE,
+                 has_range && !out_of_range,
+@@ -182,30 +190,29 @@ impl ValidityState {
+             // > or suffering from an overflow.
+             //
+             // We check if element is a candidate for constraint validation above.
+-            self.element.set_state(
++            element.set_state(
+                 cx.no_gc(),
+                 ElementState::OUTOFRANGE,
+                 has_range && out_of_range,
+             );
+         } else {
+-            self.element
++            element
+                 .set_state(cx.no_gc(), ElementState::VALID, false);
+-            self.element
++            element
+                 .set_state(cx.no_gc(), ElementState::INVALID, false);
+-            self.element
++            element
+                 .set_state(cx.no_gc(), ElementState::INRANGE, false);
+-            self.element
++            element
+                 .set_state(cx.no_gc(), ElementState::OUTOFRANGE, false);
+         }
+ 
+-        if let Some(form_control) = self.element.as_maybe_form_control() &&
++        if let Some(form_control) = element.as_maybe_form_control() &&
+             let Some(form_owner) = form_control.form_owner()
+         {
+             form_owner.update_validity(cx);
+         }
+ 
+-        if let Some(fieldset) = self
+-            .element
++        if let Some(fieldset) = element
+             .upcast::<Node>()
+             .ancestors_unrooted(cx.no_gc())
+             .find_map(UnrootedDom::downcast::<HTMLFieldSetElement>)
 diff --git a/dom/html/embedded_content/htmliframeelement.rs b/dom/html/embedded_content/htmliframeelement.rs
 index 1c305cb..5228691 100644
 --- a/dom/html/embedded_content/htmliframeelement.rs
@@ -707,6 +842,46 @@ index ad79211..a4278e9 100644
          if let Err(e) = self.create_media_player(&resource) {
              error!("Create media player error {:?}", e);
              self.resource_selection_algorithm_failure_steps(cx);
+diff --git a/dom/html/form_controls/htmlbuttonelement.rs b/dom/html/form_controls/htmlbuttonelement.rs
+index bc2b306..8ff8757 100644
+--- a/dom/html/form_controls/htmlbuttonelement.rs
++++ b/dom/html/form_controls/htmlbuttonelement.rs
+@@ -347,8 +347,16 @@ impl HTMLButtonElement {
+             ButtonType::Auto
+         };
+         self.button_type.set(value);
+-        self.validity_state(cx)
+-            .perform_validation_and_update(cx, ValidationFlags::all());
++        // zro: a button can only be invalid through a custom error, and setting one
++        // creates its ValidityState. Until then its flags are empty: update the
++        // pseudo-classes without creating a ValidityState (and its JS object) for
++        // every button that has a type attribute.
++        match self.validity_state.get() {
++            Some(validity_state) => {
++                validity_state.perform_validation_and_update(cx, ValidationFlags::all())
++            },
++            None => ValidityState::update_pseudo_classes_for(cx, self.upcast(), ValidationFlags::empty()),
++        }
+ 
+         if let Some(form) = self.form_owner() {
+             form.invalidate_default_button(cx.no_gc());
+diff --git a/dom/html/links/htmlhyperlinkelementutils.rs b/dom/html/links/htmlhyperlinkelementutils.rs
+index 78c6c6e..8018ddd 100644
+--- a/dom/html/links/htmlhyperlinkelementutils.rs
++++ b/dom/html/links/htmlhyperlinkelementutils.rs
+@@ -543,6 +543,12 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
+         if attr.namespace() != &ns!() {
+             return;
+         }
++        // zro: steps 3 and 4 only act on href (step 4 is not implemented), so
++        // return before step 2 copies both values into new strings for every
++        // other attribute of every link.
++        if attr.local_name() != &local_name!("href") {
++            return;
++        }
+         // Step 2. If oldValue equals value, then return.
+         if mutation.old_value(attr) == mutation.new_value(attr).map(|value| value.to_string()) {
+             return;
 diff --git a/dom/intersectionobserver/intersectionobserver.rs b/dom/intersectionobserver/intersectionobserver.rs
 index 6135717..0419c81 100644
 --- a/dom/intersectionobserver/intersectionobserver.rs
@@ -795,8 +970,29 @@ index 8e4f14b..f72d5d1 100644
          let observer = MutationObserver::new_with_proto(cx, global, proto, callback);
          ScriptThread::mutation_observers().add_mutation_observer(&observer);
          Ok(observer)
+diff --git a/dom/node/customelementregistry.rs b/dom/node/customelementregistry.rs
+index ad7f63e..b211003 100644
+--- a/dom/node/customelementregistry.rs
++++ b/dom/node/customelementregistry.rs
+@@ -1203,6 +1203,16 @@ fn run_upgrade_constructor(
+ 
+ /// <https://html.spec.whatwg.org/multipage/#concept-try-upgrade>
+ pub(crate) fn try_upgrade_element(cx: &JSContext, element: &Element) {
++    // zro: nodes made by the fragment parser belong to the context document
++    // while it parses, where the spec puts them in a separate document with
++    // no custom element definitions. They are upgraded, if at all, once
++    // inserted where they end up (not in a template's contents).
++    if element
++        .owner_document_unrooted(cx.no_gc())
++        .is_fragment_parsing()
++    {
++        return;
++    }
+     // Step 1. Let definition be the result of looking up a custom element
+     // definition given element's custom element registry, element's namespace,
+     // element's local name, and element's is value.
 diff --git a/dom/node/node.rs b/dom/node/node.rs
-index bf1ecf2..b8e6f87 100644
+index bf1ecf2..8aa2b0b 100644
 --- a/dom/node/node.rs
 +++ b/dom/node/node.rs
 @@ -3197,7 +3197,10 @@ impl Node {
@@ -827,6 +1023,114 @@ index bf1ecf2..b8e6f87 100644
          if has_slot_descendant {
              // Step 10.1 Run assign slottables for a tree with parent’s root.
              parent
+@@ -3371,6 +3377,68 @@ impl Node {
+         maybe_doc: Option<&Document>,
+         clone_children: CloneChildrenFlag,
+         registry: Option<DomRoot<CustomElementRegistry>>,
++    ) -> DomRoot<Node> {
++        // Steps 1 to 5.
++        let copy = Node::clone_without_children(cx, node, maybe_doc, clone_children, registry);
++        let document = match copy.downcast::<Document>() {
++            Some(doc) => DomRoot::from_ref(doc),
++            None => copy.owner_doc(),
++        };
++
++        // Step 6. If the clone children flag is set, then for each child child of node, in tree order: append the
++        // result of cloning child with document and the clone children flag set, to copy.
++        if clone_children == CloneChildrenFlag::CloneChildren {
++            if copy.is::<Document>() {
++                for child in node.children() {
++                    let child_copy = Node::clone(cx, &child, Some(&document), clone_children, None);
++                    let _inserted_node = Node::pre_insert(cx, &child_copy, &copy, None);
++                }
++            } else {
++                Node::clone_children_top_down(cx, node, &copy, &document);
++            }
++        }
++
++        // Step 7.
++        Node::clone_shadow_root(cx, node, &copy, &document);
++
++        // Step 8. Return copy.
++        copy
++    }
++
++    /// zro: step 6 of cloning for a copy that is not a document. The spec clones each
++    /// child with its whole subtree and then appends it, and every append walks the
++    /// appended subtree (insertion steps, binding, upgrades), so a node at depth d was
++    /// walked d times. Here each copy is appended to its parent copy before its own
++    /// children are cloned, so each append inserts a single node. The copy is not
++    /// connected and not in a shadow tree, nothing can observe the fresh nodes, and no
++    /// script runs while cloning, so the resulting tree and node states are the same.
++    fn clone_children_top_down(
++        cx: &mut JSContext,
++        node: &Node,
++        copy: &Node,
++        document: &Document,
++    ) {
++        for child in node.children() {
++            let child_copy = Node::clone_without_children(
++                cx,
++                &child,
++                Some(document),
++                CloneChildrenFlag::CloneChildren,
++                None,
++            );
++            let _inserted_node = Node::pre_insert(cx, &child_copy, copy, None);
++            Node::clone_children_top_down(cx, &child, &child_copy, document);
++            Node::clone_shadow_root(cx, &child, &child_copy, document);
++        }
++    }
++
++    /// Steps 1 to 5 of <https://dom.spec.whatwg.org/#concept-node-clone>.
++    fn clone_without_children(
++        cx: &mut JSContext,
++        node: &Node,
++        maybe_doc: Option<&Document>,
++        clone_children: CloneChildrenFlag,
++        registry: Option<DomRoot<CustomElementRegistry>>,
+     ) -> DomRoot<Node> {
+         // Step 1. If document is not given, let document be node’s node document.
+         let document = match maybe_doc {
+@@ -3521,15 +3589,11 @@ impl Node {
+         // node, document, and the clone children flag if set, as parameters.
+         vtable_for(node).cloning_steps(cx, &copy, maybe_doc, clone_children);
+ 
+-        // Step 6. If the clone children flag is set, then for each child child of node, in tree order: append the
+-        // result of cloning child with document and the clone children flag set, to copy.
+-        if clone_children == CloneChildrenFlag::CloneChildren {
+-            for child in node.children() {
+-                let child_copy = Node::clone(cx, &child, Some(&document), clone_children, None);
+-                let _inserted_node = Node::pre_insert(cx, &child_copy, &copy, None);
+-            }
+-        }
++        copy
++    }
+ 
++    /// Step 7 of <https://dom.spec.whatwg.org/#concept-node-clone>.
++    fn clone_shadow_root(cx: &mut JSContext, node: &Node, copy: &Node, document: &Document) {
+         // Step 7. If node is a shadow host whose shadow root’s clonable is true:
+         // NOTE: Only elements can be shadow hosts
+         if matches!(node.type_id(), NodeTypeId::Element(_)) {
+@@ -3564,7 +3628,7 @@ impl Node {
+                     let child_copy = Node::clone(
+                         cx,
+                         &child,
+-                        Some(&document),
++                        Some(document),
+                         CloneChildrenFlag::CloneChildren,
+                         None,
+                     );
+@@ -3575,9 +3639,6 @@ impl Node {
+                 }
+             }
+         }
+-
+-        // Step 8. Return copy.
+-        copy
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#child-text-content>
 diff --git a/dom/servoparser/html.rs b/dom/servoparser/html.rs
 index 89690b9..bf21190 100644
 --- a/dom/servoparser/html.rs

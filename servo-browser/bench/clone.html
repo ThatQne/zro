@@ -1,0 +1,16 @@
+<!doctype html><title>clone</title><body><div id=host></div>
+<template id=card><div class="card style-scope yt-card" role=listitem tabindex=0><a class=thumb href="/watch?v=x" aria-label="Video"><img class=img src="data:," alt="" width=168 height=94><span class=dur>12:34</span></a><div class=meta><h3 class=title><a class=link href="/watch?v=x" title="Some video title">Some video title</a></h3><div class=byline><a class=channel href="/@chan">Channel name</a><span class=sep>•</span><span class=views>1.2M views</span><span class=age>3 days ago</span></div><button class=menu aria-label="Action menu" type=button><svg viewBox="0 0 24 24" width=24 height=24><path d="M12 16.5c.83 0 1.5.67 1.5 1.5s-.67 1.5-1.5 1.5-1.5-.67-1.5-1.5.67-1.5 1.5-1.5z"></path></svg></button></div><!--?lit$123$--></div></template>
+<script>
+const R={};const tpl=document.getElementById('card');const host=document.getElementById('host');
+const nodes=n=>{let c=0;const w=document.createTreeWalker(n);while(w.nextNode())c++;return c};
+const time=(k,f)=>{f();const t=performance.now();f();R[k]=Math.round((performance.now()-t)*10)/10};
+R.templateNodes=nodes(tpl.content);
+time('tplClone2000',()=>{for(let i=0;i<2000;i++)tpl.content.cloneNode(true)});
+time('importNode2000',()=>{for(let i=0;i<2000;i++)document.importNode(tpl.content,true)});
+const big=document.createElement('div');for(let i=0;i<40;i++)big.appendChild(document.importNode(tpl.content,true));R.bigNodes=nodes(big);
+time('bigClone20',()=>{for(let i=0;i<20;i++)big.cloneNode(true)});
+const el=document.createElement('div');for(let i=0;i<6;i++)el.setAttribute('data-a'+i,'v'+i);
+time('shallow20000',()=>{for(let i=0;i<20000;i++)el.cloneNode(false)});
+time('cloneAppend500',()=>{host.textContent='';for(let i=0;i<500;i++)host.appendChild(tpl.content.cloneNode(true))});
+document.title=JSON.stringify(R);window.R=JSON.stringify(R);
+</script>
