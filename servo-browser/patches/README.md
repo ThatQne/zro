@@ -28,6 +28,16 @@ modules on sites with strict policies such as YouTube. Search for
 
 ## servo-script (`servo-script.diff`)
 
+- Screen and window geometry without a round trip. `screen.width`,
+  `height`, `availWidth`, `availHeight`, `outerWidth`, `outerHeight`,
+  `screenX` and `screenY` each asked the embedder and blocked the script
+  thread until the embedder's thread, which also paints, answered: 10-40 ms
+  a call while it was busy, and after load BBC's scripts asked about 25
+  times, YouTube's about 100. The embedder now publishes the geometry
+  whenever it changes (`set_embedder_screen_geometry`) and the script thread
+  reads it directly. zro had never answered at all, so every page saw a 0x0
+  screen; they now see the same values as Chrome. Load times, CPU and memory
+  on YouTube, BBC and GitHub are unchanged (the waits came after load).
 - Module scripts parse on another thread. Servo parsed classic scripts off
   the script thread (`dom_script_asynch`) but every fetched module with
   `CompileModule` on it, one at a time. With that preference, a page's

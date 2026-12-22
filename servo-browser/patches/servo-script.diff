@@ -1551,11 +1551,70 @@ index 27fbb68..3b8d779 100644
          };
  
          let tb = XmlTreeBuilder::new(sink, Default::default());
+diff --git a/dom/window/screen.rs b/dom/window/screen.rs
+index e6fe4a9..b94ab00 100644
+--- a/dom/window/screen.rs
++++ b/dom/window/screen.rs
+@@ -33,6 +33,16 @@ impl Screen {
+ 
+     /// Retrives [`ScreenMetrics`] from the embedder.
+     fn screen_metrics(&self) -> ScreenMetrics {
++        if let Some(geometry) = crate::dom::window::window::embedder_screen_geometry() {
++            let scale = euclid::Scale::new(self.window.device_pixel_ratio().get());
++            return ScreenMetrics {
++                screen_size: servo_geometry::convert_size_to_css_pixel(geometry.size, scale),
++                available_size: servo_geometry::convert_size_to_css_pixel(
++                    geometry.available_size,
++                    scale,
++                ),
++            };
++        }
+         let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
+ 
+         self.window.send_to_embedder(EmbedderMsg::GetScreenMetrics(
 diff --git a/dom/window/window.rs b/dom/window/window.rs
-index 8627df2..bca76fd 100644
+index 8627df2..9d28de1 100644
 --- a/dom/window/window.rs
 +++ b/dom/window/window.rs
-@@ -2906,9 +2906,19 @@ impl Window {
+@@ -243,6 +243,24 @@ enum WindowState {
+ /// assuming that `<body>` take this long to parse.
+ const INITIAL_REFLOW_DELAY: Duration = Duration::from_millis(200);
+ 
++/// zro: the screen and the window's place on it, as the embedder last saw them
++/// (`set_embedder_screen_geometry`). With it, `screen.*`, `outerWidth`,
++/// `screenX` and the like are answered here instead of blocking the script
++/// thread on a round trip to the embedder's thread, which also paints: 10-40 ms
++/// a call while it is busy, and ads and players ask dozens of times.
++static EMBEDDER_SCREEN_GEOMETRY: std::sync::RwLock<Option<embedder_traits::ScreenGeometry>> =
++    std::sync::RwLock::new(None);
++
++/// zro: publishes the embedder's current screen geometry (device pixels). Call
++/// it at startup and whenever the window moves, resizes or changes scale.
++pub fn set_embedder_screen_geometry(geometry: embedder_traits::ScreenGeometry) {
++    *EMBEDDER_SCREEN_GEOMETRY.write().unwrap() = Some(geometry);
++}
++
++pub(crate) fn embedder_screen_geometry() -> Option<embedder_traits::ScreenGeometry> {
++    *EMBEDDER_SCREEN_GEOMETRY.read().unwrap()
++}
++
+ /// During loading and parsing, layouts are suppressed to avoid flashing incomplete page
+ /// contents.
+ ///
+@@ -2746,6 +2764,12 @@ impl Window {
+     }
+ 
+     fn client_window(&self) -> DeviceIndependentIntRect {
++        if let Some(geometry) = embedder_screen_geometry() {
++            return servo_geometry::convert_rect_to_css_pixel(
++                geometry.window_rect,
++                Scale::new(self.device_pixel_ratio().get()),
++            );
++        }
+         let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
+ 
+         self.send_to_embedder(EmbedderMsg::GetWindowRect(self.webview_id(), sender));
+@@ -2906,9 +2930,19 @@ impl Window {
              new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
          };
  
@@ -1684,6 +1743,15 @@ index be62025..3e9509f 100644
          debug!("{pipeline_id}: Sending PipelineExited message to constellation");
          self.senders
              .pipeline_to_constellation_sender
+diff --git a/lib.rs b/lib.rs
+index d590371..18595a6 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -63,3 +63,4 @@ pub use crate::dom::html::form_controls::input_type::submit_input_type::DEFAULT_
+ pub use crate::dom::serviceworker::serviceworker_manager::ServiceWorkerManager;
+ pub use crate::engine::handle::JSEngineSetup;
+ pub use crate::engine::init::init;
++pub use crate::dom::window::window::set_embedder_screen_geometry;
 diff --git a/scripting/script_module.rs b/scripting/script_module.rs
 index ece0dc9..9886b28 100644
 --- a/scripting/script_module.rs

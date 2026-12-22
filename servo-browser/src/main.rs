@@ -29,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
-use webrender_api::units::DevicePoint;
+use webrender_api::units::{DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalSize},
@@ -100,6 +100,58 @@ pub fn confirm(window: &Window, title: &str, text: &str) -> bool {
     }
     #[allow(unreachable_code)]
     false
+}
+
+/// The monitor the window is on and the window's outer rectangle, in device
+/// pixels, for `screen.*`, `outerWidth`, `screenX` and the like. Servo asked
+/// for these on every call and blocked the page's script thread until this
+/// thread answered, which zro never did, so pages saw a 0x0 screen. They are
+/// published whenever they change and read by the script thread directly.
+fn publish_screen_geometry(window: &Window) {
+    let (Ok(position), size) = (window.outer_position(), window.outer_size()) else {
+        return;
+    };
+    let window_rect = DeviceIntRect::from_origin_and_size(
+        DeviceIntPoint::new(position.x, position.y),
+        DeviceIntSize::new(size.width as i32, size.height as i32),
+    );
+    let Some((screen, available)) = monitor_sizes(window) else {
+        return;
+    };
+    script::set_embedder_screen_geometry(servo::ScreenGeometry {
+        size: screen,
+        available_size: available,
+        window_rect,
+    });
+}
+
+/// The window's monitor and its work area (without the taskbar).
+#[cfg(windows)]
+fn monitor_sizes(window: &Window) -> Option<(DeviceIntSize, DeviceIntSize)> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use winit::raw_window_handle::RawWindowHandle;
+    let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let size = |r: windows_sys::Win32::Foundation::RECT| {
+        DeviceIntSize::new(r.right - r.left, r.bottom - r.top)
+    };
+    unsafe {
+        let monitor = MonitorFromWindow(h.hwnd.get() as _, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        Some((size(info.rcMonitor), size(info.rcWork)))
+    }
+}
+
+#[cfg(not(windows))]
+fn monitor_sizes(window: &Window) -> Option<(DeviceIntSize, DeviceIntSize)> {
+    let s = window.current_monitor()?.size();
+    let s = DeviceIntSize::new(s.width as i32, s.height as i32);
+    Some((s, s))
 }
 
 /// System memory for the tab scheduler, and this process's own use.
@@ -500,6 +552,7 @@ impl Browser {
             }
         }
         netfilter::install();
+        publish_screen_geometry(&window);
         let servo = ServoBuilder::default()
             .opts(opts)
             .preferences(preferences)
@@ -994,7 +1047,9 @@ impl Browser {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::Moved(_) => publish_screen_geometry(&self.window),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                publish_screen_geometry(&self.window);
                 let size = self.window.inner_size();
                 if size.width == 0 || size.height == 0 {
                     return;

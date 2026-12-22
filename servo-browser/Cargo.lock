@@ -10136,6 +10136,7 @@ dependencies = [
  "servo",
  "servo-base",
  "servo-net",
+ "servo-script",
  "time",
  "url",
  "webrender_api",

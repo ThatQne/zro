@@ -22,6 +22,8 @@ serde_json = "1"
 servo-base = "=0.9.0"
 # Its network-thread request hook (zro patch, see src/netfilter.rs).
 servo-net = "=0.9.0"
+# Its screen-geometry slot (zro patch, see `publish_screen_geometry` in main.rs).
+servo-script = "=0.9.0"
 http = "1"
 # --import-zro: read WebView2's cookie database (already part of servo).
 rusqlite = { version = "0.38", features = ["bundled"] }
@@ -32,7 +34,7 @@ time = "0.3"
 regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Security", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Security", "Win32_Security_Cryptography"] }
 
 [profile.dev]
 debug = 0
