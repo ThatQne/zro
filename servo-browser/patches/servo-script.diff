@@ -107,10 +107,33 @@ index 3def9ec..9095d3b 100644
          let pipeline_id = window.pipeline_id();
          let mut sets = self.sets.sets.write();
 diff --git a/dom/document/document.rs b/dom/document/document.rs
-index d8df9ba..c14b9c5 100644
+index d8df9ba..58acf64 100644
 --- a/dom/document/document.rs
 +++ b/dom/document/document.rs
-@@ -588,6 +588,12 @@ pub(crate) struct Document {
+@@ -188,7 +188,9 @@ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
+ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+ use crate::dom::html::htmlimageelement::HTMLImageElement;
+ use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+-use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult, TracedScriptResult};
++use crate::dom::html::htmlscriptelement::{
++    HTMLScriptElement, ScriptResult, SpeculativeScripts, TracedScriptResult,
++};
+ use crate::dom::html::htmltitleelement::HTMLTitleElement;
+ use crate::dom::htmldetailselement::DetailsNameGroups;
+ use crate::dom::intersectionobserver::IntersectionObserver;
+@@ -503,6 +505,11 @@ pub(crate) struct Document {
+     stylesheets: DomRefCell<DocumentStylesheetSet<ServoStylesheetInDocument>>,
+     stylesheet_list: MutNullableDom<StyleSheetList>,
+     ready_state: Cell<DocumentReadyState>,
++    /// zro: classic scripts compiled ahead of the parser (see
++    /// [`SpeculativeScripts`]).
++    #[no_trace]
++    #[ignore_malloc_size_of = "zro: stencils, dropped as the page loads"]
++    speculative_scripts: SpeculativeScripts,
+     /// The script element that is currently executing.
+     current_script: MutNullableDom<HTMLScriptElement>,
+     #[no_trace]
+@@ -588,6 +595,12 @@ pub(crate) struct Document {
      tti_window: DomRefCell<InteractiveWindow>,
      /// <https://html.spec.whatwg.org/multipage/#throw-on-dynamic-markup-insertion-counter>
      throw_on_dynamic_markup_insertion_counter: Cell<u64>,
@@ -123,7 +146,30 @@ index d8df9ba..c14b9c5 100644
      /// <https://html.spec.whatwg.org/multipage/#page-showing>
      page_showing: Cell<bool>,
      /// Whether the document is salvageable.
-@@ -3320,6 +3326,25 @@ impl Document {
+@@ -1393,6 +1406,11 @@ impl Document {
+         }
+     }
+ 
++    /// zro: see [`SpeculativeScripts`].
++    pub(crate) fn speculative_scripts(&self) -> &SpeculativeScripts {
++        &self.speculative_scripts
++    }
++
+     pub(crate) fn encoding(&self) -> &'static Encoding {
+         self.encoding.get()
+     }
+@@ -1646,6 +1664,10 @@ impl Document {
+         match state {
+             DocumentReadyState::Loading => {},
+             DocumentReadyState::Complete => {
++                // zro: any script compiled ahead that the parser did not take
++                // will not be used now.
++                self.speculative_scripts.clear();
++
+                 // This isn't part of the specification, but it's useful to have it here to
+                 // avoid code duplication.
+                 self.notify_embedder_of_load_completion();
+@@ -3320,6 +3342,25 @@ impl Document {
          }
      }
  
@@ -149,7 +195,15 @@ index d8df9ba..c14b9c5 100644
      pub(crate) fn increment_throw_on_dynamic_markup_insertion_counter(&self) {
          let counter = self.throw_on_dynamic_markup_insertion_counter.get();
          self.throw_on_dynamic_markup_insertion_counter
-@@ -4469,6 +4494,8 @@ impl Document {
+@@ -4437,6 +4478,7 @@ impl Document {
+             // https://html.spec.whatwg.org/multipage/#current-document-readiness
+             // > Each Document has a current document readiness, a string, initially "complete".
+             ready_state: Cell::new(DocumentReadyState::Complete),
++            speculative_scripts: Default::default(),
+             current_script: Default::default(),
+             current_the_end_loading_phase: Default::default(),
+             pending_parsing_blocking_script: Default::default(),
+@@ -4469,6 +4511,8 @@ impl Document {
              interactive_time: DomRefCell::new(interactive_time),
              tti_window: DomRefCell::new(InteractiveWindow::default()),
              throw_on_dynamic_markup_insertion_counter: Cell::new(0),
@@ -959,6 +1013,328 @@ index 78c6c6e..8018ddd 100644
          // Step 2. If oldValue equals value, then return.
          if mutation.old_value(attr) == mutation.new_value(attr).map(|value| value.to_string()) {
              return;
+diff --git a/dom/html/scripting/htmlscriptelement.rs b/dom/html/scripting/htmlscriptelement.rs
+index fc061f8..899fa1b 100644
+--- a/dom/html/scripting/htmlscriptelement.rs
++++ b/dom/html/scripting/htmlscriptelement.rs
+@@ -3,26 +3,30 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::borrow::Cow;
+-use std::cell::Cell;
++use std::cell::{Cell, RefCell};
+ use std::ffi::CStr;
+ use std::fs::read_to_string;
+ use std::path::PathBuf;
+ use std::rc::Rc;
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ 
+ use bytes::{Bytes, BytesMut};
+ use dom_struct::dom_struct;
+ use encoding_rs::Encoding;
+ use html5ever::{LocalName, Prefix, local_name};
+ use js::context::JSContext;
+-use js::offthread::compile_to_stencil_offthread;
++use js::offthread::{CompilationResult, compile_to_stencil_offthread};
+ use js::rust::HandleObject;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::request::{
+     CorsSettings, Destination, ParserMetadata, Referrer, RequestBuilder, RequestId,
+ };
+-use net_traits::{FetchMetadata, Metadata, NetworkError, ResourceFetchTiming};
++use net_traits::{
++    CoreResourceThread, FetchMetadata, FetchResponseMsg, Metadata, NetworkError,
++    ResourceFetchTiming, fetch_async,
++};
+ use pixels::CorsStatus;
++use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::domstring::{DOMString, TracedDOMString};
+ use script_bindings::trace::RootedTraceableBox;
+@@ -423,24 +427,33 @@ impl FetchResponseListener for ClassicContext {
+         let fetch_options = self.fetch_options.clone();
+ 
+         if pref!(dom_script_asynch) {
+-            let options = fill_compile_options(
+-                cx,
+-                final_url.as_str(),
+-                script_options,
+-                Some(IntroductionType::SRC_SCRIPT),
+-                1,
+-            );
+-
+-            let src = Arc::new(source_text.to_string());
+-
+             let task_source = global
+                 .task_manager()
+                 .dom_manipulation_task_source()
+                 .to_sendable();
+ 
+             let trusted = self.elem.clone();
++            let kind = self.kind;
++
++            // zro: a compilation started ahead of the parser, if there is one
++            // for this source (see `SpeculativeScripts`).
++            let speculative = elem.owner_document().speculative_scripts().take(
++                &self.url.url(),
++                &final_url,
++                self.response_was_cors_cross_origin,
++                &source_text,
++            );
++            let compile_options = speculative.is_none().then(|| {
++                fill_compile_options(
++                    cx,
++                    final_url.as_str(),
++                    script_options,
++                    Some(IntroductionType::SRC_SCRIPT),
++                    1,
++                )
++            });
+ 
+-            let _offthread_token = compile_to_stencil_offthread(options.ptr, src, move |result| {
++            let instantiate = move |result: CompilationResult| {
+                 task_source.queue(task!(instantiate_stencil: move |cx| {
+                     let script_element = trusted.root();
+ 
+@@ -454,11 +467,22 @@ impl FetchResponseListener for ClassicContext {
+ 
+                     let load = Script::Classic(script);
+                     *script_element.result.borrow_mut() = Some(Ok(load.into()));
+-                    script_element.finish_fetching_a_script(cx, self.kind);
++                    script_element.finish_fetching_a_script(cx, kind);
+                 }));
++            };
+ 
+-                None
+-            });
++            match (speculative, compile_options) {
++                (Some(compilation), _) => compilation.when_done(Box::new(instantiate)),
++                (None, Some(options)) => {
++                    let src = Arc::new(source_text.to_string());
++                    let _offthread_token =
++                        compile_to_stencil_offthread(options.ptr, src, move |result| {
++                            instantiate(result);
++                            None
++                        });
++                },
++                (None, None) => unreachable!(),
++            }
+ 
+             return;
+         }
+@@ -1484,3 +1508,211 @@ enum ExternalScriptKind {
+     AsapInOrder,
+     Asap,
+ }
++
++/// zro: classic scripts compiled ahead of the parser.
++///
++/// While the parser waits on a script, the prefetch scanner reads ahead and
++/// fetches the external scripts after it, so they are in the HTTP cache when
++/// the parser gets to them. Each of those that is a classic script is now also
++/// compiled to a stencil on a thread of its own as soon as its bytes are in,
++/// instead of one by one as the parser reaches them: a page's scripts then
++/// compile in parallel while earlier ones run. When the parser's own fetch of
++/// the script ends, it takes that compilation if the source text, the final
++/// URL and whether errors are muted are the same, and compiles as before
++/// otherwise. What the parser has not taken when the document finishes
++/// loading is dropped.
++#[derive(Default)]
++pub(crate) struct SpeculativeScripts(RefCell<FxHashMap<ServoUrl, SpeculativeScript>>);
++
++enum SpeculativeScript {
++    /// The prefetch has not ended yet.
++    Fetching,
++    Compiling {
++        final_url: ServoUrl,
++        muted_errors: bool,
++        source: Arc<String>,
++        compilation: Arc<SpeculativeCompilation>,
++    },
++}
++
++/// The result of a compilation started ahead, or what to do with it once it
++/// is there.
++#[derive(Default)]
++pub(crate) struct SpeculativeCompilation(Mutex<SpeculativeCompilationState>);
++
++#[derive(Default)]
++enum SpeculativeCompilationState {
++    #[default]
++    Compiling,
++    Waited(Box<dyn FnOnce(CompilationResult) + Send>),
++    Done(CompilationResult),
++}
++
++impl SpeculativeCompilation {
++    /// Called on the compile thread.
++    fn finish(&self, result: CompilationResult) {
++        let mut state = self.0.lock().unwrap();
++        match std::mem::take(&mut *state) {
++            SpeculativeCompilationState::Waited(then) => {
++                drop(state);
++                then(result);
++            },
++            _ => *state = SpeculativeCompilationState::Done(result),
++        }
++    }
++
++    /// Runs `then` with the result, now if it is there, or on the compile
++    /// thread when it is.
++    fn when_done(&self, then: Box<dyn FnOnce(CompilationResult) + Send>) {
++        let mut state = self.0.lock().unwrap();
++        match std::mem::take(&mut *state) {
++            SpeculativeCompilationState::Done(result) => {
++                drop(state);
++                then(result);
++            },
++            _ => *state = SpeculativeCompilationState::Waited(then),
++        }
++    }
++}
++
++impl SpeculativeScripts {
++    pub(crate) fn clear(&self) {
++        self.0.borrow_mut().clear();
++    }
++
++    /// The compilation started ahead for the script fetched from `url`, if
++    /// it compiles the same thing. Either way the entry goes, so a prefetch
++    /// still running will not start one.
++    fn take(
++        &self,
++        url: &ServoUrl,
++        final_url: &ServoUrl,
++        muted_errors: bool,
++        source_text: &str,
++    ) -> Option<Arc<SpeculativeCompilation>> {
++        let entry = self.0.borrow_mut().remove(url)?;
++        match entry {
++            SpeculativeScript::Compiling {
++                final_url: compiled_url,
++                muted_errors: compiled_muted,
++                source,
++                compilation,
++            } if compiled_url == *final_url &&
++                compiled_muted == muted_errors &&
++                *source == source_text =>
++            {
++                debug!("Using the compilation started ahead for {url}");
++                Some(compilation)
++            },
++            _ => {
++                debug!("No compilation started ahead for {url}");
++                None
++            },
++        }
++    }
++
++    /// Fetches the classic script at `url` for the prefetch scanner and
++    /// compiles it once it is in. The response is gathered on the fetch
++    /// thread; the script thread only sees it once, to start compiling.
++    pub(crate) fn fetch_and_compile(
++        &self,
++        document: &Document,
++        url: ServoUrl,
++        request: RequestBuilder,
++        core_resource_thread: &CoreResourceThread,
++    ) {
++        {
++            let mut scripts = self.0.borrow_mut();
++            if scripts.contains_key(&url) {
++                return;
++            }
++            scripts.insert(url.clone(), SpeculativeScript::Fetching);
++        }
++        let task_source = document
++            .owner_global()
++            .task_manager()
++            .networking_task_source()
++            .to_sendable();
++        let mut document = Some(Trusted::new(document));
++        let mut metadata = None;
++        let mut data = BytesMut::new();
++        fetch_async(
++            core_resource_thread,
++            request,
++            None,
++            Box::new(move |message| match message {
++                FetchResponseMsg::ProcessResponse(_, response) => metadata = response.ok(),
++                FetchResponseMsg::ProcessResponseChunk(_, chunk) => {
++                    data.extend_from_slice(&chunk)
++                },
++                FetchResponseMsg::ProcessResponseEOF(_, Ok(()), _) => {
++                    let (Some(document), Some(metadata)) = (document.take(), metadata.take())
++                    else {
++                        return;
++                    };
++                    let data = std::mem::take(&mut data).freeze();
++                    let url = url.clone();
++                    task_source.queue(task!(compile_prefetched_script: move |cx| {
++                        let document = document.root();
++                        document
++                            .speculative_scripts()
++                            .compile(cx, &document, url, metadata, data);
++                    }));
++                },
++                _ => {},
++            }),
++        );
++    }
++
++    fn compile(
++        &self,
++        cx: &mut JSContext,
++        document: &Document,
++        url: ServoUrl,
++        metadata: FetchMetadata,
++        data: Bytes,
++    ) {
++        if !matches!(self.0.borrow().get(&url), Some(SpeculativeScript::Fetching)) {
++            return;
++        }
++        let muted_errors = metadata.cors_status() == CorsStatus::Unsafe;
++        let metadata: Metadata = metadata.into();
++        if network_listener::check_response_status(Some(&metadata)).is_err() {
++            self.0.borrow_mut().remove(&url);
++            return;
++        }
++        // As the parser will decode it, unless the element names another
++        // charset; then the sources differ and this compilation is not used.
++        let encoding = metadata
++            .charset
++            .as_ref()
++            .and_then(|encoding| Encoding::for_label(encoding.as_bytes()))
++            .unwrap_or(document.encoding());
++        let (source, _, _) = encoding.decode(&data);
++        let source = Arc::new(source.into_owned());
++
++        let mut script_options = ScriptOptions::External;
++        script_options.set(ScriptOptions::MutedErrors, muted_errors);
++        let options = fill_compile_options(
++            cx,
++            metadata.final_url.as_str(),
++            script_options,
++            Some(IntroductionType::SRC_SCRIPT),
++            1,
++        );
++        let compilation = Arc::new(SpeculativeCompilation::default());
++        self.0.borrow_mut().insert(
++            url,
++            SpeculativeScript::Compiling {
++                final_url: metadata.final_url,
++                muted_errors,
++                source: source.clone(),
++                compilation: compilation.clone(),
++            },
++        );
++        let _offthread_token = compile_to_stencil_offthread(options.ptr, source, move |result| {
++            compilation.finish(result);
++            None
++        });
++    }
++}
 diff --git a/dom/intersectionobserver/intersectionobserver.rs b/dom/intersectionobserver/intersectionobserver.rs
 index 6135717..0419c81 100644
 --- a/dom/intersectionobserver/intersectionobserver.rs
@@ -1520,10 +1896,79 @@ index a78f946..fade89d 100644
      }
  
 diff --git a/dom/servoparser/prefetch.rs b/dom/servoparser/prefetch.rs
-index de050c3..522b415 100644
+index de050c3..09c7144 100644
 --- a/dom/servoparser/prefetch.rs
 +++ b/dom/servoparser/prefetch.rs
-@@ -156,6 +156,12 @@ impl TokenSink for PrefetchSink {
+@@ -20,12 +20,15 @@ use net_traits::request::{
+ use net_traits::{CoreResourceMsg, FetchChannels, ReferrerPolicy, ResourceThreads};
+ use servo_base::generic_channel::GenericSend;
+ use servo_base::id::{PipelineId, WebViewId};
++use servo_config::pref;
+ use servo_url::ServoUrl;
++use style::str::HTML_SPACE_CHARACTERS;
+ 
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
+ use crate::dom::document::Document;
+-use crate::dom::html::htmlscriptelement::script_fetch_request;
++use crate::dom::bindings::root::Dom;
++use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, script_fetch_request};
+ use crate::dom::processingoptions::determine_cors_settings_for_token;
+ use crate::fetch::fetch::create_a_potential_cors_request;
+ use crate::scripting::fetching_options::ScriptFetchOptions;
+@@ -63,7 +66,14 @@ unsafe impl CustomTraceable for PrefetchSink {
+ impl Tokenizer {
+     pub(crate) fn new(document: &Document) -> Self {
+         let global = document.global();
++        // zro: classic scripts are also compiled as they arrive (see
++        // `SpeculativeScripts`), where scripts compile on other threads.
++        let compile_scripts = pref!(dom_script_asynch) &&
++            global.unminified_js_dir().is_none() &&
++            document.window().local_script_source().is_none();
+         let sink = PrefetchSink {
++            document: Dom::from_ref(document),
++            compile_scripts,
+             pipeline_id: global.pipeline_id(),
+             webview_id: document.webview_id(),
+             base_url: RefCell::new(None),
+@@ -89,6 +99,8 @@ impl Tokenizer {
+ 
+ #[derive(JSTraceable)]
+ struct PrefetchSink {
++    document: Dom<Document>,
++    compile_scripts: bool,
+     #[no_trace]
+     pipeline_id: PipelineId,
+     #[no_trace]
+@@ -134,7 +146,7 @@ impl TokenSink for PrefetchSink {
+                         .unwrap_or_default();
+                     let request = script_fetch_request(
+                         self.webview_id,
+-                        UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
++                        UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+                         cors_setting,
+                         ScriptFetchOptions {
+                             referrer_policy: self.referrer_policy,
+@@ -149,13 +161,28 @@ impl TokenSink for PrefetchSink {
+                     )
+                     .client(self.request_client.clone())
+                     .pipeline_id(Some(self.pipeline_id));
+-                    let _ = self
+-                        .resource_threads
+-                        .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
++                    if self.compile_scripts && self.is_classic_script(tag) {
++                        self.document.speculative_scripts().fetch_and_compile(
++                            &self.document,
++                            url,
++                            request,
++                            &self.resource_threads.core_thread,
++                        );
++                    } else {
++                        let _ = self
++                            .resource_threads
++                            .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
++                    }
+                 }
                  TokenSinkResult::RawData(RawKind::ScriptData)
              },
              (TagKind::StartTag, &local_name!("img")) if self.prefetching.get() => {
@@ -1536,6 +1981,35 @@ index de050c3..522b415 100644
                  if let Some(url) = self.get_url(tag, local_name!("src")) {
                      debug!("Prefetch {} {}", tag.name, url);
                      let request = create_a_potential_cors_request(
+@@ -233,6 +260,28 @@ impl TokenSink for PrefetchSink {
+ }
+ 
+ impl PrefetchSink {
++    /// zro: whether the parser will run `tag` as a classic script, as far
++    /// as its attributes tell (see `HTMLScriptElement::get_script_type`).
++    fn is_classic_script(&self, tag: &Tag) -> bool {
++        if self.get_attr(tag, local_name!("nomodule")).is_some() {
++            return false;
++        }
++        let type_string = match (
++            self.get_attr(tag, local_name!("type")),
++            self.get_attr(tag, local_name!("language")),
++        ) {
++            (Some(type_attr), _) => type_attr.value.trim_matches(HTML_SPACE_CHARACTERS).to_owned(),
++            (None, Some(language)) if !language.value.is_empty() => {
++                format!("text/{}", language.value)
++            },
++            (None, _) => return true,
++        };
++        type_string.is_empty() ||
++            SCRIPT_JS_MIMES
++                .iter()
++                .any(|mime| type_string.eq_ignore_ascii_case(mime))
++    }
++
+     fn get_attr<'a>(&'a self, tag: &'a Tag, name: LocalName) -> Option<&'a Attribute> {
+         tag.attrs.iter().find(|attr| attr.name.local == name)
+     }
 diff --git a/dom/servoparser/xml.rs b/dom/servoparser/xml.rs
 index 27fbb68..3b8d779 100644
 --- a/dom/servoparser/xml.rs
@@ -1551,6 +2025,79 @@ index 27fbb68..3b8d779 100644
          };
  
          let tb = XmlTreeBuilder::new(sink, Default::default());
+diff --git a/dom/svg/svgsvgelement.rs b/dom/svg/svgsvgelement.rs
+index 6a98c85..8fe6e48 100644
+--- a/dom/svg/svgsvgelement.rs
++++ b/dom/svg/svgsvgelement.rs
+@@ -103,6 +103,19 @@ impl SVGSVGElement {
+         }
+ 
+         self.process_use_elements(cx, &cloned_node);
++        Self::fix_namespace_attributes(cx, &cloned_node);
++        // zro: the copy is drawn as a document of its own, where
++        // `currentColor` would be black; give it this element's colour, as
++        // icons drawn with `fill="currentColor"` take the text colour. (Layout
++        // has just run, so the style is current.) A `color` attribute of its
++        // own wins, as Servo's style does not read that one.
++        if let Some(style) = self.upcast::<Element>().style_without_reflow() &&
++            let Some(root) = cloned_node.downcast::<Element>() &&
++            !root.has_attribute(&local_name!("color"))
++        {
++            let color = style_traits::ToCss::to_css_string(&style.get_inherited_text().color);
++            root.set_attribute(cx, &local_name!("color"), AttrValue::String(color));
++        }
+ 
+         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
+             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+@@ -118,6 +131,48 @@ impl SVGSVGElement {
+         };
+     }
+ 
++    /// zro: prepares the copy of the subtree for the XML serializer, which
++    /// declares each element's namespace itself and then writes any `xmlns`
++    /// attribute again: a duplicate attribute, so the result was not XML
++    /// and nothing was drawn. React icon components often carry `xmlns`.
++    /// The serializer does not declare attribute prefixes either, so the
++    /// `xlink` prefix of `xlink:href`, which HTML needs no declaration for,
++    /// is declared on the root here.
++    fn fix_namespace_attributes(cx: &mut JSContext, root_node: &Node) {
++        let xmlns_name = local_name!("xmlns");
++        let mut uses_xlink = false;
++        for node in root_node.traverse_preorder(ShadowIncluding::No) {
++            let Some(element) = node.downcast::<Element>() else {
++                continue;
++            };
++            element.remove_attribute(cx, &ns!(xmlns), &xmlns_name);
++            element.remove_attribute(cx, &ns!(), &xmlns_name);
++            uses_xlink |= element
++                .attrs()
++                .borrow()
++                .iter()
++                .any(|attr| *attr.namespace() == ns!(xlink));
++        }
++        let Some(root) = root_node.downcast::<Element>() else {
++            return;
++        };
++        let declared = root
++            .attrs()
++            .borrow()
++            .iter()
++            .any(|attr| &**attr.name() == "xmlns:xlink");
++        if uses_xlink && !declared {
++            root.set_attribute_with_namespace(
++                cx,
++                LocalName::from("xlink"),
++                AttrValue::String("http://www.w3.org/1999/xlink".to_owned()),
++                LocalName::from("xmlns:xlink"),
++                ns!(xmlns),
++                Some(Prefix::from("xmlns")),
++            );
++        }
++    }
++
+     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
+         for node in root_node.traverse_preorder(ShadowIncluding::No) {
+             if let Some(element) = node.downcast::<Element>() &&
 diff --git a/dom/window/screen.rs b/dom/window/screen.rs
 index e6fe4a9..b94ab00 100644
 --- a/dom/window/screen.rs

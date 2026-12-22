@@ -10137,6 +10137,7 @@ dependencies = [
  "servo-base",
  "servo-net",
  "servo-script",
+ "stylo_static_prefs",
  "time",
  "url",
  "webrender_api",

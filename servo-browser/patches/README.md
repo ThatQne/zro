@@ -62,6 +62,23 @@ modules on sites with strict policies such as YouTube. Search for
   stays). A page importing 24 modules of 160 KB reaches DOMContentLoaded in
   about 190 ms instead of 570; GitHub's repository page, warm, in 310-330 ms
   instead of 620-645, with the same CPU time and memory.
+- Classic scripts compile as they arrive, not when the parser reaches them.
+  While the parser waits on a script, the prefetch scanner fetches the
+  scripts after it; those were compiled one at a time, each only when the
+  parser got to it. Roblox loads 114 parser-blocking scripts (15.7 MB), and
+  their compiles alone took about 650 ms of its 2.6 s before
+  DOMContentLoaded, though the bytes were mostly there. The scanner now
+  fetches each classic script (no `type="module"`, no `nomodule`) with a
+  callback on the fetch thread and, once it is in, starts its compile on a
+  thread of its own (`SpeculativeScripts`). When the parser's fetch ends, it
+  takes that compilation if the source text, final URL and muted-errors flag
+  are the same, and compiles as before otherwise; compilations not taken by
+  the time the document has loaded are dropped. No resource timing entry or
+  CSP report comes from these fetches, as from the prefetches before. On
+  Roblox 120 of 121 scripts used it; alternating warm runs of the same
+  build with and without it: DOMContentLoaded 2.1-3.3 s (median 2.5)
+  instead of 2.9-4.4 (3.5), the last game thumbnail loaded at 5.1-7.8 s
+  (5.4) instead of 6.1-8.8 (8.1), same memory and CPU time.
 - Lazy loading of images and iframes (`loading="lazy"`), backported from
   Servo's main branch: servo/servo#50809 and servo/servo#50842 (merged
   2026-12-14, after 0.9.0). Off-screen images are not fetched or decoded
@@ -154,6 +171,16 @@ modules on sites with strict policies such as YouTube. Search for
   The collection takes 150 to 250 ms on the script thread after such a page,
   at a moment when nothing is loading; scrolling is not on that thread.
 
+- Inline `<svg>` is drawn by serializing a copy of it to XML. The XML
+  serializer declares each element's namespace and then wrote the element's
+  `xmlns` attribute again, a duplicate attribute, so the result was not XML
+  and the icon was not drawn at all (Roblox's info icons, and any React icon
+  that carries `xmlns`). The copy now drops `xmlns` attributes and declares
+  `xlink` on its root when `xlink:href` is used, which the serializer does not
+  declare either (`fix_namespace_attributes`). The copy also gets the
+  element's computed `color`, as `fill="currentColor"` drew black instead of
+  the text colour.
+
 ## servo-script-bindings (`servo-script-bindings.diff`)
 
 The `loading` IDL attribute on `HTMLImageElement`, part of servo/servo#50809,
@@ -221,6 +248,13 @@ by when the script thread was usually busy with the page's scripts, and held
 and the shell sets batches of 64 (`image_key_batch_size`). BBC's first
 contentful paint at 99-110 ms instead of 116-221 and its largest contentful
 paint at 2.8-3.3 s instead of 3.1-3.5; YouTube and GitHub unchanged.
+
+SVG images were scaled to the requested size in each direction separately,
+ignoring `preserveAspectRatio`: Roblox's logo, an SVG of 320 by 60 drawn in a
+118 by 30 box, came out stretched. Both rasterization paths now read the
+root's `viewBox` and `preserveAspectRatio` (`svg_fit`) and scale uniformly,
+aligned as asked, `meet` or `slice` (`svg_raster_transform`); `none`, or no
+`viewBox`, keeps the stretch, as the SVG rules say.
 
 ## servo-storage (`servo-storage.diff`)
 
@@ -292,6 +326,27 @@ list. Screenshots match the full list at the top, middle and end of the
 article, after script scrolling and after a fast mouse-wheel fling (at most
 one grey level on 802 pixels from GPU rounding). `ZRO_NO_CULL=1` builds full
 lists, as upstream.
+
+CSS masks (`mask-image`, `mask` and their `-webkit-` forms) were not parsed at
+all: Servo's style engine only reads them with `layout.css.masking.enabled`,
+which servo-config has no setting for, and layout had no code to draw them.
+Icon sets draw their glyphs this way, a box filled with `currentColor`
+masked by an SVG, so Roblox's search, arrow and sidebar icons were solid
+grey squares or missing. The shell turns the pref on, a mask now makes a
+stacking context, and `display_list/mask.rs` draws image layers: it builds an
+alpha bitmap of the border box at device resolution, with each layer placed
+by `mask-size`, `mask-position`, `mask-repeat`, `mask-origin` and
+`mask-clip` (sharing the background code), read by `mask-mode` and combined
+by `mask-composite`, and pushes the element's stacking context with an
+image-mask clip, so WebRender masks the whole element once. Masks are kept
+across display lists by content (`MaskImages`), so equal icons share one
+image; once there are more than 64 or they hold more than 8 MB, those unused
+for two display lists are freed. An image that is
+missing or not loaded yet masks everything, as the specification says.
+Gradient masks and references to SVG `<mask>` elements are not drawn yet;
+such elements stay unmasked, as before. A test page of eight cases (shapes,
+`contain`, repeats, luminance, a missing image, opacity with a masked child)
+matches Chrome's screenshot.
 
 ## mozangle (`mozangle.diff`)
 

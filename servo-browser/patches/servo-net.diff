@@ -345,10 +345,10 @@ index 75d8758..bd665e3 100644
      }
  }
 diff --git a/image_cache.rs b/image_cache.rs
-index 825fd21..7c4a744 100644
+index 825fd21..ff079de 100644
 --- a/image_cache.rs
 +++ b/image_cache.rs
-@@ -71,6 +71,29 @@ const FALLBACK_RIPPY: &[u8] = include_bytes!("resources/rippy.png");
+@@ -71,6 +71,129 @@ const FALLBACK_RIPPY: &[u8] = include_bytes!("resources/rippy.png");
  /// width/height of the pixmap allocated for rasterization.
  const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
  
@@ -361,6 +361,106 @@ index 825fd21..7c4a744 100644
 +/// thread instead of a pool thread whose result needs another reflow. An icon
 +/// takes well under a millisecond.
 +const SYNC_SVG_RASTER_MAX_PIXELS: u32 = 256 * 256;
++
++/// zro: how an SVG document fills a box whose shape differs from its own
++/// (an icon drawn with `background-size: 118px 30px`, an `<img>` given both
++/// a width and a height). With a `viewBox`, the document keeps its shape and
++/// is aligned in the box by `preserveAspectRatio` (default `xMidYMid meet`),
++/// as Chrome and Firefox draw it; scaling the picture to the box distorted
++/// such logos. Without a `viewBox`, or with `preserveAspectRatio="none"`,
++/// it is stretched to the box as before.
++#[derive(Clone, Copy, Debug, MallocSizeOf)]
++struct SvgFit {
++    /// Where the picture sits in the spare room: 0 start, 0.5 middle, 1 end.
++    align_x: f32,
++    align_y: f32,
++    /// `slice` covers the box (cropping), `meet` fits inside it.
++    slice: bool,
++}
++
++/// zro: the root element's `viewBox` and `preserveAspectRatio`, read from the
++/// start of the document without a second parse.
++fn svg_fit(bytes: &[u8]) -> Option<SvgFit> {
++    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(16 * 1024)]);
++    let mut from = 0;
++    let tag = loop {
++        let start = from + head[from..].find("<svg")?;
++        let rest = &head[start + 4..];
++        if rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
++            break &rest[..rest.find('>')?];
++        }
++        from = start + 4;
++    };
++    let attribute = |name: &str| -> Option<&str> {
++        let mut from = 0;
++        while let Some(found) = tag[from..].find(name) {
++            let at = from + found;
++            from = at + name.len();
++            if !tag[..at].ends_with(|c: char| c.is_ascii_whitespace()) {
++                continue;
++            }
++            let rest = tag[from..].trim_start().strip_prefix('=')?.trim_start();
++            let quote = rest.chars().next().filter(|q| *q == '"' || *q == '\'')?;
++            let value = &rest[1..];
++            return value.find(quote).map(|end| &value[..end]);
++        }
++        None
++    };
++    let view_box: Vec<f32> = attribute("viewBox")?
++        .split(|c: char| c.is_ascii_whitespace() || c == ',')
++        .filter(|part| !part.is_empty())
++        .map(|part| part.parse().unwrap_or(f32::NAN))
++        .collect();
++    if view_box.len() != 4 || !(view_box[2] > 0.0 && view_box[3] > 0.0) {
++        return None;
++    }
++    let mut words = attribute("preserveAspectRatio")
++        .unwrap_or("xMidYMid meet")
++        .split_ascii_whitespace()
++        .filter(|word| *word != "defer");
++    let align = words.next().unwrap_or("xMidYMid");
++    let place = |name: &str| match name {
++        "Min" => Some(0.0),
++        "Mid" => Some(0.5),
++        "Max" => Some(1.0),
++        _ => None,
++    };
++    if align.len() != 8 || !align.is_ascii() || !align.starts_with('x') || &align[4..5] != "Y" {
++        return None;
++    }
++    Some(SvgFit {
++        align_x: place(&align[1..4])?,
++        align_y: place(&align[5..8])?,
++        slice: words.next() == Some("slice"),
++    })
++}
++
++/// zro: the transform that draws a document of `natural` size into a pixmap
++/// of `requested` size (see [`SvgFit`]).
++fn svg_raster_transform(
++    natural: usvg::Size,
++    requested: tiny_skia::IntSize,
++    fit: Option<SvgFit>,
++) -> tiny_skia::Transform {
++    let scale_x = requested.width() as f32 / natural.width();
++    let scale_y = requested.height() as f32 / natural.height();
++    let Some(fit) = fit else {
++        return tiny_skia::Transform::from_scale(scale_x, scale_y);
++    };
++    let scale = if fit.slice {
++        scale_x.max(scale_y)
++    } else {
++        scale_x.min(scale_y)
++    };
++    tiny_skia::Transform::from_row(
++        scale,
++        0.0,
++        0.0,
++        scale,
++        (requested.width() as f32 - natural.width() * scale) * fit.align_x,
++        (requested.height() as f32 - natural.height() * scale) * fit.align_y,
++    )
++}
 +
 +/// zro: the SVG document in a small `data:image/svg+xml` URL, if it is one.
 +fn small_svg_data_url(url: &ServoUrl) -> Option<Vec<u8>> {
@@ -378,7 +478,24 @@ index 825fd21..7c4a744 100644
  //
  // TODO(gw): Remaining work on image cache:
  //     * Make use of the prefetch support in various parts of the code.
-@@ -857,7 +880,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
+@@ -117,6 +240,7 @@ fn decode_bytes_sync(
+             .map(|svg_tree| {
+                 DecodedImage::Vector(VectorImageData {
+                     svg_tree: Arc::new(svg_tree),
++                    fit: svg_fit(bytes),
+                     cors_status: cors,
+                 })
+             })
+@@ -252,6 +376,8 @@ impl CompletedLoad {
+ struct VectorImageData {
+     #[conditional_malloc_size_of]
+     svg_tree: Arc<usvg::Tree>,
++    /// zro: see [`SvgFit`].
++    fit: Option<SvgFit>,
+     cors_status: CorsStatus,
+ }
+ 
+@@ -857,7 +983,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
              ..usvg::Options::default()
          };
  
@@ -387,7 +504,7 @@ index 825fd21..7c4a744 100644
              store: Arc::new(Mutex::new(ImageCacheStore {
                  pending_loads: AllPendingLoads::new(),
                  completed_loads: HashMap::new(),
-@@ -875,7 +898,13 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
+@@ -875,7 +1001,13 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
              thread_pool: self.thread_pool.clone(),
              usvg_options: Arc::new(opt),
              usvg_font_resolver: font_resolver.clone(),
@@ -402,7 +519,7 @@ index 825fd21..7c4a744 100644
      }
  }
  
-@@ -1009,7 +1038,34 @@ impl ImageCache for ImageCacheImpl {
+@@ -1009,7 +1141,35 @@ impl ImageCache for ImageCacheImpl {
                      ImageCacheResult::Pending(key)
                  },
              },
@@ -415,6 +532,7 @@ index 825fd21..7c4a744 100644
 +                    let image = parse_svg_document_in_memory(&bytes, self.usvg_options.clone())
 +                        .map(|svg_tree| VectorImageData {
 +                            svg_tree: Arc::new(svg_tree),
++                            fit: svg_fit(&bytes),
 +                            cors_status: CorsStatus::Safe,
 +                        });
 +                    store.complete_load(
@@ -438,7 +556,7 @@ index 825fd21..7c4a744 100644
                  debug!("Should be requesting {} ({:?})", url, key);
                  ImageCacheResult::ReadyForRequest(key)
              },
-@@ -1132,6 +1188,70 @@ impl ImageCache for ImageCacheImpl {
+@@ -1132,11 +1292,77 @@ impl ImageCache for ImageCacheImpl {
              return RasterizationResult::PendingRasterization;
          }
  
@@ -447,9 +565,10 @@ index 825fd21..7c4a744 100644
 +        if tinyskia_requested_size.width() * tinyskia_requested_size.height() <=
 +            SYNC_SVG_RASTER_MAX_PIXELS
 +        {
-+            let transform = tiny_skia::Transform::from_scale(
-+                tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
-+                tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
++            let transform = svg_raster_transform(
++                vector_image.svg_tree.size(),
++                tinyskia_requested_size,
++                vector_image.fit,
 +            );
 +            let size = tinyskia_requested_size;
 +            SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
@@ -508,7 +627,16 @@ index 825fd21..7c4a744 100644
 +
          let store = self.store.clone();
          self.thread_pool.spawn(move || {
-             let transform = tiny_skia::Transform::from_scale(
+-            let transform = tiny_skia::Transform::from_scale(
+-                tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
+-                tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
++            let transform = svg_raster_transform(
++                vector_image.svg_tree.size(),
++                tinyskia_requested_size,
++                vector_image.fit,
+             );
+             let mut pixmap = tiny_skia::Pixmap::new(
+                 tinyskia_requested_size.width(),
 diff --git a/lib.rs b/lib.rs
 index c5ca178..ef83a58 100644
 --- a/lib.rs

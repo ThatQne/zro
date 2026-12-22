@@ -1,8 +1,626 @@
+diff --git a/context.rs b/context.rs
+index 4918a59..cb3ba7b 100644
+--- a/context.rs
++++ b/context.rs
+@@ -140,6 +140,9 @@ pub(crate) struct ImageResolver {
+ 
+     /// The current animation timeline value used to properly initialize animating images.
+     pub animation_timeline_value: f64,
++
++    /// zro: the WebRender images made for CSS masks, kept across reflows.
++    pub mask_images: Arc<crate::display_list::MaskImages>,
+ }
+ 
+ impl Drop for ImageResolver {
+diff --git a/display_list/background.rs b/display_list/background.rs
+index 1cd6b26..4e0e0bc 100644
+--- a/display_list/background.rs
++++ b/display_list/background.rs
+@@ -30,11 +30,11 @@ pub(super) struct BackgroundLayer {
+ }
+ 
+ #[derive(Debug)]
+-struct Layout1DResult {
+-    repeat: bool,
+-    bounds_origin: f32,
+-    bounds_size: f32,
+-    tile_spacing: f32,
++pub(super) struct Layout1DResult {
++    pub(super) repeat: bool,
++    pub(super) bounds_origin: f32,
++    pub(super) bounds_size: f32,
++    pub(super) tile_spacing: f32,
+ }
+ 
+ pub(crate) fn get_cyclic<T>(values: &[T], layer_index: usize) -> &T {
+@@ -293,7 +293,7 @@ pub(super) fn layout_layer(
+ 
+ /// Abstract over the horizontal or vertical dimension
+ /// Coordinates (0, 0) for the purpose of this function are the positioning area’s origin.
+-fn layout_1d(
++pub(super) fn layout_1d(
+     tile_size: &mut f32,
+     mut repeat: Repeat,
+     position: &LengthPercentage,
+diff --git a/display_list/mask.rs b/display_list/mask.rs
+new file mode 100644
+index 0000000..547ca3f
+--- /dev/null
++++ b/display_list/mask.rs
+@@ -0,0 +1,553 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: CSS `mask-image` with image layers (URLs, SVG and data URLs,
++//! `image-set()`).
++//!
++//! A masked element gets an alpha bitmap (a WebRender `R8` image) at device
++//! resolution over its border box: each layer is placed by `mask-size`,
++//! `mask-position`, `mask-repeat`, `mask-origin` and `mask-clip`, read by
++//! `mask-mode`, and the layers are combined by `mask-composite`. The
++//! element's stacking context is pushed with an image-mask clip made from
++//! that bitmap, so WebRender draws the element and its descendants to a
++//! surface and masks the surface once. (WebRender does not take image masks
++//! on single items.)
++//!
++//! Icon sets draw their glyphs this way: `mask-image: url(icon.svg)` over a
++//! box filled with `background-color: currentColor`. Without masks every such
++//! icon was a solid square.
++//!
++//! Gradient layers and references to SVG `<mask>` elements are not drawn
++//! yet; such elements stay unmasked, as they were before.
++
++use app_units::Au;
++use euclid::Size2D;
++use net_traits::image_cache::Image as CachedImage;
++use paint_api::{CrossProcessPaintApi, SerializableImageData};
++use parking_lot::Mutex;
++use pixels::{PixelFormat, RasterImage};
++use rustc_hash::{FxHashMap, FxHasher};
++use servo_base::generic_channel::GenericSharedMemory;
++use servo_base::id::WebViewId;
++use std::hash::{Hash, Hasher};
++use std::sync::Arc;
++use style::computed_values::mask_clip::single_value::T as MaskClip;
++use style::computed_values::mask_composite::single_value::T as MaskComposite;
++use style::computed_values::mask_mode::single_value::T as MaskMode;
++use style::computed_values::mask_origin::single_value::T as MaskOrigin;
++use style::values::computed::Image;
++use style::values::computed::background::BackgroundSize as Size;
++use style::values::specified::background::BackgroundRepeat as RepeatXY;
++use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutRect, LayoutSize};
++use webrender_api::{
++    self as wr, ClipChainId, ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey,
++};
++
++use super::background::{get_cyclic, layout_1d};
++use super::{BuilderForBoxFragment, DisplayListBuilder, StackingContext};
++use crate::context::{ResolveImageError, ResolvedImage};
++
++/// Masks larger than this many device pixels are made at a lower resolution
++/// (WebRender scales them up); a mask is one byte a pixel.
++const MAX_MASK_PIXELS: f32 = 2048.0 * 2048.0;
++
++/// Masks made for earlier display lists, kept while they are used. Several
++/// elements with the same icon at the same size share one.
++pub(crate) struct MaskImages {
++    webview_id: WebViewId,
++    /// Behind the lock with the rest, as the paint API cannot be shared
++    /// between layout threads.
++    state: Mutex<MaskImagesState>,
++}
++
++struct MaskImagesState {
++    paint_api: CrossProcessPaintApi,
++    /// Counts display lists.
++    display_list: u64,
++    /// Mask recipe hash to its WebRender image, the last display list that
++    /// used it and its size in bytes.
++    images: FxHashMap<u64, (ImageKey, u64, usize)>,
++    /// The bytes of all of them.
++    bytes: usize,
++}
++
++impl MaskImages {
++    pub(crate) fn new(paint_api: CrossProcessPaintApi, webview_id: WebViewId) -> Self {
++        Self {
++            webview_id,
++            state: Mutex::new(MaskImagesState {
++                paint_api,
++                display_list: 0,
++                images: Default::default(),
++                bytes: 0,
++            }),
++        }
++    }
++
++    /// Called as a display list starts: once there are many masks, or large
++    /// ones, those that neither of the last two display lists used are freed.
++    /// (The one on screen may still use a mask until the new one replaces it.)
++    pub(crate) fn start_display_list(&self) {
++        let mut state = self.state.lock();
++        state.display_list += 1;
++        if state.images.len() <= 64 && state.bytes <= 8 << 20 {
++            return;
++        }
++        let current = state.display_list;
++        let MaskImagesState {
++            paint_api,
++            images,
++            bytes,
++            ..
++        } = &mut *state;
++        images.retain(|_, (key, last_used, size)| {
++            let keep = *last_used + 2 >= current;
++            if !keep {
++                paint_api.delete_image(*key);
++                *bytes -= *size;
++            }
++            keep
++        });
++    }
++
++    fn get_or_make(
++        &self,
++        recipe: u64,
++        make: impl FnOnce() -> (DeviceIntSize, Vec<u8>),
++    ) -> Option<ImageKey> {
++        let mut state = self.state.lock();
++        let current = state.display_list;
++        if let Some((key, last_used, _)) = state.images.get_mut(&recipe) {
++            *last_used = current;
++            return Some(*key);
++        }
++        let (size, bytes) = make();
++        let byte_count = bytes.len();
++        let key = state.paint_api.generate_image_key_blocking(self.webview_id)?;
++        state.paint_api.add_image(
++            key,
++            ImageDescriptor::new(
++                size.width,
++                size.height,
++                ImageFormat::R8,
++                ImageDescriptorFlags::empty(),
++            ),
++            SerializableImageData::Raw(GenericSharedMemory::from_vec(bytes)),
++            false,
++        );
++        state.images.insert(recipe, (key, current, byte_count));
++        state.bytes += byte_count;
++        Some(key)
++    }
++}
++
++impl Drop for MaskImages {
++    fn drop(&mut self) {
++        let state = self.state.get_mut();
++        for (key, ..) in state.images.values() {
++            state.paint_api.delete_image(*key);
++        }
++    }
++}
++
++/// Whether `style` asks for a mask.
++pub(super) fn has_mask(style: &style::properties::ComputedValues) -> bool {
++    style
++        .get_svg()
++        .mask_image
++        .0
++        .iter()
++        .any(|image| !matches!(image, Image::None))
++}
++
++/// One mask layer, placed in device pixels of the mask bitmap.
++struct Layer {
++    source: Option<RasterImage>,
++    mode: MaskMode,
++    composite: MaskComposite,
++    /// Top-left corner of the first tile, in bitmap pixels.
++    origin: (f32, f32),
++    tile: (f32, f32),
++    /// Distance from one tile to the next (tile plus spacing) or, without
++    /// repetition, infinity.
++    stride: (f32, f32),
++    /// The part of the bitmap the layer may cover (`mask-clip`).
++    clip: (f32, f32, f32, f32),
++}
++
++impl Layer {
++    /// The layer's coverage at the centre of bitmap pixel (x, y), 0 to 255.
++    fn sample(&self, image: &SourcePixels, x: f32, y: f32) -> f32 {
++        if x < self.clip.0 || y < self.clip.1 || x >= self.clip.2 || y >= self.clip.3 {
++            return 0.0;
++        }
++        let Some(u) = place(x - self.origin.0, self.tile.0, self.stride.0) else {
++            return 0.0;
++        };
++        let Some(v) = place(y - self.origin.1, self.tile.1, self.stride.1) else {
++            return 0.0;
++        };
++        image.bilinear(u, v, self.mode)
++    }
++}
++
++/// The position (0 to 1) within its tile of a point `offset` from the first
++/// tile, or `None` between or outside tiles.
++fn place(offset: f32, tile: f32, stride: f32) -> Option<f32> {
++    let within = if stride.is_finite() {
++        offset.rem_euclid(stride)
++    } else {
++        offset
++    };
++    (within >= 0.0 && within < tile).then(|| within / tile)
++}
++
++/// A decoded source image, read by channel.
++struct SourcePixels<'a> {
++    bytes: &'a [u8],
++    width: usize,
++    height: usize,
++    format: PixelFormat,
++}
++
++impl SourcePixels<'_> {
++    fn texel(&self, x: usize, y: usize, mode: MaskMode) -> f32 {
++        let at = y * self.width + x;
++        let luminance = |r: u8, g: u8, b: u8| {
++            0.2125 * r as f32 + 0.7154 * g as f32 + 0.0721 * b as f32
++        };
++        // Colour channels are premultiplied, so luminance includes alpha.
++        let (r, g, b, a) = match self.format {
++            PixelFormat::RGBA8 => {
++                let p = &self.bytes[at * 4..at * 4 + 4];
++                (p[0], p[1], p[2], p[3])
++            },
++            PixelFormat::BGRA8 => {
++                let p = &self.bytes[at * 4..at * 4 + 4];
++                (p[2], p[1], p[0], p[3])
++            },
++            PixelFormat::RGB8 => {
++                let p = &self.bytes[at * 3..at * 3 + 3];
++                (p[0], p[1], p[2], 255)
++            },
++            PixelFormat::K8 => {
++                let k = self.bytes[at];
++                (k, k, k, 255)
++            },
++            PixelFormat::KA8 => {
++                let p = &self.bytes[at * 2..at * 2 + 2];
++                (p[0], p[0], p[0], p[1])
++            },
++        };
++        match mode {
++            MaskMode::Luminance => luminance(r, g, b),
++            MaskMode::Alpha | MaskMode::MatchSource => a as f32,
++        }
++    }
++
++    /// Bilinear sample at (u, v), each 0 to 1 across the image.
++    fn bilinear(&self, u: f32, v: f32, mode: MaskMode) -> f32 {
++        let x = (u * self.width as f32 - 0.5).clamp(0.0, (self.width - 1) as f32);
++        let y = (v * self.height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
++        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
++        let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
++        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
++        let top = self.texel(x0, y0, mode) * (1.0 - fx) + self.texel(x1, y0, mode) * fx;
++        let bottom = self.texel(x0, y1, mode) * (1.0 - fx) + self.texel(x1, y1, mode) * fx;
++        top * (1.0 - fy) + bottom * fy
++    }
++}
++
++impl DisplayListBuilder<'_> {
++    /// The clip chain for the stacking context of a masked element: `parent`
++    /// with its mask added. `None` leaves the element unmasked: it has no
++    /// mask, or one this module cannot draw.
++    pub(super) fn mask_clip_chain(
++        &mut self,
++        stacking_context: &StackingContext,
++        parent: Option<ClipChainId>,
++    ) -> Option<ClipChainId> {
++        let fragment = stacking_context.fragment()?;
++        let with_style = fragment.with_style();
++        let style = fragment.style();
++        let svg = style.get_svg();
++        let node = fragment.base.tag.map(|tag| tag.node);
++        let builder = BuilderForBoxFragment::new(&with_style, stacking_context.containing_block_origin);
++        let area = builder.border_rect;
++        if area.is_empty() {
++            return None;
++        }
++
++        let mut scale = self.device_pixel_ratio.get();
++        let pixels = area.width() * area.height() * scale * scale;
++        if pixels > MAX_MASK_PIXELS {
++            scale *= (MAX_MASK_PIXELS / pixels).sqrt();
++        }
++        let size = DeviceIntSize::new(
++            (area.width() * scale).ceil().max(1.0) as i32,
++            (area.height() * scale).ceil().max(1.0) as i32,
++        );
++        let to_bitmap = |rect: &LayoutRect| {
++            (
++                (rect.min.x - area.min.x) * scale,
++                (rect.min.y - area.min.y) * scale,
++                (rect.max.x - area.min.x) * scale,
++                (rect.max.y - area.min.y) * scale,
++            )
++        };
++
++        let mut recipe = FxHasher::default();
++        size.hash(&mut recipe);
++        scale.to_bits().hash(&mut recipe);
++        let mut layers = Vec::with_capacity(svg.mask_image.0.len());
++        for (index, image) in svg.mask_image.0.iter().enumerate() {
++            let mode = *get_cyclic(&svg.mask_mode.0, index);
++            let composite = *get_cyclic(&svg.mask_composite.0, index);
++            let clip_rect = match get_cyclic(&svg.mask_clip.0, index) {
++                MaskClip::ContentBox => *builder.content_rect(),
++                MaskClip::PaddingBox => *builder.padding_rect(),
++                _ => area,
++            };
++            let positioning_area = match get_cyclic(&svg.mask_origin.0, index) {
++                MaskOrigin::ContentBox => *builder.content_rect(),
++                MaskOrigin::PaddingBox => *builder.padding_rect(),
++                _ => area,
++            };
++            let empty_layer = |composite| Layer {
++                source: None,
++                mode,
++                composite,
++                origin: (0.0, 0.0),
++                tile: (0.0, 0.0),
++                stride: (f32::INFINITY, f32::INFINITY),
++                clip: (0.0, 0.0, 0.0, 0.0),
++            };
++            // An image that is not there (yet) counts as a transparent layer.
++            let (cached_image, natural) = match self.image_resolver.resolve_image(node, image) {
++                Ok(ResolvedImage::Image { image, size, url }) => {
++                    // A reference to an SVG `<mask>` element.
++                    if url.fragment().is_some() {
++                        return None;
++                    }
++                    (image, size)
++                },
++                Ok(_) => return None,
++                Err(
++                    ResolveImageError::None |
++                    ResolveImageError::ImagePending |
++                    ResolveImageError::OnlyMetadata |
++                    ResolveImageError::LoadError,
++                ) => {
++                    index.hash(&mut recipe);
++                    layers.push(empty_layer(composite));
++                    continue;
++                },
++                Err(_) => return None,
++            };
++
++            let positioning_size = positioning_area.size();
++            let mut tile = tile_size(get_cyclic(&svg.mask_size.0, index), positioning_size, natural);
++            if tile.width <= 0.0 || tile.height <= 0.0 {
++                layers.push(empty_layer(composite));
++                continue;
++            }
++            let RepeatXY(repeat_x, repeat_y) = *get_cyclic(&svg.mask_repeat.0, index);
++            let x = layout_1d(
++                &mut tile.width,
++                repeat_x,
++                get_cyclic(&svg.mask_position_x.0, index),
++                clip_rect.min.x - positioning_area.min.x,
++                clip_rect.width(),
++                positioning_size.width,
++            );
++            let y = layout_1d(
++                &mut tile.height,
++                repeat_y,
++                get_cyclic(&svg.mask_position_y.0, index),
++                clip_rect.min.y - positioning_area.min.y,
++                clip_rect.height(),
++                positioning_size.height,
++            );
++            let first_tile = LayoutPoint::new(
++                positioning_area.min.x + x.bounds_origin,
++                positioning_area.min.y + y.bounds_origin,
++            );
++            let stride = |repeats: bool, tile: f32, spacing: f32| {
++                if repeats {
++                    (tile + spacing) * scale
++                } else {
++                    f32::INFINITY
++                }
++            };
++
++            let source = match &cached_image {
++                CachedImage::Raster(raster) => Some((**raster).clone()),
++                CachedImage::Vector(vector) => node.and_then(|node| {
++                    self.image_resolver.rasterize_vector_image(
++                        vector.id,
++                        Size2D::new(
++                            (tile.width * scale).round().max(1.0) as i32,
++                            (tile.height * scale).round().max(1.0) as i32,
++                        ),
++                        node,
++                        vector.svg_id,
++                    )
++                }),
++            };
++            let layer = Layer {
++                mode,
++                composite,
++                origin: (
++                    (first_tile.x - area.min.x) * scale,
++                    (first_tile.y - area.min.y) * scale,
++                ),
++                tile: (tile.width * scale, tile.height * scale),
++                stride: (
++                    stride(x.repeat, tile.width, x.tile_spacing),
++                    stride(y.repeat, tile.height, y.tile_spacing),
++                ),
++                clip: to_bitmap(&clip_rect),
++                source,
++            };
++            index.hash(&mut recipe);
++            match &layer.source {
++                Some(source) => match source.id {
++                    Some(key) => key.hash(&mut recipe),
++                    None => (Arc::as_ptr(&source.bytes) as usize).hash(&mut recipe),
++                },
++                None => u64::MAX.hash(&mut recipe),
++            }
++            (layer.mode as u8, layer.composite as u8).hash(&mut recipe);
++            for value in [
++                layer.origin.0,
++                layer.origin.1,
++                layer.tile.0,
++                layer.tile.1,
++                layer.stride.0,
++                layer.stride.1,
++                layer.clip.0,
++                layer.clip.1,
++                layer.clip.2,
++                layer.clip.3,
++            ] {
++                value.to_bits().hash(&mut recipe);
++            }
++            layers.push(layer);
++        }
++
++        let key = self
++            .image_resolver
++            .mask_images
++            .get_or_make(recipe.finish(), || (size, draw_mask(size, &layers)))?;
++        let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
++        let rect = LayoutRect::from_origin_and_size(
++            area.min,
++            LayoutSize::new(size.width as f32 / scale, size.height as f32 / scale),
++        );
++        let clip = self.wr().define_clip_image_mask(
++            spatial_id,
++            wr::ImageMask { image: key, rect },
++            &[],
++            wr::FillRule::Nonzero,
++        );
++        Some(self.wr().define_clip_chain(parent, [clip]))
++    }
++}
++
++/// The layer's tile size for `mask-size` (as for `background-size`).
++fn tile_size<U>(size: &Size, area: LayoutSize, natural: Size2D<f32, U>) -> LayoutSize {
++    let natural_ratio = (natural.width > 0.0 && natural.height > 0.0)
++        .then(|| natural.width / natural.height);
++    let contain_or_cover = |cover: bool| {
++        let Some(ratio) = natural_ratio else {
++            return area;
++        };
++        let fit_width = (area.width / area.height <= ratio) != cover;
++        if fit_width {
++            LayoutSize::new(area.width, area.width / ratio)
++        } else {
++            LayoutSize::new(area.height * ratio, area.height)
++        }
++    };
++    match size {
++        Size::Contain => contain_or_cover(false),
++        Size::Cover => contain_or_cover(true),
++        Size::ExplicitSize { width, height } => {
++            let width = width
++                .non_auto()
++                .map(|lp| lp.0.to_used_value(Au::from_f32_px(area.width)).to_f32_px());
++            let height = height
++                .non_auto()
++                .map(|lp| lp.0.to_used_value(Au::from_f32_px(area.height)).to_f32_px());
++            let natural_width = (natural.width > 0.0).then_some(natural.width);
++            let natural_height = (natural.height > 0.0).then_some(natural.height);
++            match (width, height) {
++                (Some(w), Some(h)) => LayoutSize::new(w, h),
++                (Some(w), None) => LayoutSize::new(
++                    w,
++                    natural_ratio
++                        .map(|ratio| w / ratio)
++                        .or(natural_height)
++                        .unwrap_or(area.height),
++                ),
++                (None, Some(h)) => LayoutSize::new(
++                    natural_ratio
++                        .map(|ratio| h * ratio)
++                        .or(natural_width)
++                        .unwrap_or(area.width),
++                    h,
++                ),
++                (None, None) => match (natural_width, natural_height) {
++                    (Some(w), Some(h)) => LayoutSize::new(w, h),
++                    _ => contain_or_cover(false),
++                },
++            }
++        },
++    }
++}
++
++/// Draws the layers, bottom (last) to top, into an alpha bitmap.
++fn draw_mask(size: DeviceIntSize, layers: &[Layer]) -> Vec<u8> {
++    let (width, height) = (size.width as usize, size.height as usize);
++    let mut coverage = vec![0f32; width * height];
++    for (position, layer) in layers.iter().rev().enumerate() {
++        let bottom = position == 0;
++        let frame = layer.source.as_ref().map(|source| {
++            let frame = source.first_frame();
++            SourcePixels {
++                bytes: frame.bytes,
++                width: frame.width as usize,
++                height: frame.height as usize,
++                format: source.format,
++            }
++        });
++        for y in 0..height {
++            for x in 0..width {
++                let source = match &frame {
++                    Some(frame) if frame.width > 0 && frame.height > 0 => {
++                        layer.sample(frame, x as f32 + 0.5, y as f32 + 0.5) / 255.0
++                    },
++                    _ => 0.0,
++                };
++                let below = &mut coverage[y * width + x];
++                *below = if bottom {
++                    source
++                } else {
++                    match layer.composite {
++                        MaskComposite::Add => source + *below * (1.0 - source),
++                        MaskComposite::Subtract => source * (1.0 - *below),
++                        MaskComposite::Intersect => source * *below,
++                        MaskComposite::Exclude => {
++                            source * (1.0 - *below) + *below * (1.0 - source)
++                        },
++                    }
++                };
++            }
++        }
++    }
++    coverage
++        .into_iter()
++        .map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8)
++        .collect()
++}
 diff --git a/display_list/mod.rs b/display_list/mod.rs
-index 2a4a536..448e073 100644
+index 2a4a536..570bf80 100644
 --- a/display_list/mod.rs
 +++ b/display_list/mod.rs
-@@ -154,6 +154,10 @@ pub(crate) struct DisplayListBuilder<'a> {
+@@ -75,12 +75,14 @@ mod clip;
+ mod conversions;
+ mod gradient;
+ mod hit_test;
++mod mask;
+ mod paint_timing_handler;
+ mod paint_traversal;
+ mod painted_region;
+ mod stacking_context;
+ 
+ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
++pub(crate) use mask::MaskImages;
+ pub(crate) use paint_timing_handler::{
+     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
+ };
+@@ -154,6 +156,10 @@ pub(crate) struct DisplayListBuilder<'a> {
      /// Glyphs of the text fragment being built, reused across fragments to avoid
      /// an allocation per fragment.
      glyph_buffer: Vec<GlyphInstance>,
@@ -13,7 +631,7 @@ index 2a4a536..448e073 100644
  }
  
  struct InspectorHighlight {
-@@ -194,6 +198,51 @@ impl InspectorHighlight {
+@@ -194,6 +200,51 @@ impl InspectorHighlight {
      }
  }
  
@@ -65,7 +683,7 @@ index 2a4a536..448e073 100644
  impl DisplayListBuilder<'_> {
      #[expect(clippy::too_many_arguments)]
      pub(crate) fn build(
-@@ -206,6 +255,7 @@ impl DisplayListBuilder<'_> {
+@@ -206,6 +257,7 @@ impl DisplayListBuilder<'_> {
          paint_timing_handler: &mut PaintTimingHandler,
          reflow_statistics: &mut ReflowStatistics,
          frame_focused: bool,
@@ -73,7 +691,15 @@ index 2a4a536..448e073 100644
      ) -> BuiltDisplayList {
          // Build the rest of the display list which inclues all of the WebRender primitives.
          let paint_info = &mut stacking_context_tree.paint_info;
-@@ -252,6 +302,7 @@ impl DisplayListBuilder<'_> {
+@@ -235,6 +287,7 @@ impl DisplayListBuilder<'_> {
+         };
+ 
+         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
++        image_resolver.mask_images.start_display_list();
+         let mut builder = DisplayListBuilder {
+             fragment_tree,
+             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
+@@ -252,6 +305,7 @@ impl DisplayListBuilder<'_> {
              shell_background_color,
              frame_focused,
              glyph_buffer: Vec::new(),
@@ -81,7 +707,49 @@ index 2a4a536..448e073 100644
          };
  
          // Clear any caret color from previous display list constructions.
-@@ -1048,6 +1099,18 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+@@ -499,6 +553,7 @@ impl DisplayListBuilder<'_> {
+         let mix_blend_mode;
+         let mut filters: Vec<_>;
+         let mut stacking_context_flags = StackingContextFlags::empty();
++        let mut has_mask = false;
+         match &stacking_context.fragment {
+             StackingContextFragments::Fragment(fragment) => {
+                 let style = fragment.style();
+@@ -513,6 +568,7 @@ impl DisplayListBuilder<'_> {
+                 // TODO: Would it be cleaner to paint the root background at the root fragment
+                 // instead of the root stacking context?
+                 is_blend_container &= !fragment.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
++                has_mask = mask::has_mask(&style);
+ 
+                 // WebRender only uses the stacking context to apply certain effects. If we don't
+                 // actually need to create a stacking context, just avoid creating one.
+@@ -521,7 +577,8 @@ impl DisplayListBuilder<'_> {
+                     effects.backdrop_filter.0.is_empty() &&
+                     effects.opacity == 1.0 &&
+                     effects.mix_blend_mode == ComputedMixBlendMode::Normal &&
+-                    style.get_svg().clip_path == ComputedClipPath::None
++                    style.get_svg().clip_path == ComputedClipPath::None &&
++                    !has_mask
+                 {
+                     return false;
+                 }
+@@ -557,10 +614,14 @@ impl DisplayListBuilder<'_> {
+         // should be used for primitives, but `None` is used for stacking contexts and
+         // clip chains. We convert to the `Option<ClipChainId>` representation here. Just
+         // passing Some(ClipChainId::INVALID) causes a panic.
+-        let clip_chain_id = match stacking_context.clip_id {
++        let mut clip_chain_id = match stacking_context.clip_id {
+             ClipId::INVALID => None,
+             clip_id => Some(self.clip_chain_id(clip_id)),
+         };
++        // zro: a mask applies to the whole stacking context (see `mask`).
++        if has_mask && let Some(masked) = self.mask_clip_chain(stacking_context, clip_chain_id) {
++            clip_chain_id = Some(masked);
++        }
+         let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
+ 
+         self.wr().push_stacking_context(
+@@ -1048,6 +1109,18 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
          fragment.base.visit_fragment(self);
      }
  
@@ -143,7 +811,7 @@ index f5d750f..1712d44 100644
      fn visit_box_for_outline(&mut self, _state: &TraversalState, _fragment: &Arc<BoxFragment>) {}
      fn visit_box_for_collapsed_table_borders(
 diff --git a/layout_impl.rs b/layout_impl.rs
-index 0b656c9..c70d6ae 100644
+index 0b656c9..f9c42d7 100644
 --- a/layout_impl.rs
 +++ b/layout_impl.rs
 @@ -187,6 +187,10 @@ pub struct LayoutThread {
@@ -157,7 +825,17 @@ index 0b656c9..c70d6ae 100644
      /// Whether or not cumulative containing blocks offsets have been set into the
      /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
      /// construction, but if a layout query needs these value beforehand, they are
-@@ -780,6 +784,7 @@ impl Layout for LayoutThread {
+@@ -213,6 +217,9 @@ pub struct LayoutThread {
+     // image data, or an error if the image cache failed to load/decode the image.
+     resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
+ 
++    /// zro: the WebRender images made for CSS masks.
++    mask_images: Arc<crate::display_list::MaskImages>,
++
+     /// The executors for paint worklets.
+     registered_painters: RegisteredPaintersImpl,
+ 
+@@ -780,6 +787,7 @@ impl Layout for LayoutThread {
              .paint_info
              .scroll_tree
              .set_all_scroll_offsets(scroll_states);
@@ -165,7 +843,7 @@ index 0b656c9..c70d6ae 100644
  
          // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
          // makes every one of them stale without any reflow occurring. Requesting an accessibility
-@@ -926,6 +931,7 @@ impl LayoutThread {
+@@ -926,10 +934,15 @@ impl LayoutThread {
              device_has_changed: false,
              need_containing_block_calculation: Cell::new(false),
              need_new_display_list: Cell::new(false),
@@ -173,7 +851,23 @@ index 0b656c9..c70d6ae 100644
              need_new_stacking_context_tree: Cell::new(false),
              box_tree: Default::default(),
              fragment_tree: Default::default(),
-@@ -1665,6 +1671,8 @@ impl LayoutThread {
+             stacking_context_tree: Default::default(),
++            mask_images: Arc::new(crate::display_list::MaskImages::new(
++                config.paint_api.clone(),
++                config.webview_id,
++            )),
+             paint_api: config.paint_api,
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             resolved_images_cache: Default::default(),
+@@ -1145,6 +1158,7 @@ impl LayoutThread {
+             origin: reflow_request.origin.clone(),
+             image_cache: self.image_cache.clone(),
+             resolved_images_cache: self.resolved_images_cache.clone(),
++            mask_images: self.mask_images.clone(),
+             pending_images: Mutex::default(),
+             pending_rasterization_images: Mutex::default(),
+             pending_svg_elements_for_serialization: Mutex::default(),
+@@ -1665,6 +1679,8 @@ impl LayoutThread {
              },
          };
  
@@ -182,7 +876,7 @@ index 0b656c9..c70d6ae 100644
          let built_display_list = DisplayListBuilder::build(
              stacking_context_tree,
              fragment_tree,
-@@ -1675,6 +1683,7 @@ impl LayoutThread {
+@@ -1675,6 +1691,7 @@ impl LayoutThread {
              paint_timing_handler,
              reflow_statistics,
              reflow_request.frame_focused,
@@ -190,7 +884,7 @@ index 0b656c9..c70d6ae 100644
          );
  
          stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
-@@ -1719,6 +1728,17 @@ impl LayoutThread {
+@@ -1719,6 +1736,17 @@ impl LayoutThread {
          true
      }
  
@@ -208,7 +902,7 @@ index 0b656c9..c70d6ae 100644
      fn set_scroll_offset_from_script(
          &self,
          external_scroll_id: ExternalScrollId,
-@@ -1738,6 +1758,7 @@ impl LayoutThread {
+@@ -1738,6 +1766,7 @@ impl LayoutThread {
                  ScrollType::Script,
              )
          {
@@ -216,3 +910,27 @@ index 0b656c9..c70d6ae 100644
              self.paint_api.scroll_node_by_delta(
                  self.webview_id,
                  self.id.into(),
+diff --git a/style_ext.rs b/style_ext.rs
+index c55b84d..01fbba3 100644
+--- a/style_ext.rs
++++ b/style_ext.rs
+@@ -885,6 +885,19 @@ impl ComputedValuesExt for ComputedValues {
+             return true;
+         }
+ 
++        // From <https://drafts.fxtf.org/css-masking/#the-mask-image>
++        // > A computed value of other than none results in the creation of a stacking context.
++        // (zro: masks are drawn, see `display_list::mask`.)
++        if self
++            .get_svg()
++            .mask_image
++            .0
++            .iter()
++            .any(|image| !matches!(image, style::values::computed::Image::None))
++        {
++            return true;
++        }
++
+         // From <https://www.w3.org/TR/compositing-1/#isolation>
+         // > For CSS, setting `isolation` to `isolate` will turn the element into a stacking context.
+         // Note `will-change: isolation` is handled above by `STACKING_CONTEXT_UNCONDITIONAL`.

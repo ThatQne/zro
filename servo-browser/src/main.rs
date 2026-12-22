@@ -1347,6 +1347,11 @@ fn main() {
         env_logger::Builder::new().parse_filters(&filter).format_timestamp_millis().init();
     }
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // CSS masks (`mask-image` and the `mask` shorthand, also `-webkit-`
+    // prefixed): Servo's style engine only parses them with this pref, which
+    // servo-config has no setting for. Layout draws them (zro patch, see
+    // servo-layout `display_list/mask.rs`); icon sets use them for glyphs.
+    stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
     let el = EventLoop::with_user_event().build().unwrap();
     let mut app = App {
         browser: None,
