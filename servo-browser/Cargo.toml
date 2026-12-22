@@ -20,6 +20,8 @@ png = "0.18"
 serde_json = "1"
 # Memory reports for diagnosis (ZRO_MEMORY_REPORT); already part of servo.
 servo-base = "=0.9.0"
+# Its network-thread request hook (zro patch, see src/netfilter.rs).
+servo-net = "=0.9.0"
 http = "1"
 # --import-zro: read WebView2's cookie database (already part of servo).
 rusqlite = { version = "0.38", features = ["bundled"] }

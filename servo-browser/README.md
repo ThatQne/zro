@@ -106,7 +106,7 @@ What works:
 - Messaging between content scripts and the background (`runtime.sendMessage`, `onMessage`, `tabs.sendMessage`), `i18n`, `runtime.getURL`, `getManifest`, `web_accessible_resources`.
 - Background service workers, scripts and pages, started on demand the way Chrome treats MV3 service workers: after an install or update (`onInstalled`), at launch only if they listen for `onStartup`, and when a message, alarm or tab event they listen for arrives (tab events only for sites the extension has access to). Each closes after 30 idle seconds, so idle extensions cost no memory.
 - `alarms`, `tabs` (query, get, create, update, reload), `windows`, `scripting.executeScript` and `insertCSS`, `action` popups (opened in a tab), options pages, `management.getSelf`, `permissions`.
-- `declarativeNetRequest`: static rulesets, dynamic and session rules with `block`, `allow`, `allowAllRequests`, `upgradeScheme` and `redirect`. uBlock Origin Lite's default lists (18,230 rules) load on a background thread and are indexed by domain and by a token from each URL filter, so a request only looks at rules that could match it.
+- `declarativeNetRequest`: static rulesets, dynamic and session rules with `block`, `allow`, `allowAllRequests`, `upgradeScheme` and `redirect`. uBlock Origin Lite's default lists (18,230 rules) load on a background thread and are indexed by domain and by a token from each URL filter, so a request only looks at rules that could match it. They are applied on Servo's network threads (`src/netfilter.rs`), so filtering a request never waits for the window's thread, which also paints.
 
 Differences from Chrome, all coming from Servo not having isolated worlds:
 

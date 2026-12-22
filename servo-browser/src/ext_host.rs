@@ -341,7 +341,7 @@ impl Browser {
         if let Some(rx) = &self.host.engine_job {
             if let Ok(engine) = rx.try_recv() {
                 eprintln!("Extension rules ready: {}", engine.count);
-                *self.ext.dnr.borrow_mut() = engine;
+                crate::netfilter::set_engine(engine);
                 self.host.engine_job = None;
             }
         }
@@ -928,8 +928,8 @@ impl Browser {
                 Ok(info)
             }
             "get_shield_stats" => Ok(json!({
-                "blocked": self.ext.blocked.get(), "scrubbed": 0,
-                "ready": self.host.engine_job.is_none(), "rules": self.ext.dnr.borrow().count,
+                "blocked": crate::netfilter::blocked(), "scrubbed": 0,
+                "ready": self.host.engine_job.is_none(), "rules": crate::netfilter::rule_count(),
             })),
             "get_resource_sample" => Ok(crate::memory_sample()),
             _ => Err(format!("{cmd} is unavailable in the Servo preview")),

@@ -476,6 +476,75 @@ index 0000000..c8b96e9
 +        }
 +    }
 +}
+diff --git a/request_interceptor.rs b/request_interceptor.rs
+index 2007202..490a4e3 100644
+--- a/request_interceptor.rs
++++ b/request_interceptor.rs
+@@ -12,6 +12,36 @@ use net_traits::{NetworkError, ResourceFetchTimingContainer};
+ 
+ use crate::embedder::NetToEmbedderMsg;
+ 
++/// zro: what the embedder's network-thread hook decides for a request.
++pub enum InterceptDecision {
++    /// Ask the embedder on its own thread (`WebResourceRequested`), as Servo does.
++    Embedder,
++    /// Fetch it normally; the embedder would not intercept it.
++    Pass,
++    /// Fail it, as `intercept(..).cancel()` would.
++    Block,
++    /// Answer `307` with this `Location`, as `intercept(..).finish()` would.
++    Redirect(String),
++}
++
++/// zro: a hook the embedder installs to decide requests on the network
++/// runtime. Without it every request waits for `WebResourceRequested` to be
++/// answered on the embedder's thread, which also paints and waits for the
++/// display: up to a frame or two before each fetch could even start. Must be
++/// cheap and thread-safe.
++pub type InterceptHook = Box<
++    dyn Fn(Option<servo_base::id::WebViewId>, &WebResourceRequest) -> InterceptDecision
++        + Send
++        + Sync,
++>;
++
++static INTERCEPT_HOOK: std::sync::OnceLock<InterceptHook> = std::sync::OnceLock::new();
++
++/// Installs the embedder's network-thread hook. Only the first call takes effect.
++pub fn set_intercept_hook(hook: InterceptHook) {
++    let _ = INTERCEPT_HOOK.set(hook);
++}
++
+ #[derive(Clone)]
+ pub struct RequestInterceptor {
+     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+@@ -39,6 +69,27 @@ impl RequestInterceptor {
+             is_for_main_frame,
+             is_redirect: request.redirect_count > 0,
+         };
++        if let Some(hook) = INTERCEPT_HOOK.get() {
++            match hook(request.target_webview_id, &web_resource_request) {
++                InterceptDecision::Embedder => {},
++                InterceptDecision::Pass => return,
++                InterceptDecision::Block => {
++                    *response = Some(Response::network_error(NetworkError::LoadCancelled));
++                    return;
++                },
++                InterceptDecision::Redirect(location) => {
++                    let timing = timing_info.inner().clone();
++                    let mut redirect = Response::new(web_resource_request.url.clone(), timing);
++                    if let Ok(value) = http::HeaderValue::from_str(&location) {
++                        redirect.headers.insert(http::header::LOCATION, value);
++                    }
++                    redirect.status =
++                        HttpStatus::new(http::StatusCode::TEMPORARY_REDIRECT, b"OK".to_vec());
++                    *response = Some(redirect);
++                    return;
++                },
++            }
++        }
+ 
+         self.embedder_proxy
+             .send(NetToEmbedderMsg::WebResourceRequested(
 diff --git a/resource_thread.rs b/resource_thread.rs
 index f08be2b..b55fa39 100644
 --- a/resource_thread.rs

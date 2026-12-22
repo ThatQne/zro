@@ -10135,6 +10135,7 @@ dependencies = [
  "serde_json",
  "servo",
  "servo-base",
+ "servo-net",
  "time",
  "url",
  "webrender_api",

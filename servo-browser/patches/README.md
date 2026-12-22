@@ -140,6 +140,22 @@ so pages that feature-detect native lazy loading find it.
 
 ## servo-net (`servo-net.diff`)
 
+Servo asks the embedder about every request before fetching it
+(`WebResourceRequested`) and waits for the answer. The shell answers on its
+main thread, which also paints and waits for the display to present, so each
+request waited up to a frame or two before its fetch could even start: on
+YouTube, six render-blocking scripts that all came from the cache took about
+30 ms each, one after another. `request_interceptor.rs` now takes a hook the
+embedder installs (`set_intercept_hook`), called on the network runtime, which
+passes a request, blocks it, redirects it, or hands it to the embedder as
+before. The shell's hook (`src/netfilter.rs`) applies extension network rules
+right there and sends only zro's own pages, extension files and the UI's own
+requests to the main thread. YouTube, warm, no extensions: DOMContentLoaded at
+470-514 ms instead of 589-676, first contentful paint at 537-590 instead of
+601-660. With uBlock Origin Lite's 19,176 rules: DOMContentLoaded at 640-737 ms
+instead of 841-869, and BBC's load event at 2.3 s instead of 2.6-2.8, with the
+same requests blocked.
+
 The disk HTTP cache evicted its newest entries first when it grew past its
 size limit, and could loop forever once its index was empty. Backported from
 servo/servo#50899 (merged 2026-12-20): oldest entries go first, by insertion

@@ -492,8 +492,8 @@ impl Check {
                 1 => {
                     println!(
                         "Extension rules {}, requests blocked {}, memory {}",
-                        b.ext.dnr.borrow().count,
-                        b.ext.blocked.get(),
+                        crate::netfilter::rule_count(),
+                        crate::netfilter::blocked(),
                         crate::memory_sample()
                     );
                     println!("Captured {}", self.initial);

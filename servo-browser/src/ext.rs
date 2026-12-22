@@ -90,10 +90,6 @@ pub struct Extensions {
     /// Installed versions, enabled rulesets, dynamic rules and registered
     /// scripts, saved in the profile. Session rules are dropped on save.
     state: RefCell<Value>,
-    pub dnr: RefCell<crate::dnr::Engine>,
-    /// Per tab: extensions whose allowAllRequests rule matched the page.
-    pub allow_all: RefCell<HashMap<WebViewId, HashMap<u16, u32>>>,
-    pub blocked: Cell<u64>,
     /// Extension page URLs zro itself opened, allowed once as privileged.
     pub grants: RefCell<HashSet<String>>,
 }
@@ -650,9 +646,6 @@ impl Extensions {
             next_tab: Cell::new(1),
             console: std::env::var_os("ZRO_SERVO_CONSOLE").is_some(),
             state: RefCell::new(json!({})),
-            dnr: Default::default(),
-            allow_all: Default::default(),
-            blocked: Cell::new(0),
             grants: Default::default(),
         };
         if let Some(v) = this

@@ -6,6 +6,7 @@ mod dnr;
 mod ext;
 mod ext_host;
 mod input;
+mod netfilter;
 #[cfg(windows)]
 mod sampler;
 mod toolbar;
@@ -124,49 +125,14 @@ pub fn memory_sample() -> Value {
 }
 
 impl Delegate {
-    /// Apply extension network rules to one request.
+    /// Apply extension network rules to one request that reached this
+    /// thread (most are decided on the network runtime, see netfilter.rs).
     fn filter(&self, v: &WebView, load: servo::WebResourceLoad) {
-        let engine = self.ext.dnr.borrow();
-        if engine.count == 0 {
-            return;
-        }
-        let r = load.request();
-        let url = r.url.as_url();
-        if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
-            return;
-        }
-        let host = url.host_str().unwrap_or("").trim_end_matches('.');
-        let main = r.is_for_main_frame;
-        let kind = dnr::kind(&format!("{:?}", r.destination), main);
-        let referrer = r.referrer_url.as_ref().and_then(|u| u.host_str().map(str::to_owned));
-        let page = v.url().and_then(|u| u.host_str().map(str::to_owned));
-        let initiator = if main { referrer } else { referrer.or(page) };
-        let method = r.method.as_str().to_ascii_lowercase();
-        let req = dnr::Request {
-            url: url.as_str(),
-            host,
-            kind,
-            initiator: initiator.as_deref(),
-            method: &method,
-        };
-        let empty = Default::default();
-        let allow = self.ext.allow_all.borrow();
-        let allowed = if main { &empty } else { allow.get(&v.id()).unwrap_or(&empty) };
-        let (outcome, allow_all) = engine.check(&req, allowed);
-        drop(allow);
-        if main {
-            let mut a = self.ext.allow_all.borrow_mut();
-            if allow_all.is_empty() {
-                a.remove(&v.id());
-            } else {
-                a.insert(v.id(), allow_all.into_iter().collect());
-            }
-        }
-        drop(engine);
+        let outcome = netfilter::decide(v.id(), load.request(), true);
+        let url = load.request().url.as_url().clone();
         match outcome {
             dnr::Outcome::None => {}
             dnr::Outcome::Block => {
-                self.ext.blocked.set(self.ext.blocked.get() + 1);
                 let response = servo::WebResourceResponse::new(url.clone());
                 load.intercept(response).cancel();
             }
@@ -179,7 +145,6 @@ impl Delegate {
                 load.intercept(response).finish();
             }
             dnr::Outcome::ExtensionPath(id, path) => {
-                self.ext.blocked.set(self.ext.blocked.get() + 1);
                 self.ext.serve_own(&id, &path, load);
             }
         }
@@ -244,6 +209,7 @@ impl WebViewDelegate for Delegate {
         }
     }
     fn notify_url_changed(&self, v: WebView, url: Url) {
+        netfilter::set_page(v.id(), url.host_str());
         self.updates.borrow_mut().push((
             v.id(),
             "page-navigated",
@@ -264,6 +230,7 @@ impl WebViewDelegate for Delegate {
         ));
     }
     fn notify_closed(&self, v: WebView) {
+        netfilter::forget(v.id());
         self.closed.borrow_mut().push(v.id());
         self.window.request_redraw();
     }
@@ -532,6 +499,7 @@ impl Browser {
                 Err(error) => eprintln!("ZRO_PREFS ignored: {error}"),
             }
         }
+        netfilter::install();
         let servo = ServoBuilder::default()
             .opts(opts)
             .preferences(preferences)
@@ -571,6 +539,7 @@ impl Browser {
             .hidpi_scale_factor(Scale::new(window.scale_factor() as f32))
             .url(Url::parse(toolbar::SHELL).unwrap())
             .build();
+        netfilter::set_ui_view(ui.id());
         ui.show();
         ui.set_focused(true);
         let startup = if test.is_none() {
@@ -643,7 +612,7 @@ impl Browser {
         for h in self.ext.hosts.borrow_mut().values_mut() {
             h.remove(&old.id());
         }
-        self.ext.allow_all.borrow_mut().remove(&old.id());
+        netfilter::forget(old.id());
         self.ext.tab_ids.borrow_mut().remove(&old.id());
         self.delegate
             .crashed
