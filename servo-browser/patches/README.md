@@ -28,6 +28,19 @@ modules on sites with strict policies such as YouTube. Search for
 
 ## servo-script (`servo-script.diff`)
 
+- Module scripts parse on another thread. Servo parsed classic scripts off
+  the script thread (`dom_script_asynch`) but every fetched module with
+  `CompileModule` on it, one at a time. With that preference, a page's
+  fetched JavaScript modules now compile to stencils on their own threads
+  and are instantiated on the script thread when ready; the module map and
+  its callbacks finish there (`module_fetch_finished`). mozjs only wraps the
+  classic-script compile in C++ glue: `JS::CompileModuleScriptToStencil`
+  for a `FrontendContext` returns `already_AddRefed<JS::Stencil>`, which
+  the MSVC x64 ABI returns through a hidden first pointer, so it is
+  declared that way (Windows x64 only; elsewhere and in workers the old path
+  stays). A page importing 24 modules of 160 KB reaches DOMContentLoaded in
+  about 190 ms instead of 570; GitHub's repository page, warm, in 310-330 ms
+  instead of 620-645, with the same CPU time and memory.
 - Lazy loading of images and iframes (`loading="lazy"`), backported from
   Servo's main branch: servo/servo#50809 and servo/servo#50842 (merged
   2026-12-14, after 0.9.0). Off-screen images are not fetched or decoded
