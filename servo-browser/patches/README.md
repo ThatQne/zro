@@ -191,6 +191,26 @@ file and renamed), reads a plain file from an earlier build once and deletes it
 after the next save. HSTS and the other files stay plain JSON. Off Windows the
 upstream behaviour is unchanged.
 
+Inline `<svg>` reaches layout as a `data:image/svg+xml` URL, as do most CSS
+icons. Each went through a fetch, a parse on a decoder thread, a reflow, a
+rasterization on a pool thread and another reflow before it was drawn: an
+icon-only page first painted at 69-82 ms against 11 ms for text. The image
+cache (`image_cache.rs`) now parses such a URL where layout asks for it when
+it is at most 64 KB, and rasterizes images of at most 256 by 256 pixels on the
+calling thread (an icon takes 0.01-0.2 ms). Same build, visible window:
+YouTube's first contentful paint at 476-483 ms instead of 533-568, its server
+rendered skeleton alone at 172-206 instead of 230-282, the icon page at 42-53
+instead of 71-82; GitHub, BBC and the local article unchanged.
+
+WebRender keys for a page's images come in batches: the image cache asks the
+window thread, which answers through the constellation and the page's script
+thread. The first batch was asked for only when the first image had decoded,
+by when the script thread was usually busy with the page's scripts, and held
+10 keys. A page's image cache now asks for its first batch when it is created,
+and the shell sets batches of 64 (`image_key_batch_size`). BBC's first
+contentful paint at 99-110 ms instead of 116-221 and its largest contentful
+paint at 2.8-3.3 s instead of 3.1-3.5; YouTube and GitHub unchanged.
+
 ## servo-storage (`servo-storage.diff`)
 
 Private sessions (`--private`, no profile) leaked IndexedDB data into the

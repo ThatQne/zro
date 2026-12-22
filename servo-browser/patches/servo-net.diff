@@ -344,6 +344,171 @@ index 75d8758..bd665e3 100644
          }
      }
  }
+diff --git a/image_cache.rs b/image_cache.rs
+index 825fd21..7c4a744 100644
+--- a/image_cache.rs
++++ b/image_cache.rs
+@@ -71,6 +71,29 @@ const FALLBACK_RIPPY: &[u8] = include_bytes!("resources/rippy.png");
+ /// width/height of the pixmap allocated for rasterization.
+ const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
+ 
++/// zro: `data:image/svg+xml` URLs up to this length are parsed where they are
++/// asked for instead of going through a fetch, a decoder thread and a reflow.
++/// Inline `<svg>` reaches layout as such a URL, as do most CSS icons.
++const SYNC_SVG_DATA_URL_MAX_LEN: usize = 64 * 1024;
++
++/// zro: rasterizations of up to this many pixels run on the calling (layout)
++/// thread instead of a pool thread whose result needs another reflow. An icon
++/// takes well under a millisecond.
++const SYNC_SVG_RASTER_MAX_PIXELS: u32 = 256 * 256;
++
++/// zro: the SVG document in a small `data:image/svg+xml` URL, if it is one.
++fn small_svg_data_url(url: &ServoUrl) -> Option<Vec<u8>> {
++    if url.scheme() != "data" || url.as_str().len() > SYNC_SVG_DATA_URL_MAX_LEN {
++        return None;
++    }
++    let data_url = data_url::DataUrl::process(url.as_str()).ok()?;
++    let mime = data_url.mime_type();
++    if mime.type_ != "image" || mime.subtype != "svg+xml" {
++        return None;
++    }
++    data_url.decode_to_vec().ok().map(|(bytes, _)| bytes)
++}
++
+ //
+ // TODO(gw): Remaining work on image cache:
+ //     * Make use of the prefetch support in various parts of the code.
+@@ -857,7 +880,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
+             ..usvg::Options::default()
+         };
+ 
+-        Arc::new(ImageCacheImpl {
++        let image_cache = Arc::new(ImageCacheImpl {
+             store: Arc::new(Mutex::new(ImageCacheStore {
+                 pending_loads: AllPendingLoads::new(),
+                 completed_loads: HashMap::new(),
+@@ -875,7 +898,13 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
+             thread_pool: self.thread_pool.clone(),
+             usvg_options: Arc::new(opt),
+             usvg_font_resolver: font_resolver.clone(),
+-        })
++        });
++        // zro: ask for the first batch of image keys now. Otherwise the
++        // page's first decoded image asks for it, and the keys come back
++        // through the page's script thread, which is usually busy running
++        // the page's scripts by then.
++        image_cache.store.lock().fetch_more_image_keys();
++        image_cache
+     }
+ }
+ 
+@@ -1009,7 +1038,34 @@ impl ImageCache for ImageCacheImpl {
+                     ImageCacheResult::Pending(key)
+                 },
+             },
+-            CacheResult::Miss(Some((key, _pl))) => {
++            CacheResult::Miss(Some((key, pl))) => {
++                // zro: a small SVG data URL needs no fetch; parse it now.
++                if let Some(bytes) = small_svg_data_url(&url) {
++                    pl.final_url = Some(url.clone());
++                    pl.response_end = Some(CrossProcessInstant::now());
++                    let image = parse_svg_document_in_memory(&bytes, self.usvg_options.clone())
++                        .map(|svg_tree| VectorImageData {
++                            svg_tree: Arc::new(svg_tree),
++                            cors_status: CorsStatus::Safe,
++                        });
++                    store.complete_load(
++                        key,
++                        match image {
++                            Ok(image) => LoadResult::LoadedVectorImage(image),
++                            Err(_) => LoadResult::FailedToLoadOrDecode,
++                        },
++                    );
++                    return match store.get_completed_image_if_available(
++                        url.clone(),
++                        origin.clone(),
++                        cors_setting,
++                    ) {
++                        Some(Ok((image, url))) => ImageCacheResult::Available(
++                            ImageOrMetadataAvailable::ImageAvailable { image, url },
++                        ),
++                        _ => ImageCacheResult::FailedToLoadOrDecode,
++                    };
++                }
+                 debug!("Should be requesting {} ({:?})", url, key);
+                 ImageCacheResult::ReadyForRequest(key)
+             },
+@@ -1132,6 +1188,70 @@ impl ImageCache for ImageCacheImpl {
+             return RasterizationResult::PendingRasterization;
+         }
+ 
++        // zro: small images are rasterized right here (see
++        // SYNC_SVG_RASTER_MAX_PIXELS); the store stays locked meanwhile.
++        if tinyskia_requested_size.width() * tinyskia_requested_size.height() <=
++            SYNC_SVG_RASTER_MAX_PIXELS
++        {
++            let transform = tiny_skia::Transform::from_scale(
++                tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
++                tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
++            );
++            let size = tinyskia_requested_size;
++            SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
++            let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
++                let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
++                resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
++                pixmap.take()
++            }));
++            SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
++            let Ok(bytes) = resvg_result else {
++                warn!("resvg panicked while rasterizing SVG image {image_id:?} at {requested_size:?}");
++                store
++                    .svg_rasterization_task_store
++                    .remove_being_rasterized(image_id, requested_size);
++                store
++                    .rasterized_vector_images
++                    .remove(&(image_id, requested_size));
++                store.vector_images.remove(&image_id);
++                return RasterizationResult::InvalidSvgParameters;
++            };
++            let rasterized_image = RasterImage {
++                metadata: ImageMetadata {
++                    width: size.width(),
++                    height: size.height(),
++                },
++                format: PixelFormat::RGBA8,
++                frames: vec![ImageFrame {
++                    delay: None,
++                    byte_range: 0..bytes.len(),
++                    width: size.width(),
++                    height: size.height(),
++                }],
++                bytes: Arc::new(bytes),
++                id: None,
++                cors_status: vector_image.cors_status,
++                load_time: None,
++                is_opaque: false,
++                loop_count: None,
++            };
++            store.load_image_with_keycache(PendingKey::Svg((
++                image_id,
++                rasterized_image,
++                requested_size,
++            )));
++            // With an image key at hand the load finished above; otherwise it
++            // finishes when keys arrive and the listeners are told then.
++            return match store
++                .rasterized_vector_images
++                .get(&(image_id, requested_size))
++                .and_then(|entry| entry.result.clone())
++            {
++                Some(image) => RasterizationResult::Image(image),
++                None => RasterizationResult::PendingRasterization,
++            };
++        }
++
+         let store = self.store.clone();
+         self.thread_pool.spawn(move || {
+             let transform = tiny_skia::Transform::from_scale(
 diff --git a/lib.rs b/lib.rs
 index c5ca178..ef83a58 100644
 --- a/lib.rs

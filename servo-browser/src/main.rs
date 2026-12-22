@@ -512,6 +512,10 @@ fn web_preferences(profile: Option<&std::path::Path>) -> servo::Preferences {
         // each one runs. Same execution order and errors in our tests;
         // DOMContentLoaded about 2.5x sooner on YouTube and vuejs.org.
         dom_script_asynch: true,
+        // WebRender keys for a page's images come in batches, each a round
+        // trip through the window thread and the page's script thread; 10 at
+        // a time made image-heavy pages (YouTube) wait for several.
+        image_key_batch_size: 64,
         dom_webgl2_enabled: true,
         dom_adoptedstylesheet_enabled: true,
         dom_fontface_enabled: true,
