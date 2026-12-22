@@ -411,10 +411,41 @@ impl Check {
                         b.current()
                             .evaluate_javascript(js, |r| println!("Probe: {r:?}"));
                     }
+                    // Diagnosis: ZRO_MEMORY_REPORT=<file> writes Servo's memory
+                    // reports there (bytes, kind, path; one per line).
+                    if let Some(path) = std::env::var_os("ZRO_MEMORY_REPORT") {
+                        let path = std::path::PathBuf::from(path);
+                        let _ = std::fs::remove_file(&path);
+                        let callback = servo_base::generic_channel::GenericCallback::new(
+                            move |result: Result<servo::profile_traits::mem::MemoryReportResult, _>| {
+                                let Ok(result) = result else { return };
+                                let mut lines = Vec::new();
+                                for report in result.results {
+                                    for entry in report.reports {
+                                        lines.push(format!(
+                                            "{}\t{:?}\t{}",
+                                            entry.size,
+                                            entry.kind,
+                                            entry.path.join("/")
+                                        ));
+                                    }
+                                }
+                                #[cfg(windows)]
+                                lines.extend(windows_memory_lines());
+                                let _ = std::fs::write(&path, lines.join("\n"));
+                            },
+                        );
+                        if let Ok(callback) = callback {
+                            b.servo.create_memory_report(callback);
+                        }
+                    }
                     self.save = true;
                     self.phase = 3;
                 }
                 3 => self.phase = 1,
+                1 if std::env::var_os("ZRO_MEMORY_REPORT")
+                    .is_some_and(|path| !std::path::Path::new(&path).exists())
+                    && self.start.elapsed() < Duration::from_secs(120) => {}
                 1 => {
                     println!(
                         "Extension rules {}, requests blocked {}, memory {}",
@@ -515,4 +546,165 @@ impl Check {
         }
         None
     }
+}
+
+/// Where this process's private memory is, for ZRO_MEMORY_REPORT: each
+/// Windows heap (committed and allocated bytes), then the remaining private
+/// committed pages by kind. Lines are "bytes, kind, name" like Servo's.
+#[cfg(windows)]
+fn windows_memory_lines() -> Vec<String> {
+    use std::collections::HashMap;
+    use windows_sys::Win32::System::Memory::{
+        GetProcessHeap, GetProcessHeaps, HEAP_SUMMARY, HeapSummary, MEM_COMMIT, MEM_PRIVATE,
+        MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_WRITECOMBINE, VirtualQuery,
+    };
+    let mut lines = Vec::new();
+    unsafe {
+        let mut heaps = vec![std::ptr::null_mut(); 256];
+        let count = GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) as usize;
+        let default = GetProcessHeap();
+        for (index, heap) in heaps.into_iter().take(count).enumerate() {
+            let mut summary: HEAP_SUMMARY = std::mem::zeroed();
+            summary.cb = std::mem::size_of::<HEAP_SUMMARY>() as u32;
+            if HeapSummary(heap, 0, &mut summary) == 0 {
+                continue;
+            }
+            let name = if heap == default { "process".to_string() } else { format!("{index}") };
+            lines.push(format!("{}\tWindowsHeapCommitted\twindows/heap/{name}", summary.cbCommitted));
+            lines.push(format!("{}\tWindowsHeapAllocated\twindows/heap/{name}", summary.cbAllocated));
+        }
+        // Busy blocks in the process heap by size, and what the big ones
+        // start with (font files and images have recognisable headers).
+        let mut sizes: HashMap<&str, (usize, usize)> = HashMap::new();
+        let mut big: HashMap<String, (usize, usize)> = HashMap::new();
+        if windows_sys::Win32::System::Memory::HeapLock(default) != 0 {
+            let mut entry: windows_sys::Win32::System::Memory::PROCESS_HEAP_ENTRY = std::mem::zeroed();
+            while windows_sys::Win32::System::Memory::HeapWalk(default, &mut entry) != 0 {
+                if entry.wFlags & 0x0004 == 0 {
+                    // Not PROCESS_HEAP_ENTRY_BUSY.
+                    continue;
+                }
+                let size = entry.cbData as usize;
+                let class = match size {
+                    0..=1024 => "under-1KiB",
+                    1025..=65536 => "1-64KiB",
+                    65537..=1048576 => "64KiB-1MiB",
+                    _ => "over-1MiB",
+                };
+                let slot = sizes.entry(class).or_default();
+                slot.0 += size;
+                slot.1 += 1;
+                if size >= 256 * 1024 {
+                    let head = std::slice::from_raw_parts(entry.lpData as *const u8, 8);
+                    let magic: String = head.iter().map(|b| format!("{b:02x}")).collect();
+                    let slot = big.entry(magic).or_default();
+                    slot.0 += size;
+                    slot.1 += 1;
+                }
+            }
+            windows_sys::Win32::System::Memory::HeapUnlock(default);
+        }
+        for (class, (bytes, count)) in sizes {
+            lines.push(format!("{bytes}\tHeapBlocks\twindows/heap-blocks/{class} x{count}"));
+        }
+        for (magic, (bytes, count)) in big {
+            lines.push(format!("{bytes}\tBigHeapBlocks\twindows/big-blocks/{magic} x{count}"));
+        }
+        // Group committed private pages by the reservation they belong to.
+        let mut reservations: HashMap<usize, (usize, usize, bool, bool, bool)> = HashMap::new();
+        let mut address = 0usize;
+        loop {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if VirtualQuery(address as *const _, &mut info, std::mem::size_of_val(&info)) == 0 {
+                break;
+            }
+            let base = info.AllocationBase as usize;
+            let entry = reservations.entry(base).or_insert((0, 0, false, false, false));
+            entry.1 += info.RegionSize;
+            if info.Type == MEM_PRIVATE && info.State == MEM_COMMIT {
+                entry.0 += info.RegionSize;
+                entry.2 |= info.Protect & PAGE_GUARD != 0;
+                entry.3 |= info.Protect & PAGE_WRITECOMBINE != 0;
+                entry.4 |= info.Protect & 0xF0 != 0;
+            }
+            let next = info.BaseAddress as usize + info.RegionSize;
+            if next <= address {
+                break;
+            }
+            address = next;
+        }
+        let mut kinds: HashMap<String, usize> = HashMap::new();
+        for (committed, reserved, guard, combine, exec) in reservations.into_values() {
+            if committed == 0 {
+                continue;
+            }
+            let kind = if combine {
+                "write-combined".to_string()
+            } else if exec {
+                "executable".to_string()
+            } else if guard {
+                "thread-stacks".to_string()
+            } else {
+                let mib = reserved >> 20;
+                match mib {
+                    0 => "reserved-under-1MiB".to_string(),
+                    1 => "reserved-1MiB".to_string(),
+                    2..=15 => "reserved-2-15MiB".to_string(),
+                    16..=63 => "reserved-16-63MiB".to_string(),
+                    _ => "reserved-64MiB-plus".to_string(),
+                }
+            };
+            *kinds.entry(kind).or_default() += committed;
+        }
+        for (kind, bytes) in kinds {
+            lines.push(format!("{bytes}\tPrivateCommitted\twindows/private/{kind}"));
+        }
+    }
+    lines
+}
+
+/// Diagnosis: ZRO_MEMORY_TRACE=1 logs write-combined (GPU driver) and other
+/// private committed memory every 100 ms, to line up with log timestamps.
+#[cfg(windows)]
+pub fn start_memory_trace() {
+    if std::env::var_os("ZRO_MEMORY_TRACE").is_none() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    std::thread::spawn(move || {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery,
+        };
+        let mut last = (0, 0);
+        loop {
+            let (mut combined, mut other) = (0usize, 0usize);
+            let mut address = 0usize;
+            unsafe {
+                loop {
+                    let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                    if VirtualQuery(address as *const _, &mut info, std::mem::size_of_val(&info)) == 0 {
+                        break;
+                    }
+                    if info.Type == MEM_PRIVATE && info.State == MEM_COMMIT {
+                        if info.Protect & PAGE_WRITECOMBINE != 0 {
+                            combined += info.RegionSize;
+                        } else {
+                            other += info.RegionSize;
+                        }
+                    }
+                    let next = info.BaseAddress as usize + info.RegionSize;
+                    if next <= address {
+                        break;
+                    }
+                    address = next;
+                }
+            }
+            let now = (combined >> 20, other >> 20);
+            if now.0.abs_diff(last.0) >= 2 || now.1.abs_diff(last.1) >= 4 {
+                eprintln!("memtrace {:>6}ms wc={}MB other={}MB", start.elapsed().as_millis(), now.0, now.1);
+                last = now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
 }

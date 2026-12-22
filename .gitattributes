@@ -1,0 +1,2 @@
+# Patches must keep LF endings: git apply rejects a CRLF copy.
+servo-browser/patches/*.diff text eol=lf

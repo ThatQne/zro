@@ -1,0 +1,35 @@
+diff --git a/painter.rs b/painter.rs
+index 4a4ba11..a312949 100644
+--- a/painter.rs
++++ b/painter.rs
+@@ -261,6 +261,7 @@ impl Painter {
+                 render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
+                 scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
+                 shared_font_namespace: Some(painter_id.into()),
++                texture_cache_config: texture_cache_config(),
+                 ..Default::default()
+             },
+             None,
+@@ -1719,3 +1720,22 @@ impl SceneBuilderHooks for BoostWebRenderThread {
+ 
+     fn deregister(&self) {}
+ }
++
++/// zro: WebRender's shared texture cache pages at most 1024 pixels on a side
++/// instead of 2048. Each 2048 RGBA page costs 16 MiB as soon as one image or
++/// glyph lands in it, and there is one renderer for the browser UI and one for
++/// pages. With 1024 pages peak memory drops about 60 MB on YouTube and BBC
++/// with the same frame times and CPU; images larger than a page get their own
++/// texture as before.
++fn texture_cache_config() -> webrender::TextureCacheConfig {
++    const PAGE: i32 = 1024;
++    let default = webrender::TextureCacheConfig::DEFAULT;
++    webrender::TextureCacheConfig {
++        color8_linear_texture_size: default.color8_linear_texture_size.min(PAGE),
++        color8_nearest_texture_size: default.color8_nearest_texture_size.min(PAGE),
++        color8_glyph_texture_size: default.color8_glyph_texture_size.min(PAGE),
++        alpha8_texture_size: default.alpha8_texture_size.min(PAGE),
++        alpha8_glyph_texture_size: default.alpha8_glyph_texture_size.min(PAGE),
++        alpha16_texture_size: default.alpha16_texture_size.min(PAGE),
++    }
++}

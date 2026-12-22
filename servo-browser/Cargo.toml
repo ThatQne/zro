@@ -5,7 +5,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
-servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs","bundled","js_jit","clipboard","harfrust","subtlecrypto","brotli-compression-stream","webgl"] }
+# no-wgl: draw through ANGLE on Direct3D 11 instead of the driver's OpenGL
+# (see patches/README, mozangle).
+servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs","bundled","js_jit","clipboard","harfrust","subtlecrypto","brotli-compression-stream","webgl","no-wgl"] }
 euclid = "0.22"
 webrender_api = "0.70"
 winit = "0.30.13"
@@ -16,11 +18,19 @@ rustls = "0.23"
 glow = "0.17"
 png = "0.18"
 serde_json = "1"
+# Memory reports for diagnosis (ZRO_MEMORY_REPORT); already part of servo.
+servo-base = "=0.9.0"
 http = "1"
+# --import-zro: read WebView2's cookie database (already part of servo).
+rusqlite = { version = "0.38", features = ["bundled"] }
+aes-gcm = "0.11"
+base64 = "0.22"
+cookie = "0.18"
+time = "0.3"
 regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory"] }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Security", "Win32_Security_Cryptography"] }
 
 [profile.dev]
 debug = 0
@@ -43,4 +53,7 @@ servo-script = { path = "patches/servo-script" }
 servo-script-bindings = { path = "patches/servo-script-bindings" }
 servo-net = { path = "patches/servo-net" }
 servo-storage = { path = "patches/servo-storage" }
+servo-paint = { path = "patches/servo-paint" }
+# ANGLE's DLL build: response file for the link, DLLs next to the executable.
+mozangle = { path = "patches/mozangle" }
 servo-allocator = { path = "patches/servo-allocator" }

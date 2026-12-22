@@ -5,8 +5,8 @@ Servo 0.9.0 comes from crates.io. A few crates are replaced through
 
 ## Setup
 
-`servo-script`, `servo-script-bindings`, `servo-net`, `servo-storage` and
-`servo-allocator` are not committed:
+`servo-script`, `servo-script-bindings`, `servo-net`, `servo-storage`,
+`servo-allocator`, `servo-paint` and `mozangle` are not committed:
 only their `.diff` files are. After cloning, create them once:
 
 ```
@@ -108,6 +108,17 @@ modules on sites with strict policies such as YouTube. Search for
 - The script thread turns on the small-block cache from `servo-allocator`
   (below) when it starts, trims it each time it waits for work, and empties
   it when it exits.
+- Pages dropped from Back history were never collected. The shell keeps two
+  earlier pages per tab; when a third is dropped, its document exits, but its
+  DOM stays in the JS heap until SpiderMonkey's next collection, and
+  SpiderMonkey does not see the Rust memory behind DOM objects, so that can
+  be many pages later. The script thread now runs one collection after a
+  document exits, once it is waiting for work and every remaining document
+  has finished loading (`collect_after_exit`). Five same-site navigations
+  through copies of a long Wikipedia article: 775 MB private at the end
+  before, 675 to 719 MB after; the process heap 415 MB against 326 to 350 MB.
+  The collection takes 150 to 250 ms on the script thread after such a page,
+  at a moment when nothing is loading; scrolling is not on that thread.
 
 ## servo-script-bindings (`servo-script-bindings.diff`)
 
@@ -122,6 +133,13 @@ servo/servo#50899 (merged 2026-12-20): oldest entries go first, by insertion
 time. The shell turns the disk cache on for its profile (256 MB) and stores
 the memory cache to it on exit, which Servo only does when the embedder asks.
 
+Cookies (`cookie_jar.json`) and saved HTTP credentials (`auth_cache.json`)
+were written to the profile as plain JSON. `protected_store.rs` encrypts them
+with DPAPI for the current Windows user (`<name>.dpapi`, written to a temporary
+file and renamed), reads a plain file from an earlier build once and deletes it
+after the next save. HSTS and the other files stay plain JSON. Off Windows the
+upstream behaviour is unchanged.
+
 ## servo-storage (`servo-storage.diff`)
 
 Private sessions (`--private`, no profile) leaked IndexedDB data into the
@@ -132,6 +150,35 @@ storage registry there failed, and the in-memory fallback had an empty base
 path, so every database went to `./bottles/` relative to wherever the
 browser was started, and stayed after exit. The directory is now kept for
 the thread's lifetime, and the fallback uses the system temp directory.
+
+## servo-paint (`servo-paint.diff`)
+
+WebRender's shared texture cache pages are at most 1024 pixels on a side
+instead of 2048 (`texture_cache_config`). A 2048 RGBA page is 16 MiB, taken
+as soon as the first image or glyph lands in it, and the browser has two
+renderers (its own UI and the pages). On an integrated GPU that memory is
+the process's own. Peak private memory with 1024 pages, two runs each:
+YouTube 667-676 against 731-737 MB, BBC 716-769 against 768-879 MB, the
+local Wikipedia copy 515-531 against 580 MB, with the same scroll frame
+times and CPU. Images larger than a page get their own texture as before.
+512 pages saved a little more and cost CPU on image-heavy pages.
+
+## mozangle (`mozangle.diff`)
+
+The browser renders through ANGLE on Direct3D 11, as Chrome and Firefox do
+on Windows, instead of the GPU driver's OpenGL (Servo's `no-wgl` feature,
+which builds ANGLE from `mozangle`). On this machine's AMD driver, OpenGL
+kept about 100 MB of the process heap for itself. Peak private memory on the
+local Wikipedia copy: 562-575 MB against 647-659 MB with OpenGL, and 464
+against 554 MB on a nearly empty page. Scrolling that article for 150 frames
+took about a fifth less CPU (1.9-2.3 against 2.2-2.9 s), with the same
+frame times. WebGL 1 and 2 and the screenshots of the engine checks match.
+
+The patch fixes the build: the DLL link command listed hundreds of object
+files under the deep `OUT_DIR`, past Windows' 32,767-character command line
+limit; they now go in a response file. It also copies `libEGL.dll` and
+`libGLESv2.dll` next to the executable (`target/<profile>/`), where surfman
+loads them. Ship both DLLs with `zro-servo.exe`; ANGLE is BSD-licensed.
 
 ## servo-allocator (`servo-allocator.diff`)
 

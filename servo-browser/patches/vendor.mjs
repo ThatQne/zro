@@ -12,16 +12,19 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const VERSION = '0.9.0';
-const CRATES = ['servo-script', 'servo-script-bindings', 'servo-net', 'servo-storage', 'servo-allocator'];
+const CRATES = ['servo-script', 'servo-script-bindings', 'servo-net', 'servo-storage', 'servo-allocator', 'servo-paint', 'mozangle'];
+// Crates that are not part of the Servo release keep their own version.
+const VERSIONS = { mozangle: '0.7.1' };
 const force = process.argv.includes('--force');
 
 const registry = join(process.env.CARGO_HOME || join(homedir(), '.cargo'), 'registry', 'src');
+const versionOf = name => VERSIONS[name] || VERSION;
 const source = name => {
   for (const index of existsSync(registry) ? readdirSync(registry) : []) {
-    const dir = join(registry, index, `${name}-${VERSION}`);
+    const dir = join(registry, index, `${name}-${versionOf(name)}`);
     if (existsSync(join(dir, 'Cargo.toml'))) return dir;
   }
-  throw new Error(`${name} ${VERSION} is not in ${registry}; run \`cargo fetch\` first`);
+  throw new Error(`${name} ${versionOf(name)} is not in ${registry}; run \`cargo fetch\` first`);
 };
 
 for (const name of CRATES) {
@@ -42,6 +45,6 @@ for (const name of CRATES) {
     stdio: 'inherit',
     env: { ...process.env, GIT_CEILING_DIRECTORIES: here },
   });
-  writeFileSync(marker, `${VERSION}\n`);
+  writeFileSync(marker, `${versionOf(name)}\n`);
   console.log(`${name}: patched`);
 }

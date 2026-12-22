@@ -1,0 +1,40 @@
+diff --git a/build.rs b/build.rs
+index 52757e6..575aa55 100644
+--- a/build.rs
++++ b/build.rs
+@@ -117,10 +117,16 @@ fn build_windows_dll(data: &build_data::Data, dll_name: &str, def_file: &str) {
+     let out_string = env::var("OUT_DIR").unwrap();
+     let out_path = Path::new(&out_string);
+ 
+-    // link with object files compiled previously
+-    for obj_path in &obj_paths {
+-        cmd.arg(obj_path);
+-    }
++    // link with object files compiled previously; list them in a response
++    // file, as hundreds of paths under a deep OUT_DIR exceed the 32767
++    // character command line limit on Windows.
++    let response_file = out_path.join(format!("{dll_name}.objects.rsp"));
++    let objects: String = obj_paths
++        .iter()
++        .map(|obj_path| format!("\"{}\"\n", obj_path.display()))
++        .collect();
++    std::fs::write(&response_file, objects).unwrap();
++    cmd.arg(format!("@{}", response_file.display()));
+ 
+     for lib in data.use_libs {
+         cmd.arg(out_path.join(format!("{}.lib", lib.to_data().lib)));
+@@ -153,6 +159,14 @@ fn build_windows_dll(data: &build_data::Data, dll_name: &str, def_file: &str) {
+ 
+     let status = cmd.status();
+     assert!(status.unwrap().success());
++
++    // zro: surfman loads libEGL.dll (which loads libGLESv2.dll) from the
++    // executable's directory, so put the DLLs next to the binaries:
++    // <target>/<profile>/build/mozangle-<hash>/out -> <target>/<profile>.
++    if let Some(profile_dir) = out_path.ancestors().nth(3) {
++        let dll = format!("{dll_name}.dll");
++        std::fs::copy(out_path.join(&dll), profile_dir.join(&dll)).unwrap();
++    }
+ }
+ 
+ fn build_lib(compiled_libraries: &mut HashSet<Libs>, target: &String, lib: Libs) {

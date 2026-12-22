@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod checks;
+#[cfg(windows)]
+mod import;
 mod dnr;
 mod ext;
 mod ext_host;
@@ -395,6 +397,11 @@ fn web_preferences(profile: Option<&std::path::Path>) -> servo::Preferences {
         layout_threads: std::thread::available_parallelism()
             .map(|n| (n.get() as u64 / 2).clamp(3, 8))
             .unwrap_or(3),
+        // Compile external classic scripts on SpiderMonkey's helper threads
+        // while the page keeps parsing, instead of on the script thread when
+        // each one runs. Same execution order and errors in our tests;
+        // DOMContentLoaded about 2.5x sooner on YouTube and vuejs.org.
+        dom_script_asynch: true,
         dom_webgl2_enabled: true,
         dom_adoptedstylesheet_enabled: true,
         dom_fontface_enabled: true,
@@ -485,6 +492,16 @@ impl Browser {
             .preferences(preferences)
             .event_loop_waker(Box::new(waker))
             .build();
+        // `--import-zro`: copy production zro's sign-ins (cookies) into this
+        // profile once; see import.rs.
+        #[cfg(windows)]
+        if std::env::args().any(|a| a == "--import-zro") {
+            if private {
+                eprintln!("--import-zro needs the profile and does nothing with --private");
+            } else {
+                import::import_zro_cookies(&servo);
+            }
+        }
         let delegate = Rc::new(Delegate {
             window: window.clone(),
             dirty: Cell::new(true),
@@ -1152,6 +1169,8 @@ impl ApplicationHandler<Wake> for App {
 fn main() {
     #[cfg(windows)]
     sampler::start();
+    #[cfg(windows)]
+    checks::start_memory_trace();
     if let Ok(filter) = std::env::var("ZRO_SERVO_LOG") {
         env_logger::Builder::new().parse_filters(&filter).format_timestamp_millis().init();
     }

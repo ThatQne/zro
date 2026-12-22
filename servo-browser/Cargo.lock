@@ -3832,11 +3832,11 @@ dependencies = [
 [[package]]
 name = "mozangle"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5892d91814b6681a2406067efec53abe9ba4fe8748dcd99e4f5a96a99a05ac0"
 dependencies = [
  "bindgen",
  "cc",
+ "gl_generator",
+ "libz-sys",
  "walkdir",
 ]
 
@@ -6125,6 +6125,7 @@ dependencies = [
  "ipc-channel",
  "keyboard-types",
  "log",
+ "mozangle",
  "ohos-pasteboard",
  "parking_lot",
  "rustc-hash",
@@ -6964,6 +6965,7 @@ dependencies = [
  "sea-query",
  "sea-query-rusqlite",
  "serde",
+ "serde_json",
  "servo-base",
  "servo-config",
  "servo-embedder-traits",
@@ -6993,6 +6995,7 @@ dependencies = [
  "walkdir",
  "webpki-roots",
  "webrender_api",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7044,8 +7047,6 @@ dependencies = [
 [[package]]
 name = "servo-paint"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3064ec11d6b5f140d12acfc96b5eee186ec23a1c59b8b3c13a23df59354c11d8"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -10120,15 +10121,21 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 name = "zro-servo"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "cookie 0.18.4",
  "env_logger",
  "euclid",
  "glow",
  "http",
  "png",
  "regex",
+ "rusqlite",
  "rustls",
  "serde_json",
  "servo",
+ "servo-base",
+ "time",
  "url",
  "webrender_api",
  "windows-sys 0.61.2",

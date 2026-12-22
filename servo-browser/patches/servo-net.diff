@@ -1,3 +1,32 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b9efee2..a1a284e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -271,6 +271,9 @@ version = "0.8.0"
+ [dependencies.serde]
+ version = "1.0.228"
+ 
++[dependencies.serde_json]
++version = "1"
++
+ [dependencies.servo-base]
+ version = "=0.9.0"
+ 
+@@ -396,6 +399,14 @@ features = [
+     "server-graceful",
+ ]
+ 
++[target."cfg(windows)".dependencies.windows-sys]
++version = "0.61"
++features = [
++    "Win32_Foundation",
++    "Win32_Security",
++    "Win32_Security_Cryptography",
++]
++
+ [dev-dependencies.rustls]
+ version = "0.23"
+ features = [
 diff --git a/disk_cache.rs b/disk_cache.rs
 index 3ebfbd4..b26b010 100644
 --- a/disk_cache.rs
@@ -34,3 +63,167 @@ index 3ebfbd4..b26b010 100644
              }
          }
  
+diff --git a/lib.rs b/lib.rs
+index c5ca178..ef83a58 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -20,6 +20,7 @@ pub mod http_loader;
+ pub mod image_cache;
+ pub mod local_directory_listing;
+ pub mod protocols;
++mod protected_store;
+ pub mod request_interceptor;
+ pub mod resource_thread;
+ pub mod subresource_integrity;
+diff --git a/protected_store.rs b/protected_store.rs
+new file mode 100644
+index 0000000..c8b96e9
+--- /dev/null
++++ b/protected_store.rs
+@@ -0,0 +1,114 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: cookies and saved HTTP credentials are kept on disk encrypted with
++//! the Windows user's DPAPI key, as Chromium keeps its cookie key, instead of
++//! as plain JSON. A plain file from an earlier build is read once and removed
++//! after the next save. Elsewhere files stay plain JSON, as upstream.
++
++use std::path::Path;
++
++use log::warn;
++use serde::Serialize;
++use serde::de::DeserializeOwned;
++
++/// Reads `filename` from `config_dir`, preferring its encrypted form.
++pub fn read<T: DeserializeOwned>(config_dir: &Path, filename: &str) -> Option<T> {
++    #[cfg(windows)]
++    if let Ok(sealed) = std::fs::read(config_dir.join(sealed_name(filename))) {
++        match dpapi::unprotect(&sealed).and_then(|json| serde_json::from_slice(&json).ok()) {
++            Some(data) => return Some(data),
++            None => warn!("{filename}: encrypted copy could not be read"),
++        }
++    }
++    servo_base::read_json_from_file(config_dir, filename).ok()
++}
++
++/// Writes `data` to `config_dir`, encrypted where the platform allows.
++pub fn write<T: Serialize>(data: &T, config_dir: &Path, filename: &str) {
++    #[cfg(windows)]
++    {
++        let sealed = serde_json::to_vec(data)
++            .ok()
++            .and_then(|json| dpapi::protect(&json));
++        let Some(sealed) = sealed else {
++            return warn!("{filename}: could not encrypt, not saved");
++        };
++        let path = config_dir.join(sealed_name(filename));
++        let temporary = config_dir.join(format!("{}.tmp", sealed_name(filename)));
++        match std::fs::write(&temporary, sealed).and_then(|()| std::fs::rename(&temporary, &path)) {
++            // The plain copy, if an earlier build left one, is now stale.
++            Ok(()) => {
++                let _ = std::fs::remove_file(config_dir.join(filename));
++            },
++            Err(error) => warn!("{filename}: not saved: {error}"),
++        }
++    }
++    #[cfg(not(windows))]
++    servo_base::write_json_to_file(data, config_dir, filename);
++}
++
++#[cfg(windows)]
++fn sealed_name(filename: &str) -> String {
++    format!("{filename}.dpapi")
++}
++
++#[cfg(windows)]
++#[expect(unsafe_code)]
++mod dpapi {
++    use windows_sys::Win32::Foundation::LocalFree;
++    use windows_sys::Win32::Security::Cryptography::{
++        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
++    };
++
++    pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
++        transform(data, true)
++    }
++
++    pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
++        transform(data, false)
++    }
++
++    fn transform(data: &[u8], protect: bool) -> Option<Vec<u8>> {
++        let input = CRYPT_INTEGER_BLOB {
++            cbData: u32::try_from(data.len()).ok()?,
++            pbData: data.as_ptr() as *mut u8,
++        };
++        let mut output = CRYPT_INTEGER_BLOB {
++            cbData: 0,
++            pbData: std::ptr::null_mut(),
++        };
++        // SAFETY: `input` points at `data` for the call; on success `output`
++        // holds a LocalAlloc'd buffer that is copied and then freed.
++        unsafe {
++            let ok = if protect {
++                CryptProtectData(
++                    &input,
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    CRYPTPROTECT_UI_FORBIDDEN,
++                    &mut output,
++                )
++            } else {
++                CryptUnprotectData(
++                    &input,
++                    std::ptr::null_mut(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    CRYPTPROTECT_UI_FORBIDDEN,
++                    &mut output,
++                )
++            };
++            if ok == 0 || output.pbData.is_null() {
++                return None;
++            }
++            let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
++            LocalFree(output.pbData as _);
++            Some(result)
++        }
++    }
++}
+diff --git a/resource_thread.rs b/resource_thread.rs
+index f08be2b..b55fa39 100644
+--- a/resource_thread.rs
++++ b/resource_thread.rs
+@@ -201,13 +201,13 @@ fn create_http_states(
+     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+ ) -> (Arc<HttpState>, Arc<HttpState>) {
+     let auth_cache = config_dir
+-        .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "auth_cache.json").ok())
++        .and_then(|config_dir| crate::protected_store::read(config_dir, "auth_cache.json"))
+         .unwrap_or_default();
+     let hsts_list = config_dir
+         .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "hsts_list.json").ok())
+         .unwrap_or_default();
+     let cookie_jar = config_dir
+-        .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "cookie_jar.json").ok())
++        .and_then(|config_dir| crate::protected_store::read(config_dir, "cookie_jar.json"))
+         .unwrap_or_else(|| CookieStorage::new(150));
+ 
+     let override_manager = CertificateErrorOverrideManager::new();
+@@ -652,9 +652,9 @@ impl ResourceChannelManager {
+             CoreResourceMsg::Exit(sender) => {
+                 if let Some(ref config_dir) = self.config_dir {
+                     let auth_cache = http_state.auth_cache.read();
+-                    servo_base::write_json_to_file(&*auth_cache, config_dir, "auth_cache.json");
++                    crate::protected_store::write(&*auth_cache, config_dir, "auth_cache.json");
+                     let jar = http_state.cookie_jar.read();
+-                    servo_base::write_json_to_file(&*jar, config_dir, "cookie_jar.json");
++                    crate::protected_store::write(&*jar, config_dir, "cookie_jar.json");
+                     let hsts = http_state.hsts_list.read();
+                     servo_base::write_json_to_file(&*hsts, config_dir, "hsts_list.json");
+                 }
