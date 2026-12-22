@@ -26,6 +26,8 @@ fn main() {
             Some("js") => "text/javascript",
             Some("css") => "text/css",
             Some("png") => "image/png",
+            Some("webp") => "image/webp",
+            Some("svg") => "image/svg+xml",
             Some("woff2") => "font/woff2",
             _ => continue,
         };

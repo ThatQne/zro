@@ -4,6 +4,7 @@ import { X, Globe, Volume2, VolumeX } from "lucide-react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { Tab, useBrowserStore } from "../store/tabs";
+import tabSpinner from "../assets/tab-spinner.webp";
 
 interface Props {
   tab: Tab;
@@ -342,13 +343,9 @@ function Favicon({ tab, isActive, size }: { tab: Tab; isActive: boolean; size: n
     );
   }
   if (tab.isLoading) {
-    return (
-      <motion.div
-        animate={{ rotate: 360 }}
-        transition={{ repeat: Infinity, duration: 1, ease: "linear" }}
-        style={{ width: 10, height: 10, border: "1.5px solid #333", borderTopColor: "#4f80f5", borderRadius: "50%" }}
-      />
-    );
+    // An animated image, not a rotating element: a browser advances its
+    // frames without restyling or laying out the tab strip every frame.
+    return <img src={tabSpinner} alt="" width={10} height={10} draggable={false} />;
   }
   return <Globe size={size - 1} color={isActive ? "#bbc7dd" : "#8b94a5"} />;
 }
