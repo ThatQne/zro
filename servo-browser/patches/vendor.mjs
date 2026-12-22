@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const VERSION = '0.9.0';
-const CRATES = ['servo-script', 'servo-script-bindings', 'servo-net', 'servo-storage', 'servo-allocator', 'servo-paint', 'mozangle'];
+const CRATES = ['servo-script', 'servo-script-bindings', 'servo-net', 'servo-storage', 'servo-allocator', 'servo-paint', 'servo-layout', 'mozangle'];
 // Crates that are not part of the Servo release keep their own version.
 const VERSIONS = { mozangle: '0.7.1' };
 const force = process.argv.includes('--force');

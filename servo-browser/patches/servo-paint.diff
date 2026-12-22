@@ -1,16 +1,118 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 09285f2..032f8c1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -75,6 +75,9 @@ features = [
+ ]
+ default-features = false
+ 
++[dependencies.bincode]
++version = "1.3"
++
+ [dependencies.log]
+ version = "0.4.32"
+ 
+@@ -155,7 +158,10 @@ package = "servo-webgpu"
+ 
+ [dependencies.webrender]
+ version = "0.70.1"
+-features = ["serde"]
++features = [
++    "serde",
++    "serialize_program",
++]
+ 
+ [dependencies.webrender_api]
+ version = "0.70"
+diff --git a/lib.rs b/lib.rs
+index 80698f4..60ab4e7 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -28,6 +28,7 @@ mod pipeline_details;
+ mod refresh_driver;
+ mod render_notifier;
+ mod screenshot;
++mod shader_cache;
+ mod touch;
+ mod web_content_animation;
+ #[cfg(feature = "webgl")]
+diff --git a/paint.rs b/paint.rs
+index d8c298c..da96df6 100644
+--- a/paint.rs
++++ b/paint.rs
+@@ -617,8 +617,30 @@ impl Paint {
+ 
+     fn collect_memory_report(&self, sender: profile_traits::mem::ReportsChan) {
+         let mut memory_report = MemoryReport::default();
+-        for painter in &self.painters {
+-            memory_report += painter.borrow().report_memory();
++        // zro: WebRender's GPU memory per renderer (the browser's interface
++        // is one, the pages another). Servo reported only CPU memory, so
++        // textures and render targets were invisible in memory reports.
++        let mut gpu_reports = Vec::new();
++        for (index, painter) in self.painters.iter().enumerate() {
++            let report = painter.borrow().report_memory();
++            for (name, size) in [
++                ("render-target-textures", report.render_target_textures),
++                ("picture-tile-textures", report.picture_tile_textures),
++                ("atlas-textures", report.atlas_textures),
++                ("standalone-textures", report.standalone_textures),
++                ("depth-target-textures", report.depth_target_textures),
++                ("vertex-data-textures", report.vertex_data_textures),
++                ("texture-upload-pbos", report.texture_upload_pbos),
++                ("upload-staging-textures", report.upload_staging_textures),
++                ("swap-chain", report.swap_chain),
++            ] {
++                gpu_reports.push(Report {
++                    path: path!["webrender-gpu", format!("renderer-{index}"), name],
++                    kind: ReportKind::ExplicitUnknownLocationSize,
++                    size,
++                });
++            }
++            memory_report += report;
+         }
+ 
+         let mut reports = vec![
+@@ -639,6 +661,7 @@ impl Paint {
+             },
+         ];
+ 
++        reports.extend(gpu_reports);
+         perform_memory_report(|ops| {
+             let scroll_trees_memory_usage = self
+                 .painters
 diff --git a/painter.rs b/painter.rs
-index 4a4ba11..a312949 100644
+index 4a4ba11..18644db 100644
 --- a/painter.rs
 +++ b/painter.rs
-@@ -261,6 +261,7 @@ impl Painter {
+@@ -261,6 +261,8 @@ impl Painter {
                  render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
                  scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
                  shared_font_namespace: Some(painter_id.into()),
 +                texture_cache_config: texture_cache_config(),
++                cached_programs: Some(crate::shader_cache::shared()),
                  ..Default::default()
              },
              None,
-@@ -1719,3 +1720,22 @@ impl SceneBuilderHooks for BoostWebRenderThread {
+@@ -841,8 +843,15 @@ impl Painter {
+     }
+ 
+     pub(crate) fn report_memory(&self) -> MemoryReport {
+-        self.webrender_api
+-            .report_memory(MallocSizeOfOps::new(servo_allocator::usable_size, None))
++        let mut report = self
++            .webrender_api
++            .report_memory(MallocSizeOfOps::new(servo_allocator::usable_size, None));
++        // zro: the render backend reports CPU memory only; the renderer on
++        // this thread knows its textures and render targets.
++        if let Some(renderer) = self.webrender_renderer.as_ref() {
++            report += renderer.report_memory(std::ptr::null_mut());
++        }
++        report
+     }
+ 
+     pub(crate) fn change_running_animations_state(
+@@ -1719,3 +1728,22 @@ impl SceneBuilderHooks for BoostWebRenderThread {
  
      fn deregister(&self) {}
  }
@@ -31,5 +133,114 @@ index 4a4ba11..a312949 100644
 +        alpha8_texture_size: default.alpha8_texture_size.min(PAGE),
 +        alpha8_glyph_texture_size: default.alpha8_glyph_texture_size.min(PAGE),
 +        alpha16_texture_size: default.alpha16_texture_size.min(PAGE),
++    }
++}
+diff --git a/shader_cache.rs b/shader_cache.rs
+new file mode 100644
+index 0000000..ccfd24b
+--- /dev/null
++++ b/shader_cache.rs
+@@ -0,0 +1,103 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: WebRender's linked shader programs, shared by every renderer on the
++//! thread (the browser has two: its interface and the pages) and kept on disk
++//! between runs, as Firefox does. Through ANGLE each program is translated to
++//! HLSL and compiled by Direct3D, which took about 850 ms per renderer before
++//! the first frame on every start. The cache lives in
++//! `%LOCALAPPDATA%\zro-servo\shader-cache`, one file per program, named by
++//! WebRender's digest of its source. A binary the driver rejects (after a
++//! driver or ANGLE update) is deleted and the program compiled again.
++//! `ZRO_NO_SHADER_CACHE=1` turns this off.
++
++use std::cell::OnceCell;
++use std::path::PathBuf;
++use std::rc::Rc;
++use std::sync::Arc;
++
++use log::warn;
++use webrender::{ProgramBinary, ProgramCache, ProgramCacheObserver, ProgramSourceDigest};
++
++thread_local! {
++    static SHARED: OnceCell<Rc<ProgramCache>> = const { OnceCell::new() };
++}
++
++/// The program cache for a new renderer on this thread.
++pub(crate) fn shared() -> Rc<ProgramCache> {
++    SHARED.with(|shared| {
++        shared
++            .get_or_init(|| {
++                ProgramCache::new(directory().map(|directory| {
++                    Box::new(DiskCache { directory }) as Box<dyn ProgramCacheObserver>
++                }))
++            })
++            .clone()
++    })
++}
++
++fn directory() -> Option<PathBuf> {
++    if std::env::var_os("ZRO_NO_SHADER_CACHE").is_some() {
++        return None;
++    }
++    let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
++        .join("zro-servo")
++        .join("shader-cache");
++    std::fs::create_dir_all(&directory).ok()?;
++    Some(directory)
++}
++
++struct DiskCache {
++    directory: PathBuf,
++}
++
++impl DiskCache {
++    fn path(&self, digest: &ProgramSourceDigest) -> PathBuf {
++        self.directory.join(format!("{digest}.bin"))
++    }
++}
++
++impl ProgramCacheObserver for DiskCache {
++    fn save_shaders_to_disk(&self, entries: Vec<Arc<ProgramBinary>>) {
++        for entry in entries {
++            let path = self.path(entry.source_digest());
++            let Ok(bytes) = bincode::serialize(&*entry) else {
++                continue;
++            };
++            // Write a temporary file and rename it, so that a reader never
++            // sees half a binary.
++            let temporary = path.with_extension("tmp");
++            if let Err(error) =
++                std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, &path))
++            {
++                warn!("Could not save a shader program: {error}");
++            }
++        }
++    }
++
++    fn set_startup_shaders(&self, _entries: Vec<Arc<ProgramBinary>>) {}
++
++    fn try_load_shader_from_disk(
++        &self,
++        digest: &ProgramSourceDigest,
++        program_cache: &Rc<ProgramCache>,
++    ) {
++        let path = self.path(digest);
++        let Ok(bytes) = std::fs::read(&path) else {
++            return;
++        };
++        match bincode::deserialize::<ProgramBinary>(&bytes) {
++            Ok(binary) if binary.source_digest() == digest => {
++                program_cache.load_program_binary(Arc::new(binary))
++            },
++            _ => {
++                let _ = std::fs::remove_file(path);
++            },
++        }
++    }
++
++    fn notify_program_binary_failed(&self, binary: &Arc<ProgramBinary>) {
++        let _ = std::fs::remove_file(self.path(binary.source_digest()));
 +    }
 +}

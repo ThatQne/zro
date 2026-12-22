@@ -90,6 +90,10 @@ pub struct Check {
     phase: u8,
     ready: Rc<Cell<bool>>,
     pending: Rc<Cell<bool>>,
+    /// Capture: page report and probe results not yet printed.
+    reports: Rc<Cell<u32>>,
+    /// Capture: pixels scrolled so far with ZRO_CAPTURE_WHEEL.
+    wheeled: f64,
     painted: bool,
     diagnostic: bool,
     save: bool,
@@ -124,6 +128,8 @@ impl Check {
             phase: 100,
             ready: Default::default(),
             pending: Default::default(),
+            reports: Default::default(),
+            wheeled: 0.,
             painted: false,
             diagnostic: false,
             save: false,
@@ -390,6 +396,30 @@ impl Check {
                         b.current().evaluate_javascript(js, |_| {});
                     }
                 }
+                // ZRO_CAPTURE_WHEEL=<pixels>: scroll the page down that far
+                // with mouse wheel events, 600 pixels a tick, as a person
+                // would. The renderer scrolls; layout hears of it afterwards.
+                2 if std::env::var("ZRO_CAPTURE_WHEEL")
+                    .ok()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .is_some_and(|target| self.wheeled < target) =>
+                {
+                    self.wheeled += 600.;
+                    let size = b.current().size();
+                    b.current().notify_input_event(servo::InputEvent::Wheel(
+                        servo::WheelEvent::new(
+                            servo::WheelDelta {
+                                x: 0.,
+                                y: -600.,
+                                z: 0.,
+                                mode: servo::WheelMode::DeltaPixel,
+                            },
+                            servo::DevicePoint::new(size.width / 2., size.height / 2.).into(),
+                            servo::Modifiers::empty(),
+                        ),
+                    ));
+                    self.start = Instant::now();
+                }
                 // Debug builds are slow: give scripts, fonts and lazy images
                 // time to settle before the frame is taken.
                 2 if self.start.elapsed()
@@ -404,13 +434,25 @@ impl Check {
                         "Final URL: {}",
                         b.current().url().map(|u| u.to_string()).unwrap_or_default()
                     );
-                    b.current()
-                        .evaluate_javascript(PAGE_REPORT, |r| println!("Page: {r:?}"));
+                    // The capture ends once both results are printed (or
+                    // after 10 seconds): a probe that queries layout on a
+                    // heavy page can take longer than one poll.
+                    let reports = self.reports.clone();
+                    reports.set(1);
+                    b.current().evaluate_javascript(PAGE_REPORT, move |r| {
+                        println!("Page: {r:?}");
+                        reports.set(reports.get() - 1);
+                    });
                     // Extra probe for extension and parity checks.
                     if let Ok(js) = std::env::var("ZRO_CAPTURE_JS") {
-                        b.current()
-                            .evaluate_javascript(js, |r| println!("Probe: {r:?}"));
+                        let reports = self.reports.clone();
+                        reports.set(reports.get() + 1);
+                        b.current().evaluate_javascript(js, move |r| {
+                            println!("Probe: {r:?}");
+                            reports.set(reports.get() - 1);
+                        });
                     }
+                    self.start = Instant::now();
                     // Diagnosis: ZRO_MEMORY_REPORT=<file> writes Servo's memory
                     // reports there (bytes, kind, path; one per line).
                     if let Some(path) = std::env::var_os("ZRO_MEMORY_REPORT") {
@@ -442,6 +484,7 @@ impl Check {
                     self.save = true;
                     self.phase = 3;
                 }
+                3 if self.reports.get() > 0 && self.start.elapsed() < Duration::from_secs(10) => {},
                 3 => self.phase = 1,
                 1 if std::env::var_os("ZRO_MEMORY_REPORT")
                     .is_some_and(|path| !std::path::Path::new(&path).exists())
@@ -665,12 +708,21 @@ fn windows_memory_lines() -> Vec<String> {
 
 /// Diagnosis: ZRO_MEMORY_TRACE=1 logs write-combined (GPU driver) and other
 /// private committed memory every 100 ms, to line up with log timestamps.
+static TRACE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// With ZRO_MEMORY_TRACE, logs a shell event on the memory trace's clock.
+pub fn trace_event(event: std::fmt::Arguments) {
+    if let Some(start) = TRACE_START.get() {
+        eprintln!("memtrace {:>6}ms {event}", start.elapsed().as_millis());
+    }
+}
+
 #[cfg(windows)]
 pub fn start_memory_trace() {
     if std::env::var_os("ZRO_MEMORY_TRACE").is_none() {
         return;
     }
-    let start = std::time::Instant::now();
+    let start = *TRACE_START.get_or_init(std::time::Instant::now);
     std::thread::spawn(move || {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery,

@@ -54,6 +54,7 @@ servo-script-bindings = { path = "patches/servo-script-bindings" }
 servo-net = { path = "patches/servo-net" }
 servo-storage = { path = "patches/servo-storage" }
 servo-paint = { path = "patches/servo-paint" }
+servo-layout = { path = "patches/servo-layout" }
 # ANGLE's DLL build: response file for the link, DLLs next to the executable.
 mozangle = { path = "patches/mozangle" }
 servo-allocator = { path = "patches/servo-allocator" }

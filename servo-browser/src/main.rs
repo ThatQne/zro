@@ -455,11 +455,13 @@ impl Browser {
         opts.config_dir = if private { None } else { profile_dir() };
         opts.temporary_storage = opts.config_dir.is_none();
         // Diagnosis: ZRO_SERVO_TIME_PROFILE=<file> writes Servo's per-category
-        // time profile (script, layout, style, painting) there.
+        // time profile (script, layout, style, painting) there, and
+        // ZRO_SERVO_TIME_TRACE=<file.html> the same events as a timeline.
         if let Some(path) = std::env::var_os("ZRO_SERVO_TIME_PROFILE") {
             opts.time_profiling = Some(servo::OutputOptions::FileName(
                 path.to_string_lossy().into_owned(),
             ));
+            opts.time_profiler_trace_path = std::env::var("ZRO_SERVO_TIME_TRACE").ok();
         }
         // Engine checks run without extensions; captures and normal runs use
         // the ones production zro has installed.
@@ -585,6 +587,7 @@ impl Browser {
         let page = self.current();
         page.show();
         page.resize(self.layout.size(&self.window));
+        checks::trace_event(format_args!("select tab {i}"));
         self.focus(false);
         self.delegate.dirty.set(true);
     }
@@ -639,6 +642,7 @@ impl Browser {
             "set_layout" => {
                 self.layout.bounds = args;
                 let size = self.layout.size(&self.window);
+                checks::trace_event(format_args!("set_layout {size:?}"));
                 for page in &self.tabs {
                     page.resize(size);
                 }
@@ -817,10 +821,12 @@ impl Browser {
             return;
         }
         if self.chrome.dirty.take() {
+            checks::trace_event(format_args!("paint ui"));
             self.ui.paint();
         }
         if let Some(page) = self.tabs.get(self.active) {
             if self.delegate.dirty.take() {
+                checks::trace_event(format_args!("paint tab {}", self.active));
                 page.paint();
             }
         }
@@ -982,6 +988,7 @@ impl Browser {
                     return;
                 }
                 self.parent.resize(size);
+                checks::trace_event(format_args!("window resized {size:?}"));
                 let scale = Scale::new(self.window.scale_factor() as f32);
                 self.ui.set_hidpi_scale_factor(scale);
                 self.ui.resize(size);

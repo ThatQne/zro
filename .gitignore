@@ -16,6 +16,7 @@ servo-browser/patches/servo-net/
 servo-browser/patches/servo-storage/
 servo-browser/patches/servo-allocator/
 servo-browser/patches/servo-paint/
+servo-browser/patches/servo-layout/
 servo-browser/patches/mozangle/
 src-tauri/gen/schemas/
 

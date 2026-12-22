@@ -1,0 +1,218 @@
+diff --git a/display_list/mod.rs b/display_list/mod.rs
+index 2a4a536..448e073 100644
+--- a/display_list/mod.rs
++++ b/display_list/mod.rs
+@@ -154,6 +154,10 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// Glyphs of the text fragment being built, reused across fragments to avoid
+     /// an allocation per fragment.
+     glyph_buffer: Vec<GlyphInstance>,
++
++    /// zro: the vertical range of the root scroll frame's content this
++    /// display list covers, or `None` to include everything. See [`cull_range`].
++    cull_range: Option<(f32, f32)>,
+ }
+ 
+ struct InspectorHighlight {
+@@ -194,6 +198,51 @@ impl InspectorHighlight {
+     }
+ }
+ 
++/// zro: whether display lists leave out content far outside the viewport.
++/// `ZRO_NO_CULL=1` includes everything, as upstream does.
++static CULLING: LazyLock<bool> = LazyLock::new(|| std::env::var_os("ZRO_NO_CULL").is_none());
++
++/// zro: the vertical range of the root scroll frame's content in view, in
++/// that frame's coordinates.
++pub(crate) fn visible_range(paint_info: &PaintDisplayListInfo) -> Option<(f32, f32)> {
++    let node = paint_info.scroll_tree.get_node(paint_info.root_scroll_node_id);
++    let SpatialTreeNodeInfo::Scroll(info) = &node.info else {
++        return None;
++    };
++    let visible = info.clip_rect.translate(info.offset);
++    Some((visible.min.y, visible.max.y))
++}
++
++/// zro: how far beyond the viewport, above and below, a display list reaches:
++/// three viewports, at least 2000 pixels. A long page (a 37,000 pixel
++/// Wikipedia article) otherwise rebuilds every line of text whenever anything
++/// repaints, such as one small animation in the header.
++fn cull_margin(viewport_height: f32) -> f32 {
++    (viewport_height * 3.0).max(2000.0)
++}
++
++/// zro: the content range the next display list should cover, or `None` to
++/// cover everything.
++pub(crate) fn cull_range(paint_info: &PaintDisplayListInfo) -> Option<(f32, f32)> {
++    if !*CULLING {
++        return None;
++    }
++    let (top, bottom) = visible_range(paint_info)?;
++    let margin = cull_margin(bottom - top);
++    Some((top - margin, bottom + margin))
++}
++
++/// zro: whether a display list culled to `range` no longer covers the
++/// viewport with a third of its margin to spare, so a new one is needed
++/// before scrolling reaches its edge.
++pub(crate) fn scrolled_out_of(range: (f32, f32), paint_info: &PaintDisplayListInfo) -> bool {
++    let Some((top, bottom)) = visible_range(paint_info) else {
++        return false;
++    };
++    let spare = cull_margin(bottom - top) / 3.0;
++    top - spare < range.0 || bottom + spare > range.1
++}
++
+ impl DisplayListBuilder<'_> {
+     #[expect(clippy::too_many_arguments)]
+     pub(crate) fn build(
+@@ -206,6 +255,7 @@ impl DisplayListBuilder<'_> {
+         paint_timing_handler: &mut PaintTimingHandler,
+         reflow_statistics: &mut ReflowStatistics,
+         frame_focused: bool,
++        cull_range: Option<(f32, f32)>,
+     ) -> BuiltDisplayList {
+         // Build the rest of the display list which inclues all of the WebRender primitives.
+         let paint_info = &mut stacking_context_tree.paint_info;
+@@ -252,6 +302,7 @@ impl DisplayListBuilder<'_> {
+             shell_background_color,
+             frame_focused,
+             glyph_buffer: Vec::new(),
++            cull_range,
+         };
+ 
+         // Clear any caret color from previous display list constructions.
+@@ -1048,6 +1099,18 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+         fragment.base.visit_fragment(self);
+     }
+ 
++    /// zro: lines and images of the document's own scrolling content that
++    /// lie outside the cull range. Content under a transform, a sticky or
++    /// fixed position, or a nested scroll container has another spatial node
++    /// and is always included.
++    fn culls(&self, state: &TraversalState, rect: &PhysicalRect<Au>) -> bool {
++        let Some((top, bottom)) = self.cull_range else {
++            return false;
++        };
++        state.spatial_id == self.paint_info.root_scroll_node_id &&
++            (rect.max_y().to_f32_px() < top || rect.min_y().to_f32_px() > bottom)
++    }
++
+     /// This is an implementation of step 3 from:
+     /// <https://drafts.csswg.org/css-position-4/#paint-a-stacking-context>:
+     ///
+diff --git a/display_list/paint_traversal.rs b/display_list/paint_traversal.rs
+index f5d750f..1712d44 100644
+--- a/display_list/paint_traversal.rs
++++ b/display_list/paint_traversal.rs
+@@ -376,6 +376,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 let state = state.push_positioning_fragment(positioning_fragment);
+                 let line_box_rect =
+                     PhysicalRect::new(state.origin, positioning_fragment.base.rect().size);
++                // zro: a line far outside the viewport is left out whole.
++                if self.handler.culls(&state, &line_box_rect) {
++                    return;
++                }
+                 for child in &positioning_fragment.children {
+                     self.traverse_fragment_in_a_line_box(&state, child, line_box_rect);
+                 }
+@@ -502,8 +506,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 Fragment::Image(image_fragment) => {
+                     let containing_block =
+                         PhysicalRect::new(state.origin, box_fragment.content_rect().size);
+-                    self.handler
+-                        .visit_image(state, containing_block, image_fragment);
++                    if !self.handler.culls(state, &containing_block) {
++                        self.handler
++                            .visit_image(state, containing_block, image_fragment);
++                    }
+                 },
+                 Fragment::IFrame(iframe_fragment) => {
+                     self.handler.visit_iframe(state, iframe_fragment);
+@@ -560,6 +566,13 @@ pub(crate) trait PaintTraversalHandler {
+     fn visit_positioning(&mut self, _state: &TraversalState, _fragment: &Arc<PositioningFragment>) {
+     }
+ 
++    /// zro: whether content covering `rect`, in the coordinates of `state`'s
++    /// spatial node, may be left out of this traversal. Only the display list
++    /// leaves anything out (see `DisplayListBuilder::culls`).
++    fn culls(&self, _state: &TraversalState, _rect: &PhysicalRect<Au>) -> bool {
++        false
++    }
++
+     fn visit_box_for_root_background(&mut self, _state: &TraversalState) {}
+     fn visit_box_for_outline(&mut self, _state: &TraversalState, _fragment: &Arc<BoxFragment>) {}
+     fn visit_box_for_collapsed_table_borders(
+diff --git a/layout_impl.rs b/layout_impl.rs
+index 0b656c9..c70d6ae 100644
+--- a/layout_impl.rs
++++ b/layout_impl.rs
+@@ -187,6 +187,10 @@ pub struct LayoutThread {
+     /// layout trees remain the same.
+     need_new_display_list: Cell<bool>,
+ 
++    /// zro: the content range the current display list was culled to, if it
++    /// was (see `display_list::cull_range`).
++    display_list_cull_range: Cell<Option<(f32, f32)>>,
++
+     /// Whether or not cumulative containing blocks offsets have been set into the
+     /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
+     /// construction, but if a layout query needs these value beforehand, they are
+@@ -780,6 +784,7 @@ impl Layout for LayoutThread {
+             .paint_info
+             .scroll_tree
+             .set_all_scroll_offsets(scroll_states);
++        self.rebuild_display_list_if_scrolled_out(stacking_context_tree);
+ 
+         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
+         // makes every one of them stale without any reflow occurring. Requesting an accessibility
+@@ -926,6 +931,7 @@ impl LayoutThread {
+             device_has_changed: false,
+             need_containing_block_calculation: Cell::new(false),
+             need_new_display_list: Cell::new(false),
++            display_list_cull_range: Cell::new(None),
+             need_new_stacking_context_tree: Cell::new(false),
+             box_tree: Default::default(),
+             fragment_tree: Default::default(),
+@@ -1665,6 +1671,8 @@ impl LayoutThread {
+             },
+         };
+ 
++        let cull_range = crate::display_list::cull_range(&stacking_context_tree.paint_info);
++        self.display_list_cull_range.set(cull_range);
+         let built_display_list = DisplayListBuilder::build(
+             stacking_context_tree,
+             fragment_tree,
+@@ -1675,6 +1683,7 @@ impl LayoutThread {
+             paint_timing_handler,
+             reflow_statistics,
+             reflow_request.frame_focused,
++            cull_range,
+         );
+ 
+         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
+@@ -1719,6 +1728,17 @@ impl LayoutThread {
+         true
+     }
+ 
++    /// zro: ask for a new display list when scrolling brings the viewport near
++    /// the edge of the culled one. Script then schedules a rendering update,
++    /// as it does for any pending display list.
++    fn rebuild_display_list_if_scrolled_out(&self, stacking_context_tree: &StackingContextTree) {
++        if let Some(range) = self.display_list_cull_range.get() &&
++            crate::display_list::scrolled_out_of(range, &stacking_context_tree.paint_info)
++        {
++            self.need_new_display_list.set(true);
++        }
++    }
++
+     fn set_scroll_offset_from_script(
+         &self,
+         external_scroll_id: ExternalScrollId,
+@@ -1738,6 +1758,7 @@ impl LayoutThread {
+                 ScrollType::Script,
+             )
+         {
++            self.rebuild_display_list_if_scrolled_out(stacking_context_tree);
+             self.paint_api.scroll_node_by_delta(
+                 self.webview_id,
+                 self.id.into(),

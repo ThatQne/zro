@@ -6,7 +6,7 @@ Servo 0.9.0 comes from crates.io. A few crates are replaced through
 ## Setup
 
 `servo-script`, `servo-script-bindings`, `servo-net`, `servo-storage`,
-`servo-allocator`, `servo-paint` and `mozangle` are not committed:
+`servo-allocator`, `servo-paint`, `servo-layout` and `mozangle` are not committed:
 only their `.diff` files are. After cloning, create them once:
 
 ```
@@ -162,6 +162,45 @@ YouTube 667-676 against 731-737 MB, BBC 716-769 against 768-879 MB, the
 local Wikipedia copy 515-531 against 580 MB, with the same scroll frame
 times and CPU. Images larger than a page get their own texture as before.
 512 pages saved a little more and cost CPU on image-heavy pages.
+
+Linked shader programs go through one `ProgramCache` for both renderers
+(`shader_cache.rs`) and are kept in `%LOCALAPPDATA%\zro-servo\shader-cache`,
+one bincode file per program named by WebRender's source digest (WebRender's
+`serialize_program` feature). Through ANGLE every program is translated to
+HLSL and compiled by Direct3D, which stalled the first frame of each renderer
+for 500-850 ms on every start. WebRender already loads a cached binary when it
+creates a program and calls `notify_program_binary_failed` if the driver
+rejects one (after a driver or ANGLE update); that file is then deleted and
+the program compiled again. First contentful paint of the browser UI after
+launch: about 200 ms against 740 ms; of the new-tab page: 365 against
+1,520 ms. `ZRO_NO_SHADER_CACHE=1` turns it off.
+
+Memory reports (`collect_memory_report`) include each renderer's GPU memory
+from `Renderer::report_memory` under `webrender-gpu/renderer-<n>/`: Servo
+reported only the render backend's CPU side. On the new-tab page the
+interface renderer holds about 50 MB (24 MB of it pooled render targets) and
+the page renderer about 100 MB (50 MB of picture tiles).
+
+## servo-layout (`servo-layout.diff`)
+
+Display lists cover the viewport and a margin, not the whole page. Every
+repaint rebuilt the display list for every line of text of the document: on
+a 37,000 pixel Wikipedia article that was about two thirds of each layout
+(about 30 ms), and the page repaints for each animation frame (its pulsing
+dot), image arrival and script change, about 110 times while it loads.
+`PaintTraversalHandler::culls` lets the display list builder leave out line
+boxes and images of the root scroll frame's content that lie more than three
+viewports (at least 2000 px) above or below the visible area, as Chrome
+records only near the viewport. Anything under another spatial node (nested
+scroll containers, transforms, sticky and fixed positions) is always
+included, and hit testing, which shares the traversal, never culls. When the
+renderer or script scrolls so that less than a third of the margin is left,
+`set_scroll_offsets_from_renderer` / `set_scroll_offset_from_script` mark the
+display list stale, and script schedules a rendering update as for any stale
+list. Screenshots match the full list at the top, middle and end of the
+article, after script scrolling and after a fast mouse-wheel fling (at most
+one grey level on 802 pixels from GPU rounding). `ZRO_NO_CULL=1` builds full
+lists, as upstream.
 
 ## mozangle (`mozangle.diff`)
 
