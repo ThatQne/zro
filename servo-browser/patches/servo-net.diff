@@ -28,30 +28,264 @@ index b9efee2..a1a284e 100644
  version = "0.23"
  features = [
 diff --git a/disk_cache.rs b/disk_cache.rs
-index 3ebfbd4..b26b010 100644
+index 3ebfbd4..64aba84 100644
 --- a/disk_cache.rs
 +++ b/disk_cache.rs
-@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
+@@ -5,7 +5,7 @@
+ use std::collections::VecDeque;
+ use std::path::PathBuf;
+ use std::sync::Arc;
+-use std::time::{SystemTime, UNIX_EPOCH};
++use std::time::{Instant, SystemTime, UNIX_EPOCH};
+ 
  use log::error;
  use malloc_size_of_derive::MallocSizeOf;
- use rusqlite::Row;
--use sea_query::{ColumnDef, Expr, ExprTrait, Iden, OnConflict, Query, SqliteQueryBuilder, Table};
-+use sea_query::{
-+    ColumnDef, Expr, ExprTrait, Iden, OnConflict, Order, Query, SqliteQueryBuilder, Table,
-+};
- use sea_query_rusqlite::RusqliteBinder;
- use servo_config::pref;
- use servo_url::ServoUrl;
-@@ -152,6 +154,7 @@ impl DiskCache {
-             let (query, values) = Query::select()
-                 .columns([DiskCacheTable::Key, DiskCacheTable::Size])
-                 .from(DiskCacheTable::Table)
-+                .order_by(DiskCacheTable::InsertionTimestamp, Order::Asc)
-                 .build_rusqlite(SqliteQueryBuilder);
+@@ -49,6 +49,80 @@ struct DiskCacheInner {
+     cache_assignment: HttpCacheAssignment,
+ }
  
++impl DiskCacheInner {
++    /// zro: drops `key`'s metadata, keeping the total size in step.
++    fn forget(&mut self, key: &CacheKey) {
++        if let Some(index) = self.entries.iter().position(|metadata| &metadata.key == key) &&
++            let Some(metadata) = self.entries.remove(index)
++        {
++            self.size = self.size.saturating_sub(metadata.size);
++        }
++    }
++
++    /// zro: writes one serialized entry, replacing any older copy, and keeps
++    /// the total size in step without summing the table.
++    fn insert(&mut self, key: CacheKey, data: Vec<u8>) {
++        let data_size = data.len();
++        let timestamp = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .map(|duration| duration.as_secs())
++            .unwrap_or(0);
++        let (query, params) = Query::insert()
++            .into_table(DiskCacheTable::Table)
++            .columns([
++                DiskCacheTable::Key,
++                DiskCacheTable::Data,
++                DiskCacheTable::Size,
++                DiskCacheTable::InsertionTimestamp,
++            ])
++            .on_conflict(
++                OnConflict::column(DiskCacheTable::Key)
++                    .update_columns([
++                        DiskCacheTable::Data,
++                        DiskCacheTable::Size,
++                        DiskCacheTable::InsertionTimestamp,
++                    ])
++                    .to_owned(),
++            )
++            .values_panic([
++                key.as_ref().into(),
++                data.into(),
++                (data_size as u32).into(),
++                timestamp.into(),
++            ])
++            .build_rusqlite(SqliteQueryBuilder);
++
++        if let Err(e) = self.db.execute(query.as_str(), &*params.as_params()) {
++            error!("Could not insert cache data. Error {}", e);
++            return;
++        }
++        // An entry stored again replaces its row, so its old size goes.
++        self.forget(&key);
++        self.entries.push_back(DiskCacheMetadata {
++            key,
++            size: data_size,
++        });
++        self.size += data_size;
++    }
++}
++
++/// zro: the finished responses of an entry, serialized; `None` when there
++/// are none, so a fetch still loading leaves no empty row behind.
++fn serialize_done(entry: &[CachedResource]) -> Option<Vec<u8>> {
++    let data_to_serialize: Vec<&CachedResource> = entry
++        .iter()
++        .filter(|cached_resource| cached_resource.is_done())
++        .collect();
++    if data_to_serialize.is_empty() {
++        return None;
++    }
++    let Ok(data) = postcard::to_stdvec(&*data_to_serialize) else {
++        error!("Could not deserialize value");
++        return None;
++    };
++    Some(data)
++}
++
+ #[derive(MallocSizeOf)]
+ /// A struct representing the disk cache.
+ pub(crate) struct DiskCache {
+@@ -149,18 +223,24 @@ impl DiskCache {
+                 return (None, MemoryCacheLifecycle::empty());
+             }
+ 
+-            let (query, values) = Query::select()
+-                .columns([DiskCacheTable::Key, DiskCacheTable::Size])
+-                .from(DiskCacheTable::Table)
+-                .build_rusqlite(SqliteQueryBuilder);
++            // zro: in WAL mode NORMAL never corrupts the database; a power cut
++            // may only lose the last few writes, which for a cache is harmless.
++            // FULL (the default) syncs the disk on every insert and delete.
++            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+ 
++            // zro: the `size` and `insertion_timestamp` columns come after the
++            // body blob in each row, so reading them walks every body's
++            // overflow pages: the whole database. `length(data)` is read from
++            // the row header alone, and rowid order is insertion order.
              let (entries, size) = {
-@@ -322,9 +325,11 @@ impl DiskCache {
+-                let Ok(mut st) = db.prepare(query.as_str()) else {
++                let Ok(mut st) =
++                    db.prepare("SELECT key, length(data) AS size FROM disk_cache ORDER BY rowid")
++                else {
+                     error!("Could not get disk data");
+                     return (None, MemoryCacheLifecycle::empty());
+                 };
+                 let entries = st
+-                    .query_map(&*values.as_params(), |row| Ok(DiskCacheMetadata::from(row)))
++                    .query_map((), |row| Ok(DiskCacheMetadata::from(row)))
+                     .unwrap()
+                     .map(|entry| entry.unwrap())
+                     .collect::<VecDeque<_>>();
+@@ -199,7 +279,7 @@ impl DiskCache {
+             // we lock the metadata before we update the sqlite database so that
+             // the database and metadata are consistent when this lock is released.
+             let mut inner = self.inner.lock().await;
+-            let (bytes, new_size) = {
++            let bytes = {
+                 let _span = profile_traits::trace_span!("query disk cache").entered();
+                 let (query, query_values) = Query::select()
+                     .columns([DiskCacheTable::Data])
+@@ -225,24 +305,14 @@ impl DiskCache {
+                     return None;
+                 }
+ 
+-                (data, self.get_disk_cache_total_size(&inner.db))
++                data
+             };
+ 
+-            {
+-                // update the metadata
+-                let entry_index = inner
+-                    .entries
+-                    .iter()
+-                    .position(|metadata| metadata.key == key);
+-                if let Some(entry_index) = entry_index {
+-                    inner.entries.remove(entry_index);
+-                }
+-                if let Some(new_size) = new_size {
+-                    inner.size = new_size;
+-                } else {
+-                    error!("Could not get disk cache size");
+-                }
+-            }
++            // update the metadata
++            // zro: the total comes from the metadata. Summing the table here
++            // reads every cached body (see `new`), under this lock, on every
++            // cache hit.
++            inner.forget(&key);
+             bytes
+         };
+         let _span = profile_traits::trace_span!("deserialize cache request").entered();
+@@ -259,58 +329,39 @@ impl DiskCache {
+     #[servo_tracing::instrument(skip(self))]
+     pub(crate) async fn store(&self, key: CacheKey, entry: CacheEntry) {
+         let entry = entry.read().await;
+-        let data_to_serialize: Vec<&CachedResource> = entry
+-            .iter()
+-            .filter(|cached_resource| cached_resource.is_done())
+-            .collect();
+-        let Ok(data) = postcard::to_stdvec(&*data_to_serialize) else {
+-            error!("Could not deserialize value");
++        let Some(data) = serialize_done(&entry) else {
+             return;
+         };
+ 
+         {
+             let mut inner = self.inner.lock().await;
+-            let data_size = data.len();
+-
+-            let timestamp = SystemTime::now()
+-                .duration_since(UNIX_EPOCH)
+-                .map(|duration| duration.as_secs())
+-                .unwrap_or(0);
+-            let (query, params) = Query::insert()
+-                .into_table(DiskCacheTable::Table)
+-                .columns([
+-                    DiskCacheTable::Key,
+-                    DiskCacheTable::Data,
+-                    DiskCacheTable::Size,
+-                    DiskCacheTable::InsertionTimestamp,
+-                ])
+-                .on_conflict(
+-                    OnConflict::column(DiskCacheTable::Key)
+-                        .update_columns([
+-                            DiskCacheTable::Data,
+-                            DiskCacheTable::Data,
+-                            DiskCacheTable::Size,
+-                            DiskCacheTable::InsertionTimestamp,
+-                        ])
+-                        .to_owned(),
+-                )
+-                .values_panic([
+-                    key.as_ref().into(),
+-                    data.into(),
+-                    (data_size as u32).into(),
+-                    timestamp.into(),
+-                ])
+-                .build_rusqlite(SqliteQueryBuilder);
+-
+-            if let Err(e) = inner.db.execute(query.as_str(), &*params.as_params()) {
+-                error!("Could not insert cache data. Error {}", e);
++            inner.insert(key, data);
++        }
++        self.delete_until_cache_size().await;
++    }
++
++    /// zro: stores many entries in one transaction, as when the memory cache
++    /// moves to disk at exit, stopping at `deadline`: the rest is only cache.
++    /// An entry a fetch still holds is skipped instead of waited for: its
++    /// unfinished parts would not be stored, and a stalled fetch must not keep
++    /// the browser from exiting.
++    pub(crate) async fn store_all(&self, entries: Vec<(CacheKey, CacheEntry)>, deadline: Instant) {
++        {
++            let mut inner = self.inner.lock().await;
++            let in_transaction = inner.db.execute_batch("BEGIN").is_ok();
++            for (key, entry) in entries {
++                if Instant::now() > deadline {
++                    break;
++                }
++                let Ok(entry) = entry.try_read() else {
++                    continue;
++                };
++                if let Some(data) = serialize_done(&entry) {
++                    inner.insert(key, data);
++                }
+             }
+-            inner.entries.push_back(DiskCacheMetadata {
+-                key,
+-                size: data_size,
+-            });
+-            if let Some(new_cache_size) = self.get_disk_cache_total_size(&inner.db) {
+-                inner.size = new_cache_size;
++            if in_transaction && let Err(e) = inner.db.execute_batch("COMMIT") {
++                error!("Could not store cache data. Error {}", e);
+             }
+         }
+         self.delete_until_cache_size().await;
+@@ -320,11 +371,17 @@ impl DiskCache {
+     #[servo_tracing::instrument(skip(self))]
+     async fn delete_until_cache_size(&self) {
          let mut inner = self.inner.lock().await;
++        // zro: nothing to delete; upstream still ran an empty DELETE.
++        if inner.size <= self.max_size {
++            return;
++        }
          let mut keys_to_delete = vec![];
          while self.max_size < inner.size {
 -            if let Some(metadata) = inner.entries.pop_back() {
@@ -63,6 +297,53 @@ index 3ebfbd4..b26b010 100644
              }
          }
  
+@@ -343,28 +400,6 @@ impl DiskCache {
+         }
+     }
+ 
+-    /// Queries the current disk cache size from the sql database.
+-    #[servo_tracing::instrument(skip(self))]
+-    fn get_disk_cache_total_size(&self, conn: &rusqlite::Connection) -> Option<usize> {
+-        let (size, size_values) = Query::select()
+-            .expr(Expr::col(DiskCacheTable::Size).sum())
+-            .from(DiskCacheTable::Table)
+-            .build_rusqlite(SqliteQueryBuilder);
+-        let Ok(mut st) = conn.prepare(size.as_str()) else {
+-            return None;
+-        };
+-
+-        // According to the sqlite documentation we will return NULL on an empty table.
+-        let query_result =
+-            st.query_one(&*size_values.as_params(), |row| Ok(row.get(0).unwrap_or(0)));
+-        if let Err(query_result) = query_result {
+-            error!("Could nto get new sum size {}", query_result);
+-            None
+-        } else {
+-            query_result.ok()
+-        }
+-    }
+-
+     /// Clears the disk cache.
+     /// Should only be called in sync context and will panic.
+     #[servo_tracing::instrument(skip(self))]
+diff --git a/http_cache.rs b/http_cache.rs
+index 75d8758..bd665e3 100644
+--- a/http_cache.rs
++++ b/http_cache.rs
+@@ -345,9 +345,10 @@ impl HttpCache {
+         if let Some(disk_cache) = &self.disk_cache {
+             log::info!("Storing http cache to disk");
+             let entries: Vec<_> = self.entries.drain().collect();
+-            for (key, entry) in entries {
+-                disk_cache.store(key, entry).await;
+-            }
++            // zro: one transaction for all of them, and a bounded time: this
++            // runs while the browser exits.
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
++            disk_cache.store_all(entries, deadline).await;
+         }
+     }
+ }
 diff --git a/lib.rs b/lib.rs
 index c5ca178..ef83a58 100644
 --- a/lib.rs

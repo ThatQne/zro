@@ -130,8 +130,20 @@ so pages that feature-detect native lazy loading find it.
 The disk HTTP cache evicted its newest entries first when it grew past its
 size limit, and could loop forever once its index was empty. Backported from
 servo/servo#50899 (merged 2026-12-20): oldest entries go first, by insertion
-time. The shell turns the disk cache on for its profile (256 MB) and stores
+order. The shell turns the disk cache on for its profile (256 MB) and stores
 the memory cache to it on exit, which Servo only does when the embedder asks.
+
+After every cache hit and every store, the disk cache summed the `size` column
+of its whole table, holding its lock. That column comes after the body blob in
+each row, so SQLite walked every cached body's overflow pages: 66 ms on a
+60 MB cache, growing with it, per hit. A warm GitHub load spent seconds there,
+and storing the memory cache at exit (one sum per entry) stalled shutdown for
+10 seconds or more. The total is now kept from the per-entry sizes, startup
+reads sizes with `length(data)` (row header only) in rowid order, the database
+runs with `synchronous = NORMAL` (WAL: a power cut can lose the last writes,
+never corrupt it), the exit store is one transaction bounded to 2 seconds that
+skips entries a fetch still holds, and entries with no finished response are
+not written.
 
 Cookies (`cookie_jar.json`) and saved HTTP credentials (`auth_cache.json`)
 were written to the profile as plain JSON. `protected_store.rs` encrypts them
