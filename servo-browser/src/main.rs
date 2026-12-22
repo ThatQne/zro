@@ -353,7 +353,50 @@ fn destination(text: &str) -> Option<Url> {
 fn profile_dir() -> Option<std::path::PathBuf> {
     let dir = profile_path()?;
     std::fs::create_dir_all(&dir).ok()?;
+    wait_for_profile(&dir);
     Some(dir)
+}
+
+/// Site data is read at start and written at exit, after the window has
+/// gone. A browser opened again at once would read the cookies of the one
+/// still writing them, and later overwrite its sign-ins. An exiting instance
+/// holds `profile/lock` while it writes (`hold_profile_for_exit`); a starting
+/// one waits up to 5 seconds for that. A running instance holds nothing, so
+/// a second window opens at once, as before.
+fn wait_for_profile(dir: &std::path::Path) {
+    // Taken and released at once: only an exiting browser keeps it.
+    let _ = profile_lock(dir);
+}
+
+/// Holds `profile/lock` until the process ends; see `wait_for_profile`.
+/// Another browser still writing is waited for, up to 5 seconds.
+fn hold_profile_for_exit() {
+    static HELD: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    if let Some(file) = profile_path().and_then(|dir| profile_lock(&dir)) {
+        let _ = HELD.set(file);
+    }
+}
+
+/// `profile/lock`, locked, once no other browser holds it, or `None` after
+/// 5 seconds: a browser that never lets go must not stop this one.
+fn profile_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .ok()?;
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(20))
+            },
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn profile_path() -> Option<std::path::PathBuf> {
@@ -1162,6 +1205,13 @@ impl ApplicationHandler<Wake> for App {
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(mut b) = self.browser.take() {
+            // The window goes at once; the caches and site data below are
+            // written behind it, with the profile held against a browser
+            // started meanwhile.
+            b.window.set_visible(false);
+            if b.ext.persistent() {
+                hold_profile_for_exit();
+            }
             b.ext.flush();
             b.host.bgs.clear();
             b.tabs.clear();
