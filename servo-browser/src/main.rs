@@ -125,6 +125,49 @@ fn publish_screen_geometry(window: &Window) {
     });
 }
 
+/// Let presenting a frame return at once instead of waiting for the display's
+/// next refresh. ANGLE's default swap interval of 1 held this thread in
+/// `present` for most of a refresh after every frame, and this thread also
+/// answers Servo (navigation, zro's own pages, the UI's requests), so pages
+/// waited on it. The desktop compositor still shows whole frames in step with
+/// the display, so there is no tearing; `Browser::frame` keeps the frame rate
+/// at the display's.
+fn present_without_waiting() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let name: Vec<u16> = "libEGL.dll".encode_utf16().chain([0]).collect();
+        let module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        let (Some(current), Some(interval)) = (
+            GetProcAddress(module, c"eglGetCurrentDisplay".as_ptr().cast()),
+            GetProcAddress(module, c"eglSwapInterval".as_ptr().cast()),
+        ) else {
+            return;
+        };
+        let current: unsafe extern "system" fn() -> *mut std::ffi::c_void =
+            std::mem::transmute(current);
+        let interval: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> u32 =
+            std::mem::transmute(interval);
+        let display = current();
+        if !display.is_null() {
+            interval(display, 0);
+        }
+    }
+}
+
+/// How long one refresh of the window's display takes.
+fn refresh_interval(window: &Window) -> Duration {
+    let mhz = window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        .filter(|&mhz| mhz >= 24_000)
+        .unwrap_or(60_000);
+    Duration::from_nanos(1_000_000_000_000 / mhz as u64)
+}
+
 /// The window's monitor and its work area (without the taskbar).
 #[cfg(windows)]
 fn monitor_sizes(window: &Window) -> Option<(DeviceIntSize, DeviceIntSize)> {
@@ -319,6 +362,11 @@ struct Browser {
     test: Option<checks::Check>,
     ext: Rc<ext::Extensions>,
     host: ext_host::Host,
+    /// One refresh of the window's display, the shortest time between frames.
+    frame_interval: Duration,
+    last_frame: Instant,
+    /// A frame asked for before its slot came up, drawn when it does.
+    frame_due: Option<Instant>,
 }
 fn blank() -> Url {
     Url::parse("about:blank").unwrap()
@@ -492,7 +540,9 @@ impl Browser {
             el.create_window(
                 Window::default_attributes()
                     .with_title("zro  /  Servo preview")
-                    .with_visible(test.is_none())
+                    .with_visible(
+                        test.is_none() || std::env::var_os("ZRO_CAPTURE_VISIBLE").is_some(),
+                    )
                     .with_decorations(false)
                     .with_inner_size(LogicalSize::new(1260., 800.))
                     .with_min_inner_size(LogicalSize::new(690., 360.)),
@@ -508,6 +558,8 @@ impl Browser {
             .expect("OpenGL window"),
         );
         parent.make_current().unwrap();
+        present_without_waiting();
+        let frame_interval = refresh_interval(&window);
         let layout = toolbar::Layout::default();
         let surface = Rc::new(parent.offscreen_context(layout.size(&window)));
         let ui_surface = Rc::new(parent.offscreen_context(window.inner_size()));
@@ -621,6 +673,9 @@ impl Browser {
             window,
             pointer: DevicePoint::new(-1., -1.),
             mods: Default::default(),
+            frame_interval,
+            last_frame: Instant::now(),
+            frame_due: None,
             test,
             ext,
             host: ext_host::Host::new(),
@@ -880,6 +935,18 @@ impl Browser {
         self.ext_process();
     }
 
+    /// Draw now, or when the frame slot comes up if the last frame is less
+    /// than a display refresh old. Presenting does not wait for the display
+    /// (`present_without_waiting`), so this is what holds frames to its rate.
+    fn frame(&mut self) {
+        let slot = self.last_frame + self.frame_interval;
+        if Instant::now() >= slot {
+            self.frame_due = None;
+            self.draw();
+        } else {
+            self.frame_due = Some(slot);
+        }
+    }
     fn draw(&mut self) {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 || self.parent.make_current().is_err() {
@@ -969,6 +1036,7 @@ impl Browser {
             t.frame(&self.parent);
         }
         self.parent.present();
+        self.last_frame = Instant::now();
     }
     fn target(&self, ui: bool) -> WebView {
         if ui || self.tabs.is_empty() {
@@ -1046,10 +1114,14 @@ impl Browser {
         }
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::Moved(_) => publish_screen_geometry(&self.window),
+            WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::Moved(_) => {
+                publish_screen_geometry(&self.window);
+                self.frame_interval = refresh_interval(&self.window);
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 publish_screen_geometry(&self.window);
+                self.frame_interval = refresh_interval(&self.window);
                 let size = self.window.inner_size();
                 if size.width == 0 || size.height == 0 {
                     return;
@@ -1207,7 +1279,15 @@ impl ApplicationHandler<Wake> for App {
                 el.exit();
                 return;
             }
-            el.set_control_flow(match b.ext_tick() {
+            let mut wake = b.ext_tick();
+            if let Some(due) = b.frame_due {
+                if due <= Instant::now() {
+                    b.frame();
+                } else {
+                    wake = Some(wake.map_or(due, |t| t.min(due)));
+                }
+            }
+            el.set_control_flow(match wake {
                 Some(t) => ControlFlow::WaitUntil(t),
                 None => ControlFlow::Wait,
             });
@@ -1220,9 +1300,16 @@ impl ApplicationHandler<Wake> for App {
                     return;
                 }
                 b.test = Some(test);
-                b.draw();
+                // A hidden window gets no redraw requests, so the checks draw
+                // here; a visible capture draws only when Servo asks, or to
+                // save its screenshot.
+                let hidden = !b.window.is_visible().unwrap_or(false);
+                if hidden || b.test.as_ref().is_some_and(|t| t.wants_frame()) {
+                    b.frame();
+                }
+                let poll = Instant::now() + Duration::from_millis(40);
                 el.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(40),
+                    b.frame_due.map_or(poll, |due| due.min(poll)),
                 ));
             }
         }

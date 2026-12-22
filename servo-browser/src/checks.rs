@@ -140,6 +140,10 @@ impl Check {
     pub fn uses_profile(&self) -> bool {
         self.capture
     }
+    /// Whether the next frame is to be saved.
+    pub fn wants_frame(&self) -> bool {
+        self.save
+    }
     pub fn frame(&mut self, p: &WindowRenderingContext) {
         if !self.save {
             return;
