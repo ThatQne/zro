@@ -38,6 +38,17 @@ modules on sites with strict policies such as YouTube. Search for
   reads it directly. zro had never answered at all, so every page saw a 0x0
   screen; they now see the same values as Chrome. Load times, CPU and memory
   on YouTube, BBC and GitHub are unchanged (the waits came after load).
+- First paint while a parser-blocking script loads. Servo holds layout until
+  the `<body>` has parsed for 200 ms (`INITIAL_REFLOW_DELAY`), then lets it
+  run, but only the parser checked that deadline, between tokens. A parser
+  waiting for a script checked nothing, so the content above the script was
+  not drawn until it had loaded and run: YouTube's server-rendered page
+  waited about 85 ms for its main script. Blocking layout now also starts a
+  timer (`run_steps_after_a_timeout`) that lifts the hold at the deadline.
+  Render-blocking stylesheets still hold the first paint. Same build, with
+  and without the timer: YouTube's first contentful paint at 416-421 ms
+  instead of 485-525; with 100 or 50 ms instead of 200 it gained only about
+  25 ms more, so the deadline stays Servo's.
 - Module scripts parse on another thread. Servo parsed classic scripts off
   the script thread (`dom_script_asynch`) but every fetched module with
   `CompileModule` on it, one at a time. With that preference, a page's

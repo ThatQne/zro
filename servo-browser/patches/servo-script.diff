@@ -1573,7 +1573,7 @@ index e6fe4a9..b94ab00 100644
  
          self.window.send_to_embedder(EmbedderMsg::GetScreenMetrics(
 diff --git a/dom/window/window.rs b/dom/window/window.rs
-index 8627df2..9d28de1 100644
+index 8627df2..7340f00 100644
 --- a/dom/window/window.rs
 +++ b/dom/window/window.rs
 @@ -243,6 +243,24 @@ enum WindowState {
@@ -1634,6 +1634,28 @@ index 8627df2..9d28de1 100644
  
          self.handle_accessibility_actions(reflow_result.pending_accessibility_actions, cx);
  
+@@ -3041,6 +3075,21 @@ impl Window {
+ 
+         self.layout_blocker
+             .set(LayoutBlocker::Parsing(Instant::now()));
++
++        // zro: the parser checks this deadline only while it is tokenizing.
++        // When it waits for a parser-blocking script, nothing checked it, so
++        // the content parsed so far was not drawn until the script had loaded
++        // and run (YouTube's server-rendered skeleton waited about 85 ms for
++        // its main script). A timer lifts the block at the deadline either way.
++        self.upcast::<GlobalScope>().run_steps_after_a_timeout(
++            DOMString::from("zro-initial-reflow"),
++            INITIAL_REFLOW_DELAY.as_millis() as i64 + 1,
++            |cx, global| {
++                if let Some(window) = global.downcast::<Window>() {
++                    window.reflow_if_reflow_timer_expired(cx);
++                }
++            },
++        );
+     }
+ 
+     /// Inform the [`Window`] that layout is allowed either because `load` has happened
 diff --git a/event_loop/script_thread.rs b/event_loop/script_thread.rs
 index be62025..3e9509f 100644
 --- a/event_loop/script_thread.rs
