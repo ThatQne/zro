@@ -181,6 +181,15 @@ reported only the render backend's CPU side. On the new-tab page the
 interface renderer holds about 50 MB (24 MB of it pooled render targets) and
 the page renderer about 100 MB (50 MB of picture tiles).
 
+`max_shared_surface_size` is 1024 instead of WebRender's 2048: render tasks
+(clip masks, blurs, shadows, filters) are packed into shared surfaces of that
+size, each allocated whole (2048 pixels: 16 MiB colour, 4 MiB alpha), and
+tasks larger than it get their own. Both renderers' render targets on the
+local Wikipedia article: 19 MiB against 56 MiB; frame times and screenshots
+of border, shadow, blur, backdrop-filter and animation tests unchanged.
+`ZRO_SHARED_SURFACE` overrides it, `ZRO_TILE_SIZE=<w>x<h>` the picture cache
+tile size (see the main README for why tiles stay at 1024x512).
+
 ## servo-layout (`servo-layout.diff`)
 
 Display lists cover the viewport and a margin, not the whole page. Every

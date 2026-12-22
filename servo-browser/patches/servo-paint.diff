@@ -82,19 +82,37 @@ index d8c298c..da96df6 100644
              let scroll_trees_memory_usage = self
                  .painters
 diff --git a/painter.rs b/painter.rs
-index 4a4ba11..18644db 100644
+index 4a4ba11..22fd684 100644
 --- a/painter.rs
 +++ b/painter.rs
-@@ -261,6 +261,8 @@ impl Painter {
+@@ -261,6 +261,26 @@ impl Painter {
                  render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
                  scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
                  shared_font_namespace: Some(painter_id.into()),
 +                texture_cache_config: texture_cache_config(),
 +                cached_programs: Some(crate::shader_cache::shared()),
++                // zro: render tasks (clip masks, blurs, filters) share
++                // surfaces of this size, allocated whole even for a small
++                // mask. WebRender's 2048 means 16 MiB per colour and 4 MiB
++                // per alpha surface; 1024 cut the two renderers' targets
++                // from 56 to 19 MiB at the same frame times. Larger tasks get
++                // a surface of their own. ZRO_SHARED_SURFACE overrides it.
++                max_shared_surface_size: std::env::var("ZRO_SHARED_SURFACE")
++                    .ok()
++                    .and_then(|size| size.parse().ok())
++                    .unwrap_or(1024),
++                // Diagnosis: ZRO_TILE_SIZE=<w>x<h> sets the picture cache tile size.
++                picture_tile_size: std::env::var("ZRO_TILE_SIZE").ok().and_then(|size| {
++                    let (width, height) = size.split_once('x')?;
++                    Some(webrender_api::units::DeviceIntSize::new(
++                        width.parse().ok()?,
++                        height.parse().ok()?,
++                    ))
++                }),
                  ..Default::default()
              },
              None,
-@@ -841,8 +843,15 @@ impl Painter {
+@@ -841,8 +861,15 @@ impl Painter {
      }
  
      pub(crate) fn report_memory(&self) -> MemoryReport {
@@ -112,7 +130,7 @@ index 4a4ba11..18644db 100644
      }
  
      pub(crate) fn change_running_animations_state(
-@@ -1719,3 +1728,22 @@ impl SceneBuilderHooks for BoostWebRenderThread {
+@@ -1719,3 +1746,22 @@ impl SceneBuilderHooks for BoostWebRenderThread {
  
      fn deregister(&self) {}
  }
