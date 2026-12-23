@@ -524,6 +524,9 @@ fn web_preferences(profile: Option<&std::path::Path>) -> servo::Preferences {
         dom_composition_event_enabled: true,
         dom_exec_command_enabled: true,
         dom_visual_viewport_enabled: true,
+        // Web Animations: `Element.animate()`, `getAnimations()` (zro patches:
+        // servo-script dom/animations, stylo script-driven animations).
+        dom_web_animations_enabled: true,
         dom_offscreen_canvas_enabled: true,
         dom_permissions_enabled: true,
         dom_storage_manager_api_enabled: true,
@@ -1352,6 +1355,14 @@ fn main() {
     // servo-config has no setting for. Layout draws them (zro patch, see
     // servo-layout `display_list/mask.rs`); icon sets use them for glyphs.
     stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+    // `text-overflow` (ellipsis on clipped lines): also parsed only with its
+    // pref. Layout truncates lines for it (zro patch, servo-layout
+    // `flow/inline/line.rs`, `apply_text_overflow`).
+    stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
+    // `counter-reset` / `counter-increment` / `counter-set`: parsed only with
+    // their pref. Layout works out the values (zro patch, servo-layout
+    // `counters.rs`).
+    stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
     let el = EventLoop::with_user_event().build().unwrap();
     let mut app = App {
         browser: None,

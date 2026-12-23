@@ -12,11 +12,1659 @@ index 4ea867c..46b4033 100644
  [dependencies.servo-background-hang-monitor-api]
  version = "=0.9.0"
  
+diff --git a/dom/animations/animation.rs b/dom/animations/animation.rs
+index 7493d51..3a77451 100644
+--- a/dom/animations/animation.rs
++++ b/dom/animations/animation.rs
+@@ -2,32 +2,248 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++//! zro: <https://drafts.csswg.org/web-animations-1/#the-animation-interface>
++//!
++//! The timing model lives here: start time, hold time, playback rate, play
++//! state, the finished and ready promises and the effect's phases,
++//! iterations, direction and easing. Style does the rest: each animation
++//! with a target has a style animation (see `style::animation::Animation::
++//! script_driven`) that applies the keyframes at the progress worked out
++//! here, kept at `Paused(progress)`. The document's [`AnimationManager`]
++//! ticks running animations once a frame.
++//!
++//! Simplifications: play and pause take effect at once, except that a play
++//! waits for the next frame to fix its start time (the timeline may be
++//! stale when nothing animates), as the spec's pending play task does.
++//! Playback rate changes apply at once. Events are plain `Event`s rather
++//! than `AnimationPlaybackEvent`s. Pseudo-element targets are not animated.
++//!
++//! [`AnimationManager`]: crate::dom::document::animation_manager::AnimationManager
++
++use std::cell::Cell;
++use std::sync::atomic::{AtomicU64, Ordering};
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::rust::HandleObject;
++use script_bindings::cell::DomRefCell;
++use script_bindings::codegen::GenericBindings::AnimationBinding::{
++    AnimationPlayState, AnimationReplaceState,
++};
++use script_bindings::codegen::GenericBindings::AnimationEffectBinding::{
++    FillMode, PlaybackDirection,
++};
++use script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+ use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
++use script_bindings::codegen::GenericBindings::AnimationTimelineBinding::AnimationTimelineMethods;
++use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
++use script_bindings::codegen::GenericBindings::SVGElementBinding::SVGElementMethods;
++use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
++use script_bindings::error::{Error, ErrorResult};
+ use script_bindings::inheritance::Castable;
++use script_bindings::num::Finite;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::root::DomRoot;
++use script_bindings::str::DOMString;
++use style::animation::{AnimationSetKey, AnimationState, ScriptAnimationRequest};
++use style::properties::PropertyId;
++use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
++use style::values::generics::easing::BeforeFlag;
++use stylo_atoms::Atom;
++use style_traits::ToCss;
+ 
+-use crate::dom::animationeffect::AnimationEffect;
++use crate::dom::animationeffect::{AnimationEffect, EffectTimingValues};
+ use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::MutNullableDom;
++use crate::dom::element::Element;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::html::htmlelement::HTMLElement;
++use crate::dom::keyframeeffect::KeyframeEffect;
++use crate::dom::node::{Node, NodeDamage, NodeTraits};
++use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::svg::svgelement::SVGElement;
+ use crate::dom::types::AnimationTimeline;
+ use crate::dom::window::Window;
++use crate::dom::NodeFlags;
++
++/// Each animation's style animation gets a name of its own.
++static NEXT_ANIMATION: AtomicU64 = AtomicU64::new(1);
+ 
+-/// <https://drafts.csswg.org/web-animations-1/#animation>
+ #[dom_struct]
+ pub(crate) struct Animation {
+     event_target: EventTarget,
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#timeline>
+     timeline: MutNullableDom<AnimationTimeline>,
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#animation-associated-effect>
+     associated_effect: MutNullableDom<AnimationEffect>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-id>
++    id: DomRefCell<DOMString>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#animation-start-time>, in
++    /// milliseconds of the timeline.
++    start_time: Cell<Option<f64>>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#animation-hold-time>
++    hold_time: Cell<Option<f64>>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#previous-current-time>
++    previous_current_time: Cell<Option<f64>>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#playback-rate>
++    playback_rate: Cell<f64>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#pending-play-task>: the
++    /// start time is set at the next frame.
++    pending_play: Cell<bool>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#animation-replace-state>
++    replace_state: Cell<AnimationReplaceState>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#current-ready-promise>
++    ready_promise: DomRefCell<Option<TracedPromise>>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#current-finished-promise>
++    finished_promise: DomRefCell<Option<TracedPromise>>,
++
++    /// Whether the current finished promise is resolved.
++    finished_resolved: Cell<bool>,
++
++    /// The name of the style animation.
++    #[no_trace]
++    style_name: Atom,
++
++    /// The element whose style has this animation.
++    applied_to: MutNullableDom<Element>,
++
++    /// Whether the style animation was playing at the last update.
++    style_ticking: Cell<bool>,
++
++    /// Whether the effect applied at the last update.
++    style_in_effect: Cell<bool>,
++
++    /// Whether the document's animation manager ticks this animation.
++    registered: Cell<bool>,
++}
++
++/// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases>
++#[derive(Clone, Copy, PartialEq)]
++enum Phase {
++    Before,
++    Active,
++    After,
++}
++
++/// Where the effect is at a given local time.
++struct EffectState {
++    /// <https://drafts.csswg.org/web-animations-1/#current>
++    current: bool,
++    /// <https://drafts.csswg.org/web-animations-1/#transformed-progress>,
++    /// if the effect is in effect.
++    progress: Option<f64>,
++}
++
++/// <https://drafts.csswg.org/web-animations-1/#calculating-the-transformed-progress>
++fn effect_state(timing: &EffectTimingValues, local_time: Option<f64>, rate: f64) -> EffectState {
++    let Some(local_time) = local_time else {
++        return EffectState {
++            current: false,
++            progress: None,
++        };
++    };
++    let active_duration = timing.active_duration();
++    let end_time = timing.end_time();
++    let before_active = timing.delay.min(end_time).max(0.0);
++    let active_after = (timing.delay + active_duration).min(end_time).max(0.0);
++    let backwards = rate < 0.0;
++    let phase = if local_time < before_active || (backwards && local_time == before_active) {
++        Phase::Before
++    } else if local_time > active_after || (!backwards && local_time == active_after) {
++        Phase::After
++    } else {
++        Phase::Active
++    };
++    let current = match phase {
++        Phase::Before => !backwards,
++        Phase::Active => true,
++        Phase::After => backwards,
++    };
++
++    let fills_backwards = matches!(timing.fill, FillMode::Backwards | FillMode::Both);
++    let fills_forwards = matches!(timing.fill, FillMode::Forwards | FillMode::Both);
++    let active_time = match phase {
++        Phase::Before => fills_backwards.then(|| (local_time - timing.delay).max(0.0)),
++        Phase::Active => Some(local_time - timing.delay),
++        Phase::After => fills_forwards.then(|| {
++            (local_time - timing.delay)
++                .min(active_duration)
++                .max(0.0)
++        }),
++    };
++    let Some(active_time) = active_time else {
++        return EffectState {
++            current,
++            progress: None,
++        };
++    };
++
++    let overall_progress = if timing.duration == 0.0 {
++        if phase == Phase::Before {
++            timing.iteration_start
++        } else {
++            timing.iteration_start + timing.iterations
++        }
++    } else {
++        active_time / timing.duration + timing.iteration_start
++    };
++    let mut simple_progress = if overall_progress.is_infinite() {
++        timing.iteration_start % 1.0
++    } else {
++        overall_progress % 1.0
++    };
++    if simple_progress == 0.0 &&
++        phase != Phase::Before &&
++        active_time == active_duration &&
++        timing.iterations != 0.0
++    {
++        simple_progress = 1.0;
++    }
++    let current_iteration = if phase == Phase::After && timing.iterations.is_infinite() {
++        f64::INFINITY
++    } else if simple_progress == 1.0 {
++        overall_progress.floor() - 1.0
++    } else {
++        overall_progress.floor()
++    };
++    let even = current_iteration.is_infinite() || current_iteration % 2.0 == 0.0;
++    let forwards = match timing.direction {
++        PlaybackDirection::Normal => true,
++        PlaybackDirection::Reverse => false,
++        PlaybackDirection::Alternate => even,
++        PlaybackDirection::Alternate_reverse => current_iteration.is_infinite() || !even,
++    };
++    let directed_progress = if forwards {
++        simple_progress
++    } else {
++        1.0 - simple_progress
++    };
++    let before_flag = if (phase == Phase::Before && forwards) || (phase == Phase::After && !forwards)
++    {
++        BeforeFlag::Set
++    } else {
++        BeforeFlag::Unset
++    };
++    let epsilon = 1.0 / (200.0 * (timing.duration / 1000.0).max(0.001));
++    EffectState {
++        current,
++        progress: Some(
++            timing
++                .easing
++                .calculate_output(directed_progress, before_flag, epsilon),
++        ),
++    }
+ }
+ 
+ impl Animation {
+@@ -36,6 +252,24 @@ impl Animation {
+             event_target: EventTarget::new_inherited(),
+             timeline: Default::default(),
+             associated_effect: Default::default(),
++            id: DomRefCell::new(DOMString::new()),
++            start_time: Cell::new(None),
++            hold_time: Cell::new(None),
++            previous_current_time: Cell::new(None),
++            playback_rate: Cell::new(1.0),
++            pending_play: Cell::new(false),
++            replace_state: Cell::new(AnimationReplaceState::Active),
++            ready_promise: Default::default(),
++            finished_promise: Default::default(),
++            finished_resolved: Cell::new(false),
++            style_name: Atom::from(format!(
++                "\u{1}zro-animation-{}",
++                NEXT_ANIMATION.fetch_add(1, Ordering::Relaxed)
++            )),
++            applied_to: Default::default(),
++            style_ticking: Cell::new(false),
++            style_in_effect: Cell::new(false),
++            registered: Cell::new(false),
+         }
+     }
+ 
+@@ -44,28 +278,524 @@ impl Animation {
+         global: &GlobalScope,
+         proto: Option<HandleObject>,
+     ) -> DomRoot<Self> {
+-        reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited()), global, proto)
++        let animation =
++            reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited()), global, proto);
++        // The ready promise starts resolved; the finished promise pending.
++        let ready = Promise::new(cx, global);
++        ready.resolve_native(cx, &*animation);
++        *animation.ready_promise.borrow_mut() = Some(ready.to_traced());
++        *animation.finished_promise.borrow_mut() = Some(Promise::new(cx, global).to_traced());
++        animation
+     }
+ 
+     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
+         Self::new_with_proto(cx, global, None)
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-timeline-of-an-animation>
+     fn set_the_timeline(&self, timeline: Option<&AnimationTimeline>) {
+-        // FIXME: Implement this fully
+         self.timeline.set(timeline);
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-associated-effect-of-an-animation>
+     fn set_the_associated_effect(&self, effect: Option<&AnimationEffect>) {
+-        // FIXME: Implement this fully
+         self.associated_effect.set(effect);
+     }
++
++    pub(crate) fn set_id(&self, id: DOMString) {
++        *self.id.borrow_mut() = id;
++    }
++
++    fn window(&self) -> DomRoot<Window> {
++        DomRoot::from_ref(self.global().as_window())
++    }
++
++    fn keyframe_effect(&self) -> Option<DomRoot<KeyframeEffect>> {
++        self.associated_effect
++            .get()
++            .and_then(|effect| DomRoot::downcast::<KeyframeEffect>(effect))
++    }
++
++    /// The effect's target element.
++    pub(crate) fn target(&self) -> Option<DomRoot<Element>> {
++        self.keyframe_effect().and_then(|effect| effect.target())
++    }
++
++    fn timeline_time(&self) -> Option<f64> {
++        self.timeline
++            .get()
++            .and_then(|timeline| timeline.GetCurrentTime())
++            .map(|time| *time)
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#animation-current-time>
++    fn current_time(&self) -> Option<f64> {
++        if let Some(hold_time) = self.hold_time.get() {
++            return Some(hold_time);
++        }
++        self.unheld_current_time()
++    }
++
++    /// The current time from the start time, ignoring the hold time.
++    fn unheld_current_time(&self) -> Option<f64> {
++        let (Some(timeline_time), Some(start_time)) = (self.timeline_time(), self.start_time.get())
++        else {
++            return None;
++        };
++        Some((timeline_time - start_time) * self.playback_rate.get())
++    }
++
++    fn timing(&self) -> Option<EffectTimingValues> {
++        self.associated_effect.get().map(|effect| effect.timing())
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#associated-effect-end>
++    fn effect_end(&self) -> f64 {
++        self.timing().map_or(0.0, |timing| timing.end_time())
++    }
++
++    fn effect_state(&self) -> EffectState {
++        match self.timing() {
++            Some(timing) => effect_state(&timing, self.current_time(), self.playback_rate.get()),
++            None => EffectState {
++                current: false,
++                progress: None,
++            },
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#play-state>
++    fn play_state(&self) -> AnimationPlayState {
++        let current_time = self.current_time();
++        if current_time.is_none() && !self.pending_play.get() {
++            return AnimationPlayState::Idle;
++        }
++        if self.start_time.get().is_none() && !self.pending_play.get() {
++            return AnimationPlayState::Paused;
++        }
++        let rate = self.playback_rate.get();
++        if let Some(current_time) = current_time {
++            if (rate > 0.0 && current_time >= self.effect_end()) ||
++                (rate < 0.0 && current_time <= 0.0)
++            {
++                return AnimationPlayState::Finished;
++            }
++        }
++        AnimationPlayState::Running
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#relevant-animations>
++    pub(crate) fn is_relevant(&self) -> bool {
++        if self.play_state() == AnimationPlayState::Idle ||
++            self.replace_state.get() == AnimationReplaceState::Removed
++        {
++            return false;
++        }
++        let state = self.effect_state();
++        state.current || state.progress.is_some()
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#replaceable-animation>
++    pub(crate) fn is_replaceable(&self) -> bool {
++        self.replace_state.get() == AnimationReplaceState::Active &&
++            self.play_state() == AnimationPlayState::Finished &&
++            self.effect_state().progress.is_some()
++    }
++
++    pub(crate) fn properties(&self) -> Vec<PropertyId> {
++        self.keyframe_effect()
++            .map(|effect| effect.properties())
++            .unwrap_or_default()
++    }
++
++    pub(crate) fn is_registered(&self) -> bool {
++        self.registered.get()
++    }
++
++    pub(crate) fn set_registered(&self, registered: bool) {
++        self.registered.set(registered);
++    }
++
++    fn register(&self) {
++        if self.registered.get() {
++            return;
++        }
++        self.registered.set(true);
++        self.window()
++            .Document()
++            .animation_manager()
++            .register_web_animation(self);
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#silently-set-the-current-time>
++    fn silently_set_current_time(&self, seek_time: f64) {
++        let timeline_time = self.timeline_time();
++        if self.hold_time.get().is_some() ||
++            self.start_time.get().is_none() ||
++            timeline_time.is_none() ||
++            self.playback_rate.get() == 0.0
++        {
++            self.hold_time.set(Some(seek_time));
++        } else if let Some(timeline_time) = timeline_time {
++            self.start_time
++                .set(Some(timeline_time - seek_time / self.playback_rate.get()));
++        }
++        if timeline_time.is_none() {
++            self.start_time.set(None);
++        }
++        self.previous_current_time.set(None);
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#update-an-animations-finished-state>.
++    /// Resolves the finished promise when the animation finishes, and makes a
++    /// new one when it leaves the finished state.
++    fn update_finished_state(&self, cx: &mut JSContext, did_seek: bool) {
++        let unconstrained_current_time = if did_seek {
++            self.current_time()
++        } else {
++            self.unheld_current_time()
++        };
++        let rate = self.playback_rate.get();
++        let end = self.effect_end();
++        if let (Some(unconstrained), Some(_)) = (unconstrained_current_time, self.start_time.get()) {
++            if !self.pending_play.get() {
++                if rate > 0.0 && unconstrained >= end {
++                    self.hold_time.set(Some(if did_seek {
++                        unconstrained
++                    } else {
++                        self.previous_current_time
++                            .get()
++                            .map_or(end, |previous| previous.max(end))
++                    }));
++                } else if rate < 0.0 && unconstrained <= 0.0 {
++                    self.hold_time.set(Some(if did_seek {
++                        unconstrained
++                    } else {
++                        self.previous_current_time
++                            .get()
++                            .map_or(0.0, |previous| previous.min(0.0))
++                    }));
++                } else if rate != 0.0 && self.timeline_time().is_some() {
++                    if let (true, Some(hold_time), Some(timeline_time)) =
++                        (did_seek, self.hold_time.get(), self.timeline_time())
++                    {
++                        self.start_time.set(Some(timeline_time - hold_time / rate));
++                    }
++                    self.hold_time.set(None);
++                }
++            }
++        }
++        self.previous_current_time.set(self.current_time());
++
++        let finished = self.play_state() == AnimationPlayState::Finished;
++        if finished && !self.finished_resolved.get() {
++            // The finish notification steps.
++            self.finished_resolved.set(true);
++            if let Some(promise) = self.finished_promise.borrow().as_ref() {
++                promise.resolve_native(cx, self);
++            }
++            self.queue_event("finish");
++        } else if !finished && self.finished_resolved.get() {
++            self.finished_resolved.set(false);
++            *self.finished_promise.borrow_mut() =
++                Some(Promise::new(cx, &self.global()).to_traced());
++        }
++    }
++
++    fn queue_event(&self, name: &'static str) {
++        let window = self.window();
++        window
++            .Document()
++            .animation_manager()
++            .queue_web_animation_event(&window, self, name);
++    }
++
++    fn resolve_ready_promise(&self, cx: &mut JSContext) {
++        if let Some(promise) = self.ready_promise.borrow().as_ref() {
++            if promise.is_pending() {
++                promise.resolve_native(cx, self);
++            }
++        }
++    }
++
++    /// Reject the current ready promise, if pending, and replace it with a
++    /// resolved one.
++    fn reset_ready_promise(&self, cx: &mut JSContext) {
++        let pending = self
++            .ready_promise
++            .borrow()
++            .as_ref()
++            .is_some_and(|promise| promise.is_pending());
++        if !pending {
++            return;
++        }
++        if let Some(promise) = self.ready_promise.borrow().as_ref() {
++            promise.reject_error(cx, Error::Abort(None));
++            promise.set_promise_is_handled(cx);
++        }
++        let ready = Promise::new(cx, &self.global());
++        ready.resolve_native(cx, self);
++        *self.ready_promise.borrow_mut() = Some(ready.to_traced());
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#play-an-animation>
++    pub(crate) fn play(&self, cx: &mut JSContext, auto_rewind: bool) -> ErrorResult {
++        let rate = self.playback_rate.get();
++        let end = self.effect_end();
++        let current_time = self.current_time();
++        let mut seek_time = None;
++        if auto_rewind {
++            if rate >= 0.0 &&
++                current_time.is_none_or(|current_time| current_time < 0.0 || current_time >= end)
++            {
++                seek_time = Some(0.0);
++            } else if rate < 0.0 &&
++                current_time.is_none_or(|current_time| current_time <= 0.0 || current_time > end)
++            {
++                if end.is_infinite() {
++                    return Err(Error::InvalidState(None));
++                }
++                seek_time = Some(end);
++            }
++        }
++        if seek_time.is_none() && self.start_time.get().is_none() && current_time.is_none() {
++            seek_time = Some(0.0);
++        }
++        let had_pending_play = self.pending_play.get();
++        if let Some(seek_time) = seek_time {
++            self.hold_time.set(Some(seek_time));
++        }
++        if self.hold_time.get().is_some() {
++            self.start_time.set(None);
++        }
++        if self.hold_time.get().is_none() && seek_time.is_none() && !had_pending_play {
++            // Already playing.
++            return Ok(());
++        }
++        if !had_pending_play {
++            let pending = self
++                .ready_promise
++                .borrow()
++                .as_ref()
++                .is_some_and(|promise| promise.is_pending());
++            if !pending {
++                *self.ready_promise.borrow_mut() =
++                    Some(Promise::new(cx, &self.global()).to_traced());
++            }
++        }
++        self.pending_play.set(true);
++        self.update_finished_state(cx, false);
++        self.register();
++        self.update_style(cx, true);
++        Ok(())
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#pause-an-animation>, with
++    /// the pause task run at once.
++    fn pause(&self, cx: &mut JSContext) -> ErrorResult {
++        if self.play_state() == AnimationPlayState::Paused {
++            return Ok(());
++        }
++        let rate = self.playback_rate.get();
++        let mut seek_time = None;
++        if self.current_time().is_none() {
++            if rate >= 0.0 {
++                seek_time = Some(0.0);
++            } else {
++                let end = self.effect_end();
++                if end.is_infinite() {
++                    return Err(Error::InvalidState(None));
++                }
++                seek_time = Some(end);
++            }
++        }
++        if let Some(seek_time) = seek_time {
++            self.hold_time.set(Some(seek_time));
++        }
++        if self.hold_time.get().is_none() {
++            self.hold_time.set(self.current_time());
++        }
++        self.start_time.set(None);
++        self.pending_play.set(false);
++        self.resolve_ready_promise(cx);
++        self.update_finished_state(cx, false);
++        self.register();
++        self.update_style(cx, true);
++        Ok(())
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#set-the-current-time>
++    fn set_current_time(&self, cx: &mut JSContext, seek_time: f64) {
++        self.silently_set_current_time(seek_time);
++        self.update_finished_state(cx, true);
++        if self.play_state() != AnimationPlayState::Idle {
++            self.register();
++        }
++        self.update_style(cx, true);
++    }
++
++    /// Run once a frame by the document's animation manager, after the
++    /// timeline is updated: start pending animations, finish ended ones and
++    /// pass the new progress to style. Returns whether the animation is
++    /// still relevant.
++    pub(crate) fn tick(&self, cx: &mut JSContext) -> bool {
++        if self.pending_play.get() {
++            if let Some(ready_time) = self.timeline_time() {
++                let rate = self.playback_rate.get();
++                match self.hold_time.get() {
++                    Some(hold_time) if rate != 0.0 => {
++                        self.start_time.set(Some(ready_time - hold_time / rate));
++                        self.hold_time.set(None);
++                    },
++                    Some(_) => self.start_time.set(Some(ready_time)),
++                    None => {},
++                }
++                self.pending_play.set(false);
++                self.resolve_ready_promise(cx);
++            }
++        }
++        self.update_finished_state(cx, false);
++        let relevant = self.is_relevant();
++        if relevant {
++            self.update_style(cx, false);
++        } else {
++            self.remove_style(cx);
++        }
++        relevant
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#remove-replaced-animations>
++    pub(crate) fn remove_replaced(&self, cx: &mut JSContext) {
++        self.replace_state.set(AnimationReplaceState::Removed);
++        self.remove_style(cx);
++        self.queue_event("remove");
++    }
++
++    /// Pass the current progress to the style animation, creating it if
++    /// need be. `force_restyle` restyles the target even when the playing
++    /// state did not change (the animation manager restyles animating
++    /// elements every frame).
++    fn update_style(&self, cx: &mut JSContext, force_restyle: bool) {
++        let target = self.target();
++        if let Some(previous) = self.applied_to.get() {
++            if target.as_ref() != Some(&previous) {
++                self.remove_style(cx);
++            }
++        }
++        let Some(target) = target else {
++            return;
++        };
++        if self.play_state() == AnimationPlayState::Idle ||
++            self.replace_state.get() == AnimationReplaceState::Removed
++        {
++            self.remove_style(cx);
++            return;
++        }
++        let node = target.upcast::<Node>();
++        if !node.is_connected() {
++            return;
++        }
++        let state = self.effect_state();
++        let in_effect = state.progress.is_some();
++        let (style_state, fill_mode) = match state.progress {
++            Some(progress) => (AnimationState::Paused(progress), AnimationFillMode::Both),
++            None => (AnimationState::Paused(-1.0), AnimationFillMode::None),
++        };
++        let ticking = self.play_state() == AnimationPlayState::Running;
++
++        let document = node.owner_document();
++        let sets = document.animation_manager().sets();
++        let key = AnimationSetKey::new_for_non_pseudo(node.to_opaque());
++        let found = {
++            let mut sets = sets.sets.write();
++            match sets.get_mut(&key) {
++                Some(set) => {
++                    if let Some(animation) = set
++                        .animations
++                        .iter_mut()
++                        .find(|animation| animation.name == self.style_name)
++                    {
++                        animation.state = style_state.clone();
++                        animation.fill_mode = fill_mode;
++                        animation.script_ticking = ticking;
++                        true
++                    } else if let Some(request) = set
++                        .pending_script
++                        .iter_mut()
++                        .find(|request| request.name == self.style_name)
++                    {
++                        request.state = style_state.clone();
++                        request.fill_mode = fill_mode;
++                        request.ticking = ticking;
++                        true
++                    } else {
++                        false
++                    }
++                },
++                None => false,
++            }
++        };
++
++        let mut restyle = force_restyle ||
++            ticking != self.style_ticking.get() ||
++            in_effect != self.style_in_effect.get();
++        if !found {
++            // Style has not heard of this animation, or dropped it (when
++            // the element stopped being rendered): ask for it.
++            if !node.is_being_rendered(None) {
++                return;
++            }
++            let Some(effect) = self.keyframe_effect() else {
++                return;
++            };
++            let keyframes = effect.style_keyframes(&document);
++            let duration = self.timing().map_or(0.0, |timing| timing.duration) / 1000.0;
++            sets.sets
++                .write()
++                .entry(key)
++                .or_default()
++                .pending_script
++                .push(ScriptAnimationRequest {
++                    name: self.style_name.clone(),
++                    keyframes,
++                    duration,
++                    state: style_state,
++                    fill_mode,
++                    ticking,
++                });
++            node.set_flag(NodeFlags::HAS_EVER_ANIMATED, true);
++            restyle = true;
++        }
++        self.applied_to.set(Some(&target));
++        self.style_ticking.set(ticking);
++        self.style_in_effect.set(in_effect);
++        if restyle {
++            node.dirty(cx.no_gc(), NodeDamage::Style);
++        }
++    }
++
++    /// Remove the style animation, if any.
++    fn remove_style(&self, cx: &mut JSContext) {
++        let Some(target) = self.applied_to.get() else {
++            return;
++        };
++        self.applied_to.set(None);
++        self.style_ticking.set(false);
++        self.style_in_effect.set(false);
++        let node = target.upcast::<Node>();
++        let document = node.owner_document();
++        let sets = document.animation_manager().sets();
++        let key = AnimationSetKey::new_for_non_pseudo(node.to_opaque());
++        if let Some(set) = sets.sets.write().get_mut(&key) {
++            set.animations
++                .retain(|animation| animation.name != self.style_name);
++            set.pending_script
++                .retain(|request| request.name != self.style_name);
++            set.dirty = true;
++        }
++        node.dirty(cx.no_gc(), NodeDamage::Style);
++    }
+ }
+ 
+ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation>
+     fn Constructor(
+         cx: &mut JSContext,
+         window: &Window,
+@@ -73,12 +803,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         effect: Option<&AnimationEffect>,
+         timeline: Option<Option<&AnimationTimeline>>,
+     ) -> DomRoot<Self> {
+-        // Step 1. Let animation be a new Animation object.
+         let animation = Animation::new(cx, window.upcast());
+ 
+-        // Step 2. Run the procedure to set the timeline of an animation on animation passing timeline
+-        // as the new timeline; or, if the timeline argument is missing, passing the default document
+-        // timeline of the Document associated with the Window that is the current global object.
+         if let Some(timeline) = timeline.flatten() {
+             animation.set_the_timeline(Some(timeline));
+         } else {
+@@ -87,34 +813,246 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             animation.set_the_timeline(Some(timeline.upcast()));
+         }
+ 
+-        // Step 3. Run the procedure to set the associated effect of an animation on animation passing
+-        // source as the new effect.
+         animation.set_the_associated_effect(effect);
+ 
+         animation
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-effect>
++    fn Id(&self) -> DOMString {
++        self.id.borrow().clone()
++    }
++
++    fn SetId(&self, id: DOMString) {
++        *self.id.borrow_mut() = id;
++    }
++
+     fn GetEffect(&self) -> Option<DomRoot<AnimationEffect>> {
+         self.associated_effect.get()
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-effect>
+-    fn SetEffect(&self, effect: Option<&AnimationEffect>) {
+-        // > Setting this attribute updates the object’s associated effect using
+-        // > the procedure to set the associated effect of an animation.
++    fn SetEffect(&self, cx: &mut JSContext, effect: Option<&AnimationEffect>) {
+         self.set_the_associated_effect(effect);
++        self.update_finished_state(cx, false);
++        self.update_style(cx, true);
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation-effect-timeline-timeline>
+     fn GetTimeline(&self) -> Option<DomRoot<AnimationTimeline>> {
+         self.timeline.get()
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation-effect-timeline-timeline>
+-    fn SetTimeline(&self, timeline: Option<&AnimationTimeline>) {
+-        // > Setting this attribute updates the object’s timeline using the procedure
+-        // > to set the timeline of an animation.
++    fn SetTimeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
++        let previous_current_time = self.current_time();
+         self.set_the_timeline(timeline);
++        if self.start_time.get().is_some() {
++            self.hold_time.set(None);
++        }
++        if let Some(previous_current_time) = previous_current_time {
++            self.silently_set_current_time(previous_current_time);
++        }
++        self.update_finished_state(cx, false);
++        self.update_style(cx, true);
++    }
++
++    fn GetStartTime(&self) -> Option<Finite<f64>> {
++        self.start_time.get().and_then(Finite::new)
++    }
++
++    fn SetStartTime(&self, cx: &mut JSContext, start_time: Option<Finite<f64>>) {
++        let start_time = start_time.map(|time| *time);
++        if self.timeline_time().is_none() && start_time.is_some() {
++            self.hold_time.set(None);
++        }
++        let previous_current_time = self.current_time();
++        self.start_time.set(start_time);
++        if start_time.is_some() {
++            if self.playback_rate.get() != 0.0 {
++                self.hold_time.set(None);
++            }
++        } else {
++            self.hold_time.set(previous_current_time);
++        }
++        if self.pending_play.get() {
++            self.pending_play.set(false);
++            self.resolve_ready_promise(cx);
++        }
++        self.update_finished_state(cx, true);
++        if self.play_state() != AnimationPlayState::Idle {
++            self.register();
++        }
++        self.update_style(cx, true);
++    }
++
++    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
++        self.current_time().and_then(Finite::new)
++    }
++
++    fn SetCurrentTime(&self, cx: &mut JSContext, current_time: Option<Finite<f64>>) -> ErrorResult {
++        match current_time {
++            Some(current_time) => {
++                self.set_current_time(cx, *current_time);
++                Ok(())
++            },
++            None if self.current_time().is_some() => Err(Error::Type(
++                c"The current time cannot be set to null".to_owned(),
++            )),
++            None => Ok(()),
++        }
++    }
++
++    fn PlaybackRate(&self) -> Finite<f64> {
++        Finite::wrap(self.playback_rate.get())
++    }
++
++    fn SetPlaybackRate(&self, cx: &mut JSContext, rate: Finite<f64>) {
++        let previous_current_time = self.current_time();
++        self.playback_rate.set(*rate);
++        if let Some(previous_current_time) = previous_current_time {
++            self.set_current_time(cx, previous_current_time);
++        }
++    }
++
++    fn UpdatePlaybackRate(&self, cx: &mut JSContext, rate: Finite<f64>) {
++        self.SetPlaybackRate(cx, rate);
++    }
++
++    fn PlayState(&self) -> AnimationPlayState {
++        self.play_state()
++    }
++
++    fn ReplaceState(&self) -> AnimationReplaceState {
++        self.replace_state.get()
++    }
++
++    fn Pending(&self) -> bool {
++        self.pending_play.get()
++    }
++
++    fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
++        if self.ready_promise.borrow().is_none() {
++            let ready = Promise::new(cx, &self.global());
++            ready.resolve_native(cx, self);
++            *self.ready_promise.borrow_mut() = Some(ready.to_traced());
++        }
++        self.ready_promise.borrow().as_ref().unwrap().root(cx)
++    }
++
++    fn Finished(&self, cx: &mut JSContext) -> RootedPromise {
++        if self.finished_promise.borrow().is_none() {
++            *self.finished_promise.borrow_mut() =
++                Some(Promise::new(cx, &self.global()).to_traced());
++        }
++        self.finished_promise.borrow().as_ref().unwrap().root(cx)
++    }
++
++    event_handler!(finish, GetOnfinish, SetOnfinish);
++    event_handler!(cancel, GetOncancel, SetOncancel);
++    event_handler!(remove, GetOnremove, SetOnremove);
++
++    /// <https://drafts.csswg.org/web-animations-1/#cancel-an-animation>
++    fn Cancel(&self, cx: &mut JSContext) {
++        if self.play_state() != AnimationPlayState::Idle {
++            self.pending_play.set(false);
++            self.reset_ready_promise(cx);
++            if !self.finished_resolved.get() {
++                if let Some(promise) = self.finished_promise.borrow().as_ref() {
++                    promise.reject_error(cx, Error::Abort(None));
++                    promise.set_promise_is_handled(cx);
++                }
++            }
++            self.finished_resolved.set(false);
++            *self.finished_promise.borrow_mut() =
++                Some(Promise::new(cx, &self.global()).to_traced());
++            self.queue_event("cancel");
++        }
++        self.hold_time.set(None);
++        self.start_time.set(None);
++        self.previous_current_time.set(None);
++        self.remove_style(cx);
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#finish-an-animation>
++    fn Finish(&self, cx: &mut JSContext) -> ErrorResult {
++        let rate = self.playback_rate.get();
++        let end = self.effect_end();
++        if rate == 0.0 || (rate > 0.0 && end.is_infinite()) {
++            return Err(Error::InvalidState(None));
++        }
++        let limit = if rate > 0.0 { end } else { 0.0 };
++        self.silently_set_current_time(limit);
++        if self.start_time.get().is_none() {
++            if let Some(timeline_time) = self.timeline_time() {
++                self.start_time.set(Some(timeline_time - limit / rate));
++            }
++        }
++        if self.pending_play.get() && self.start_time.get().is_some() {
++            self.pending_play.set(false);
++            self.resolve_ready_promise(cx);
++        }
++        self.update_finished_state(cx, true);
++        self.register();
++        self.update_style(cx, true);
++        Ok(())
++    }
++
++    fn Play(&self, cx: &mut JSContext) -> ErrorResult {
++        self.play(cx, true)
++    }
++
++    fn Pause(&self, cx: &mut JSContext) -> ErrorResult {
++        self.pause(cx)
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#reverse-an-animation>
++    fn Reverse(&self, cx: &mut JSContext) -> ErrorResult {
++        if self.timeline_time().is_none() {
++            return Err(Error::InvalidState(None));
++        }
++        let original_rate = self.playback_rate.get();
++        let current_time = self.current_time();
++        self.playback_rate.set(-original_rate);
++        if let Some(current_time) = current_time {
++            self.silently_set_current_time(current_time);
++        }
++        let result = self.play(cx, true);
++        if result.is_err() {
++            self.playback_rate.set(original_rate);
++        }
++        result
++    }
++
++    fn Persist(&self, _cx: &mut JSContext) {
++        self.replace_state.set(AnimationReplaceState::Persisted);
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-commitstyles>:
++    /// write the animated values into the target's `style` attribute.
++    fn CommitStyles(&self, cx: &mut JSContext) -> ErrorResult {
++        let Some(target) = self.target() else {
++            return Ok(());
++        };
++        if !target.upcast::<Node>().is_being_rendered(None) {
++            return Err(Error::InvalidModification(None));
++        }
++        let window = self.window();
++        let style = if let Some(element) = target.downcast::<HTMLElement>() {
++            element.Style(cx)
++        } else if let Some(element) = target.downcast::<SVGElement>() {
++            element.Style(cx)
++        } else {
++            return Ok(());
++        };
++        for property in self.properties() {
++            let mut name = String::new();
++            if property.to_css(&mut style_traits::CssWriter::new(&mut name)).is_err() {
++                continue;
++            }
++            let value = window.resolved_style_query(
++                target.upcast::<Node>().to_trusted_node_address(),
++                None,
++                property,
++            );
++            let _ = style.SetProperty(cx, DOMString::from(name), value, DOMString::new());
++        }
++        Ok(())
+     }
+ }
+diff --git a/dom/animations/animationeffect.rs b/dom/animations/animationeffect.rs
+index 225f03b..e1ed93c 100644
+--- a/dom/animations/animationeffect.rs
++++ b/dom/animations/animationeffect.rs
+@@ -77,7 +77,8 @@ impl AnimationEffect {
+                 start_delay: Default::default(),
+                 end_delay: Default::default(),
+                 fill_mode: FillMode::None,
+-                iteration_count: Default::default(),
++                // zro: the dictionary default; was 0.
++                iteration_count: 1.0,
+                 iteration_start: Default::default(),
+                 iteration_duration: IterationDurationOrAuto::Auto,
+                 playback_direction: PlaybackDirection::Normal,
+@@ -90,6 +91,21 @@ impl AnimationEffect {
+         &self.window
+     }
+ 
++    /// zro: the timing properties, for the timing model in `Animation`.
++    pub(crate) fn timing(&self) -> EffectTimingValues {
++        let timing = self.specified_timing_properties.borrow();
++        EffectTimingValues {
++            delay: *timing.start_delay,
++            end_delay: *timing.end_delay,
++            fill: timing.fill_mode,
++            iteration_start: *timing.iteration_start,
++            iterations: timing.iteration_count,
++            duration: timing.iteration_duration.computed_value(),
++            direction: timing.playback_direction,
++            easing: timing.easing_function.to_computed_value_without_context(),
++        }
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#update-the-timing-properties-of-an-animation-effect>
+     pub(crate) fn update_the_timing_properties(
+         &self,
+@@ -275,8 +291,9 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
+                 iterations: specified_timing_properties.iteration_count,
+             },
+             // FIXME: These are just placeholder values
+-            endTime: None,
+-            activeDuration: None,
++            // zro: filled in.
++            endTime: Some(self.timing().end_time()),
++            activeDuration: Some(self.timing().active_duration()),
+             localTime: None,
+             progress: None,
+             currentIteration: None,
+@@ -291,6 +308,34 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
+     }
+ }
+ 
++/// zro: the timing properties of an effect, in milliseconds.
++pub(crate) struct EffectTimingValues {
++    pub delay: f64,
++    pub end_delay: f64,
++    pub fill: FillMode,
++    pub iteration_start: f64,
++    pub iterations: f64,
++    pub duration: f64,
++    pub direction: PlaybackDirection,
++    pub easing: style::values::computed::TimingFunction,
++}
++
++impl EffectTimingValues {
++    /// <https://drafts.csswg.org/web-animations-1/#active-duration>
++    pub(crate) fn active_duration(&self) -> f64 {
++        if self.duration == 0.0 || self.iterations == 0.0 {
++            0.0
++        } else {
++            self.duration * self.iterations
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#end-time>
++    pub(crate) fn end_time(&self) -> f64 {
++        (self.delay + self.active_duration() + self.end_delay).max(0.0)
++    }
++}
++
+ #[derive(Clone, Copy, Debug, JSTraceable, MallocSizeOf)]
+ enum IterationDurationOrAuto {
+     Duration(f64),
+diff --git a/dom/animations/keyframeeffect.rs b/dom/animations/keyframeeffect.rs
+index d5ef7fe..5fb58e1 100644
+--- a/dom/animations/keyframeeffect.rs
++++ b/dom/animations/keyframeeffect.rs
+@@ -36,6 +36,12 @@ use script_bindings::num::Finite;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::root::DomRoot;
+ use script_bindings::str::DOMString;
++use std::cell::Cell;
++
++use cssparser::SourceLocation;
++use script_bindings::codegen::GenericBindings::AnimationEffectBinding::OptionalEffectTiming;
++use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::CompositeOperation;
++use servo_arc::Arc;
+ use style::parser::ParserContext;
+ use style::properties::generated::PropertyDeclaration;
+ use style::properties::{
+@@ -43,6 +49,9 @@ use style::properties::{
+     SourcePropertyDeclaration,
+ };
+ use style::stylesheets::CssRuleType;
++use style::stylesheets::keyframes_rule::{
++    Keyframe as StyloKeyframe, KeyframePercentage, KeyframeSelectors, KeyframesAnimation,
++};
+ use style_traits::{CssWriter, ParsingMode, ToCss};
+ 
+ use crate::css::css::parser_context_for_document;
+@@ -51,6 +60,7 @@ use crate::dom::animationeffect::AnimationEffect;
+ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
+     BaseComputedKeyframe, KeyframeEffectMethods,
+ };
++use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::element::Element;
+ use crate::dom::window::Window;
+@@ -70,6 +80,9 @@ pub(crate) struct KeyframeEffect {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#keyframe>
+     keyframes: DomRefCell<Vec<Keyframe>>,
++
++    /// zro: <https://drafts.csswg.org/web-animations-1/#effect-composite-operation>
++    composite: Cell<CompositeOperation>,
+ }
+ 
+ impl KeyframeEffect {
+@@ -78,7 +91,129 @@ impl KeyframeEffect {
+             animationeffect: AnimationEffect::new_inherited(window),
+             target_element: Default::default(),
+             keyframes: Default::default(),
++            composite: Cell::new(CompositeOperation::Replace),
++        }
++    }
++
++    /// zro: the target element.
++    pub(crate) fn target(&self) -> Option<DomRoot<Element>> {
++        self.target_element.get()
++    }
++
++    /// zro: the properties the keyframes animate.
++    pub(crate) fn properties(&self) -> Vec<PropertyId> {
++        let mut properties: Vec<PropertyId> = Vec::new();
++        for keyframe in self.keyframes.borrow().iter() {
++            for declaration in &keyframe.declarations {
++                if !properties.contains(&declaration.property_id) {
++                    properties.push(declaration.property_id.clone());
++                }
++            }
+         }
++        properties
++    }
++
++    /// zro: the keyframes as style animates them: computed offsets, with
++    /// the keyframe-specific easing as `animation-timing-function` and the
++    /// composite operation as `animation-composition`.
++    pub(crate) fn style_keyframes(&self, document: &Document) -> KeyframesAnimation {
++        let lock = document.style_shared_author_lock();
++        let keyframes = self.keyframes.borrow();
++        let offsets = computed_keyframe_offsets(&keyframes);
++        let effect_composite = self.composite.get();
++        let list: Vec<_> = keyframes
++            .iter()
++            .zip(offsets)
++            .map(|(keyframe, offset)| {
++                let mut block = PropertyDeclarationBlock::new();
++                for declaration in &keyframe.declarations {
++                    for (declaration, _) in declaration.block.declaration_importance_iter() {
++                        block.push(declaration.clone(), Importance::Normal);
++                    }
++                }
++                if let Some(easing) = &keyframe.easing_block {
++                    for (declaration, _) in easing.declaration_importance_iter() {
++                        block.push(declaration.clone(), Importance::Normal);
++                    }
++                }
++                let composite = match keyframe.composite {
++                    CompositeOperationOrAuto::Replace => Some(CompositeOperation::Replace),
++                    CompositeOperationOrAuto::Add => Some(CompositeOperation::Add),
++                    CompositeOperationOrAuto::Accumulate => Some(CompositeOperation::Accumulate),
++                    CompositeOperationOrAuto::Auto => Some(effect_composite),
++                };
++                let composite = match composite {
++                    Some(CompositeOperation::Add) => Some("add"),
++                    Some(CompositeOperation::Accumulate) => Some("accumulate"),
++                    _ => None,
++                };
++                if let Some(composite) = composite {
++                    let url_data = document.url().into_url().into();
++                    let mut parser_context = parser_context_for_document(
++                        document,
++                        CssRuleType::Style,
++                        ParsingMode::DEFAULT,
++                        &url_data,
++                    );
++                    if let Some(parsed) = parse_single_property_declaration(
++                        LonghandId::AnimationComposition.into(),
++                        composite,
++                        &mut parser_context,
++                    ) {
++                        for (declaration, _) in parsed.block.declaration_importance_iter() {
++                            block.push(declaration.clone(), Importance::Normal);
++                        }
++                    }
++                }
++                Arc::new(lock.wrap(StyloKeyframe {
++                    selector: KeyframeSelectors::new_for_unit_testing(vec![
++                        KeyframePercentage::new(offset as f32),
++                    ]),
++                    block: Arc::new(lock.wrap(block)),
++                    source_location: SourceLocation { line: 0, column: 0 },
++                }))
++            })
++            .collect();
++        let guard = lock.read();
++        KeyframesAnimation::from_keyframes(&list, None, &guard)
++    }
++
++    /// zro: set the timing properties and composite operation from the
++    /// constructor's (or `animate()`'s) options. Invalid values keep the
++    /// defaults.
++    pub(crate) fn apply_options(&self, options: &UnrestrictedDoubleOrKeyframeEffectOptions) {
++        let timing = match options {
++            UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(duration) => {
++                OptionalEffectTiming {
++                    duration: Some(UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)),
++                    ..Default::default()
++                }
++            },
++            UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
++                self.composite.set(options.composite);
++                let timing = &options.parent;
++                OptionalEffectTiming {
++                    delay: Some(timing.delay),
++                    direction: Some(timing.direction),
++                    duration: Some(match &timing.duration {
++                        UnrestrictedDoubleOrString::UnrestrictedDouble(duration) => {
++                            UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)
++                        },
++                        UnrestrictedDoubleOrString::String(string) => {
++                            UnrestrictedDoubleOrString::String(string.clone())
++                        },
++                    }),
++                    easing: Some(timing.easing.clone()),
++                    endDelay: Some(timing.endDelay),
++                    fill: Some(timing.fill),
++                    iterationStart: Some(timing.iterationStart),
++                    iterations: Some(timing.iterations),
++                }
++            },
++        };
++        let _ = self
++            .upcast::<AnimationEffect>()
++            .update_the_timing_properties(&timing);
+     }
+ 
+     fn new_with_proto(
+@@ -102,7 +237,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         _: Option<HandleObject>,
+         target: Option<&Element>,
+         keyframes: *mut JSObject,
+-        _options: UnrestrictedDoubleOrKeyframeEffectOptions,
++        options: UnrestrictedDoubleOrKeyframeEffectOptions,
+     ) -> DomRoot<KeyframeEffect> {
+         // Step 1. Create a new KeyframeEffect object, effect.
+         let effect = KeyframeEffect::new(cx, window);
+@@ -119,6 +254,8 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         // Step 5. Call the procedure to update the timing properties of an animation effect of
+         // effect from timing input.
+         // If that procedure causes an exception to be thrown, propagate the exception and abort this procedure.
++        // zro: done, with step 6 (the composite operation).
++        effect.apply_options(&options);
+ 
+         // TODO: Step 6. If options is a KeyframeEffectOptions object, assign the composite property of effect
+         // to the corresponding value from options.
+@@ -153,9 +290,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         // the result of applying the procedure compute missing keyframe offsets to the keyframes for this keyframe effect.
+         // TODO: We don't compute missing keyframe offsets yet. But that will likely happen in stylo, not here.
+         let keyframes = self.keyframes.borrow();
++        let computed_offsets = computed_keyframe_offsets(&keyframes);
+ 
+         // Step 3. For each keyframe in keyframes perform the following steps:
+-        for keyframe in keyframes.iter() {
++        for (keyframe, computed_offset) in keyframes.iter().zip(computed_offsets) {
+             // Step 3.1 Initialize a dictionary object, output keyframe, using the following definition:
+             // TODO Step 3.2 Set the offset, computedOffset, easing, and composite members of output keyframe
+             // to the respective keyframe offset, computed keyframe offset, keyframe-specific easing function,
+@@ -165,7 +303,8 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+                 offset: keyframe.offset,
+                 // FIXME: We don't post-process the offset of keyframes to find suitable offset values for null
+                 // keyframe offsets yet, so we just use the offset as-is.
+-                computedOffset: keyframe.offset,
++                // zro: computed.
++                computedOffset: Some(Finite::wrap(computed_offset)),
+                 easing: keyframe.easing_function.clone(),
+             };
+             rooted!(&in(cx) let mut output_keyframe = JS_NewObject(cx, None));
+@@ -266,6 +405,7 @@ fn process_a_keyframes_argument(
+     // Step 4. Check the completion record of method.
+     // Step 5. Perform the steps corresponding to the first matching condition below:
+     rooted!(&in(cx) let iterable = ObjectValue(keyframes));
++    let keyframes_object = keyframes;
+     let mut keyframes = Vec::new();
+     let result = for_of(cx, iterable.handle(), |cx, iterator_element| {
+         // Step 5.3.4 Let nextItem be IteratorValue(next).
+@@ -293,8 +433,9 @@ fn process_a_keyframes_argument(
+     match result {
+         Ok(()) => Ok(keyframes),
+         Err(ForOfIterationFailure::ValueIsNotIterable) => {
+-            // TODO: Step 5, Otherwise:
+-            Err(Error::Operation(None))
++            // Step 5, Otherwise: zro: a property-indexed keyframe.
++            rooted!(&in(cx) let object = keyframes_object);
++            process_property_indexed_keyframes(cx, document, object.handle())
+         },
+         Err(ForOfIterationFailure::JSFailed) => Err(Error::JSFailed),
+         Err(ForOfIterationFailure::Other(error)) => Err(error),
+@@ -302,12 +443,218 @@ fn process_a_keyframes_argument(
+ }
+ 
+ /// <https://drafts.csswg.org/web-animations-1/#keyframe>
++/// zro: Step 5 of <https://drafts.csswg.org/web-animations-1/#process-a-keyframes-argument>
++/// for an object that is not iterable: `{ opacity: [0, 1], easing: "ease" }`.
++/// Each property's values are spread evenly over the iteration (one value
++/// is the final keyframe), and values at the same offset share a keyframe.
++/// The `offset` and `composite` members are not supported yet.
++#[expect(unsafe_code)]
++fn process_property_indexed_keyframes(
++    cx: &mut JSContext,
++    document: &Document,
++    object: HandleObject,
++) -> Fallible<Vec<Keyframe>> {
++    let url_data = document.url().into_url().into();
++    let mut parser_context = parser_context_for_document(
++        document,
++        CssRuleType::Style,
++        ParsingMode::DEFAULT,
++        &url_data,
++    );
++
++    let mut ids = IdVector::new(cx);
++    if !GetPropertyKeys(cx, object, JSITER_OWNONLY, ids.handle_mut()) {
++        return Err(Error::JSFailed);
++    }
++
++    // Read every value as a list of strings first.
++    let mut properties: Vec<(String, Vec<DOMString>)> = Vec::new();
++    for id in ids.iter() {
++        rooted!(&in(cx) let id = *id);
++        if !id.is_string() {
++            continue;
++        }
++        rooted!(&in(cx) let mut key_value = UndefinedValue());
++        if !JS_IdToValue(cx, id.handle().get(), key_value.handle_mut()) {
++            continue;
++        }
++        rooted!(&in(cx) let js_string = key_value.to_string());
++        let Some(js_string) = NonNull::new(js_string.get()) else {
++            continue;
++        };
++        let name = unsafe { jsstr_to_string(cx, js_string) };
++        if name == "offset" || name == "composite" {
++            continue;
++        }
++        if name != "easing" && lookup_css_property_by_idl_attribute_name(&name).is_none() {
++            continue;
++        }
++
++        rooted!(&in(cx) let mut value = UndefinedValue());
++        if !unsafe {
++            JS_GetPropertyById(
++                cx.raw_cx(),
++                object.into_handle(),
++                id.handle().into_handle(),
++                value.handle_mut().into_handle_mut(),
++            )
++        } {
++            return Err(Error::JSFailed);
++        }
++
++        let mut strings = Vec::new();
++        let mut is_list = false;
++        if value.is_object() {
++            let result = for_of(cx, value.handle(), |cx, element| {
++                match DOMString::from_jsval(cx, element, StringificationBehavior::Default) {
++                    Ok(ConversionResult::Success(string)) => strings.push(string),
++                    Ok(ConversionResult::Failure(_)) => {},
++                    Err(_) => return Err(ForOfIterationFailure::<Error>::JSFailed),
++                }
++                Ok(ControlFlow::Continue(()))
++            });
++            match result {
++                Ok(()) => is_list = true,
++                Err(ForOfIterationFailure::ValueIsNotIterable) => {},
++                Err(_) => return Err(Error::JSFailed),
++            }
++        }
++        if !is_list {
++            match DOMString::from_jsval(cx, value.handle(), StringificationBehavior::Default) {
++                Ok(ConversionResult::Success(string)) => strings.push(string),
++                Ok(ConversionResult::Failure(_)) => continue,
++                Err(_) => return Err(Error::JSFailed),
++            }
++        }
++        properties.push((name, strings));
++    }
++
++    let easings: Vec<DOMString> = properties
++        .iter()
++        .find(|(name, _)| name == "easing")
++        .map(|(_, easings)| easings.clone())
++        .unwrap_or_default();
++
++    let mut keyframes: Vec<Keyframe> = Vec::new();
++    for (name, values) in &properties {
++        let Some(property) = lookup_css_property_by_idl_attribute_name(name) else {
++            continue;
++        };
++        let count = values.len();
++        for (index, value) in values.iter().enumerate() {
++            let offset = if count == 1 {
++                1.0
++            } else {
++                index as f64 / (count - 1) as f64
++            };
++            let Some(declaration) =
++                parse_single_property_declaration(property, &value.str(), &mut parser_context)
++            else {
++                continue;
++            };
++            let position = keyframes
++                .iter()
++                .position(|keyframe| keyframe.offset.is_some_and(|o| *o >= offset));
++            match position {
++                Some(position) if keyframes[position].offset.is_some_and(|o| *o == offset) => {
++                    keyframes[position].declarations.push(declaration);
++                },
++                position => {
++                    let keyframe = Keyframe {
++                        offset: Finite::new(offset),
++                        easing_function: DOMString::from_static("linear"),
++                        composite: CompositeOperationOrAuto::Auto,
++                        declarations: vec![declaration],
++                        easing_block: None,
++                    };
++                    match position {
++                        Some(position) => keyframes.insert(position, keyframe),
++                        None => keyframes.push(keyframe),
++                    }
++                },
++            }
++        }
++    }
++
++    // The easings apply to the keyframes in turn, repeating.
++    if !easings.is_empty() {
++        for (index, keyframe) in keyframes.iter_mut().enumerate() {
++            let easing = easings[index % easings.len()].clone();
++            keyframe.easing_block = easing_declaration(&easing.str(), &mut parser_context);
++            keyframe.easing_function = easing;
++        }
++    }
++
++    Ok(keyframes)
++}
++
+ #[derive(JSTraceable, MallocSizeOf)]
+ struct Keyframe {
+     offset: Option<Finite<f64>>,
+     easing_function: DOMString,
+     composite: CompositeOperationOrAuto,
+     declarations: Vec<KeyframePropertyDeclaration>,
++    /// zro: `easing_function` as an `animation-timing-function` declaration,
++    /// unless it is `linear`.
++    #[no_trace]
++    easing_block: Option<PropertyDeclarationBlock>,
++}
++
++/// zro: <https://drafts.csswg.org/web-animations-1/#compute-missing-keyframe-offsets>
++fn computed_keyframe_offsets(keyframes: &[Keyframe]) -> Vec<f64> {
++    let count = keyframes.len();
++    let mut offsets: Vec<Option<f64>> = keyframes
++        .iter()
++        .map(|keyframe| keyframe.offset.map(|offset| *offset))
++        .collect();
++    if count == 0 {
++        return Vec::new();
++    }
++    if count > 1 && offsets[0].is_none() {
++        offsets[0] = Some(0.0);
++    }
++    if offsets[count - 1].is_none() {
++        offsets[count - 1] = Some(1.0);
++    }
++    let mut index = 1;
++    while index < count {
++        if offsets[index].is_some() {
++            index += 1;
++            continue;
++        }
++        let start = index - 1;
++        let mut end = index;
++        while offsets[end].is_none() {
++            end += 1;
++        }
++        let (from, to) = (offsets[start].unwrap_or(0.0), offsets[end].unwrap_or(1.0));
++        for between in index..end {
++            offsets[between] =
++                Some(from + (to - from) * (between - start) as f64 / (end - start) as f64);
++        }
++        index = end;
++    }
++    offsets
++        .into_iter()
++        .map(|offset| offset.unwrap_or(1.0).clamp(0.0, 1.0))
++        .collect()
++}
++
++/// zro: the `animation-timing-function` declaration for a keyframe's
++/// `easing`, unless it is `linear`.
++fn easing_declaration(
++    easing: &str,
++    parser_context: &mut ParserContext<'_>,
++) -> Option<PropertyDeclarationBlock> {
++    if easing.trim() == "linear" {
++        return None;
++    }
++    parse_single_property_declaration(
++        LonghandId::AnimationTimingFunction.into(),
++        easing,
++        parser_context,
++    )
++    .map(|declaration| declaration.block)
+ }
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+@@ -361,6 +708,7 @@ fn process_a_keyframe_like_object(
+         easing_function: keyframe_output.easing,
+         composite: keyframe_output.composite,
+         declarations: Vec::new(),
++        easing_block: None,
+     };
+ 
+     // Step 2. If keyframe input is null or undefined, return keyframe output.
+@@ -386,6 +734,9 @@ fn process_a_keyframe_like_object(
+     // Steps 2 - 6 are in get_property_declarations
+     keyframe_output.declarations =
+         get_property_declarations(cx, object.handle(), &mut parser_context)?;
++    // zro: the keyframe-specific easing, for style.
++    keyframe_output.easing_block =
++        easing_declaration(&keyframe_output.easing_function.str(), &mut parser_context);
+ 
+     // Step 7. Return keyframe output.
+     Ok(keyframe_output)
 diff --git a/dom/document/animation_manager.rs b/dom/document/animation_manager.rs
-index 3def9ec..9095d3b 100644
+index 3def9ec..b47e40e 100644
 --- a/dom/document/animation_manager.rs
 +++ b/dom/document/animation_manager.rs
-@@ -82,6 +82,19 @@ pub(crate) struct AnimationManager {
+@@ -35,6 +35,7 @@ use stylo_atoms::Atom;
+ use timers::TimerId;
+ 
+ use crate::dom::NodeFlags;
++use crate::dom::animation::Animation as WebAnimation;
+ use crate::dom::animationevent::AnimationEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
+@@ -82,9 +83,39 @@ pub(crate) struct AnimationManager {
      /// has not changed.
      timeline_value_at_last_dirty: Cell<f64>,
  
@@ -36,16 +1684,148 @@ index 3def9ec..9095d3b 100644
      /// The [`TimerId`] of the currently scheduled animated image update callback.
      #[no_trace]
      image_callback_timer_id: Cell<Option<TimerId>>,
-@@ -97,6 +110,8 @@ impl AnimationManager {
++
++    /// zro: the Web Animations (`Element.animate()`) that are not idle, in
++    /// composite order. Ticked once a frame.
++    web_animations: DomRefCell<Vec<Dom<WebAnimation>>>,
++
++    /// zro: `finish`, `cancel` and `remove` events for Web Animations, sent
++    /// with the other animation events.
++    web_events: DomRefCell<Vec<WebAnimationEvent>>,
++}
++
++/// zro: a pending event for a Web Animation.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct WebAnimationEvent {
++    animation: Dom<WebAnimation>,
++    #[no_trace]
++    name: Atom,
+ }
+ 
+ impl AnimationManager {
+@@ -97,7 +128,111 @@ impl AnimationManager {
              rooted_image_nodes: Default::default(),
              pending_events: Default::default(),
              timeline_value_at_last_dirty: Cell::new(0.0),
 +            min_dirty_interval: Cell::new(0.0),
 +            reflow_cost_since_dirty: Cell::new(0.0),
              image_callback_timer_id: Default::default(),
++            web_animations: Default::default(),
++            web_events: Default::default(),
++        }
++    }
++
++    /// zro: start ticking a Web Animation.
++    pub(crate) fn register_web_animation(&self, animation: &WebAnimation) {
++        self.web_animations
++            .borrow_mut()
++            .push(Dom::from_ref(animation));
++    }
++
++    /// zro: the relevant Web Animations, in composite order.
++    pub(crate) fn web_animations(&self) -> Vec<DomRoot<WebAnimation>> {
++        self.web_animations
++            .borrow()
++            .iter()
++            .filter(|animation| animation.is_relevant())
++            .map(|animation| animation.as_rooted())
++            .collect()
++    }
++
++    /// zro: queue an event for a Web Animation, and keep frames coming until
++    /// it is sent.
++    pub(crate) fn queue_web_animation_event(
++        &self,
++        window: &Window,
++        animation: &WebAnimation,
++        name: &'static str,
++    ) {
++        let was_empty = self.web_events.borrow().is_empty();
++        self.web_events.borrow_mut().push(WebAnimationEvent {
++            animation: Dom::from_ref(animation),
++            name: Atom::from(name),
++        });
++        if was_empty && self.pending_events.borrow().is_empty() {
++            self.handle_animation_presence_or_pending_events_change(window);
++        }
++    }
++
++    /// zro: tick the Web Animations after the timeline was updated: start
++    /// pending ones, finish ended ones, pass their progress to style and
++    /// remove replaced ones.
++    /// <https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events>
++    pub(crate) fn update_web_animations(&self, cx: &mut js::context::JSContext) {
++        let animations: Vec<DomRoot<WebAnimation>> = self
++            .web_animations
++            .borrow()
++            .iter()
++            .map(|animation| animation.as_rooted())
++            .collect();
++        if animations.is_empty() {
++            return;
++        }
++        let mut relevant = Vec::with_capacity(animations.len());
++        for animation in &animations {
++            if animation.tick(cx) {
++                relevant.push(animation.clone());
++            } else {
++                animation.set_registered(false);
++            }
++        }
++
++        // Remove replaced animations: a finished, filling animation whose
++        // properties a later one of the same target fully overrides.
++        for (index, older) in relevant.iter().enumerate() {
++            if !older.is_replaceable() {
++                continue;
++            }
++            let Some(target) = older.target() else {
++                continue;
++            };
++            let properties = older.properties();
++            let replaced = relevant[index + 1..].iter().any(|newer| {
++                newer.is_replaceable() &&
++                    newer.target().as_ref() == Some(&target) &&
++                    {
++                        let newer_properties = newer.properties();
++                        properties
++                            .iter()
++                            .all(|property| newer_properties.contains(property))
++                    }
++            });
++            if replaced {
++                older.remove_replaced(cx);
++                older.set_registered(false);
++            }
++        }
++
++        self.web_animations
++            .borrow_mut()
++            .retain(|animation| animation.is_registered());
++    }
++
++    /// zro: send the queued Web Animation events.
++    fn send_web_animation_events(&self, cx: &mut js::context::JSContext) {
++        let events = std::mem::take(&mut *self.web_events.borrow_mut());
++        for event in events {
++            let animation = event.animation.as_rooted();
++            animation
++                .upcast::<crate::dom::eventtarget::EventTarget>()
++                .fire_event(cx, event.name);
          }
      }
-@@ -128,10 +143,26 @@ impl AnimationManager {
+ 
+@@ -110,6 +245,8 @@ impl AnimationManager {
+     }
+ 
+     pub(crate) fn clear(&self) {
++        self.web_animations.borrow_mut().clear();
++        self.web_events.borrow_mut().clear();
+         self.sets.sets.write().clear();
+         self.animating_images.write().node_to_state_map.clear();
+         self.rooted_animation_nodes.borrow_mut().clear();
+@@ -128,10 +265,26 @@ impl AnimationManager {
          if current_timeline_value <= self.timeline_value_at_last_dirty.get() {
              return false;
          }
@@ -73,7 +1853,7 @@ index 3def9ec..9095d3b 100644
          let rooted_nodes = self.rooted_animation_nodes.borrow();
          for node in sets
              .keys()
-@@ -143,6 +174,32 @@ impl AnimationManager {
+@@ -143,6 +296,32 @@ impl AnimationManager {
          true
      }
  
@@ -106,11 +1886,56 @@ index 3def9ec..9095d3b 100644
      pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {
          let pipeline_id = window.pipeline_id();
          let mut sets = self.sets.sets.write();
+@@ -339,7 +518,8 @@ impl AnimationManager {
+ 
+     fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
+         let has_running_animations = self.has_running_animations.get();
+-        let has_pending_events = !self.pending_events.borrow().is_empty();
++        let has_pending_events =
++            !self.pending_events.borrow().is_empty() || !self.web_events.borrow().is_empty();
+ 
+         // Do not send the AnimationCallbacksAbsent state until all pending
+         // animation events are delivered.
+@@ -575,6 +755,10 @@ impl AnimationManager {
+         now: f64,
+         pipeline_id: PipelineId,
+     ) {
++        // zro: Web Animations send their own events.
++        if animation.script_driven {
++            return;
++        }
+         let iteration_index = match animation.iteration_state {
+             KeyframesIterationState::Finite(current, _) |
+             KeyframesIterationState::Infinite(current) => current,
+@@ -624,6 +808,15 @@ impl AnimationManager {
+         //
+         // Take all of the events here, in case sending one of these events
+         // triggers adding new events by forcing a layout.
++        // zro: Web Animation events first: they were scheduled at the start
++        // of this frame's update.
++        if !self.web_events.borrow().is_empty() {
++            self.send_web_animation_events(cx);
++            if self.pending_events.borrow().is_empty() {
++                self.handle_animation_presence_or_pending_events_change(window);
++            }
++        }
++
+         let events = std::mem::take(&mut *self.pending_events.safe_borrow_mut(cx.no_gc()));
+         if events.is_empty() {
+             return;
 diff --git a/dom/document/document.rs b/dom/document/document.rs
-index d8df9ba..58acf64 100644
+index d8df9ba..558710e 100644
 --- a/dom/document/document.rs
 +++ b/dom/document/document.rs
-@@ -188,7 +188,9 @@ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
+@@ -176,6 +176,7 @@ use crate::dom::focusevent::FocusEvent;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::hashchangeevent::HashChangeEvent;
+ use crate::dom::history::History;
++use crate::dom::html::htmlallcollection::HTMLAllCollection;
+ use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
+ use crate::dom::html::htmlareaelement::HTMLAreaElement;
+ use crate::dom::html::htmlbaseelement::HTMLBaseElement;
+@@ -188,7 +189,9 @@ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
  use crate::dom::html::htmliframeelement::HTMLIFrameElement;
  use crate::dom::html::htmlimageelement::HTMLImageElement;
  use crate::dom::html::htmlmediaelement::HTMLMediaElement;
@@ -121,7 +1946,16 @@ index d8df9ba..58acf64 100644
  use crate::dom::html::htmltitleelement::HTMLTitleElement;
  use crate::dom::htmldetailselement::DetailsNameGroups;
  use crate::dom::intersectionobserver::IntersectionObserver;
-@@ -503,6 +505,11 @@ pub(crate) struct Document {
+@@ -491,6 +494,8 @@ pub(crate) struct Document {
+     scripts: MutNullableDom<HTMLCollection>,
+     anchors: MutNullableDom<HTMLCollection>,
+     applets: MutNullableDom<HTMLCollection>,
++    /// zro: <https://html.spec.whatwg.org/multipage/#dom-document-all>
++    all: MutNullableDom<HTMLAllCollection>,
+     /// Information about the `<iframes>` in this [`Document`].
+     iframes: IFrameCollection,
+     /// Shared locks used for style attributes, author-origin stylesheets, and user and
+@@ -503,6 +508,11 @@ pub(crate) struct Document {
      stylesheets: DomRefCell<DocumentStylesheetSet<ServoStylesheetInDocument>>,
      stylesheet_list: MutNullableDom<StyleSheetList>,
      ready_state: Cell<DocumentReadyState>,
@@ -133,7 +1967,7 @@ index d8df9ba..58acf64 100644
      /// The script element that is currently executing.
      current_script: MutNullableDom<HTMLScriptElement>,
      #[no_trace]
-@@ -588,6 +595,12 @@ pub(crate) struct Document {
+@@ -588,6 +598,12 @@ pub(crate) struct Document {
      tti_window: DomRefCell<InteractiveWindow>,
      /// <https://html.spec.whatwg.org/multipage/#throw-on-dynamic-markup-insertion-counter>
      throw_on_dynamic_markup_insertion_counter: Cell<u64>,
@@ -146,7 +1980,7 @@ index d8df9ba..58acf64 100644
      /// <https://html.spec.whatwg.org/multipage/#page-showing>
      page_showing: Cell<bool>,
      /// Whether the document is salvageable.
-@@ -1393,6 +1406,11 @@ impl Document {
+@@ -1393,6 +1409,11 @@ impl Document {
          }
      }
  
@@ -158,7 +1992,7 @@ index d8df9ba..58acf64 100644
      pub(crate) fn encoding(&self) -> &'static Encoding {
          self.encoding.get()
      }
-@@ -1646,6 +1664,10 @@ impl Document {
+@@ -1646,6 +1667,10 @@ impl Document {
          match state {
              DocumentReadyState::Loading => {},
              DocumentReadyState::Complete => {
@@ -169,7 +2003,7 @@ index d8df9ba..58acf64 100644
                  // This isn't part of the specification, but it's useful to have it here to
                  // avoid code duplication.
                  self.notify_embedder_of_load_completion();
-@@ -3320,6 +3342,25 @@ impl Document {
+@@ -3320,6 +3345,25 @@ impl Document {
          }
      }
  
@@ -195,7 +2029,15 @@ index d8df9ba..58acf64 100644
      pub(crate) fn increment_throw_on_dynamic_markup_insertion_counter(&self) {
          let counter = self.throw_on_dynamic_markup_insertion_counter.get();
          self.throw_on_dynamic_markup_insertion_counter
-@@ -4437,6 +4478,7 @@ impl Document {
+@@ -4430,6 +4474,7 @@ impl Document {
+             scripts: Default::default(),
+             anchors: Default::default(),
+             applets: Default::default(),
++            all: Default::default(),
+             iframes: IFrameCollection::new(),
+             shared_style_locks,
+             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
+@@ -4437,6 +4482,7 @@ impl Document {
              // https://html.spec.whatwg.org/multipage/#current-document-readiness
              // > Each Document has a current document readiness, a string, initially "complete".
              ready_state: Cell::new(DocumentReadyState::Complete),
@@ -203,7 +2045,7 @@ index d8df9ba..58acf64 100644
              current_script: Default::default(),
              current_the_end_loading_phase: Default::default(),
              pending_parsing_blocking_script: Default::default(),
-@@ -4469,6 +4511,8 @@ impl Document {
+@@ -4469,6 +4515,8 @@ impl Document {
              interactive_time: DomRefCell::new(interactive_time),
              tti_window: DomRefCell::new(InteractiveWindow::default()),
              throw_on_dynamic_markup_insertion_counter: Cell::new(0),
@@ -212,6 +2054,49 @@ index d8df9ba..58acf64 100644
              page_showing: Cell::new(false),
              salvageable: Cell::new(true),
              active_parser_was_aborted: Cell::new(false),
+@@ -5360,6 +5408,8 @@ impl Document {
+         //
+         // We still want to update the animations, because our timeline
+         // value might have been advanced previously via the TestBinding.
++        // zro: Web Animations (`Element.animate()`).
++        self.animation_manager.update_web_animations(cx);
+         let current_timeline_value = self.current_animation_timeline_value();
+         self.animation_manager
+             .update_for_new_timeline_value(&self.window, current_timeline_value);
+@@ -6858,6 +6908,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         })
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#dom-document-all>
++    fn All(&self, cx: &mut JSContext) -> DomRoot<HTMLAllCollection> {
++        self.all
++            .or_init(|| HTMLAllCollection::new(cx, &self.window, self.upcast()))
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-document-applets>
+     fn Applets(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
+         self.applets
+@@ -7658,6 +7714,20 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+     fn Timeline(&self) -> DomRoot<DocumentTimeline> {
+         self.timeline.as_rooted()
+     }
++
++    /// zro: <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
++    fn GetAnimations(&self) -> Vec<DomRoot<crate::dom::animation::Animation>> {
++        self.animation_manager
++            .web_animations()
++            .into_iter()
++            .filter(|animation| {
++                animation.target().is_some_and(|target| {
++                    let node = target.upcast::<Node>();
++                    node.is_connected() && *node.owner_document() == *self
++                })
++            })
++            .collect()
++    }
+ }
+ 
+ fn update_with_current_instant(marker: &Cell<Option<CrossProcessInstant>>) {
 diff --git a/dom/element/attributes/accessors.rs b/dom/element/attributes/accessors.rs
 index 466d617..ff55ac4 100644
 --- a/dom/element/attributes/accessors.rs
@@ -263,10 +2148,18 @@ index c734abe..530dcd4 100644
      // Step 4. If definition is non-null...
      if let Some(definition) = definition {
 diff --git a/dom/element/element.rs b/dom/element/element.rs
-index 7b5d850..f921694 100644
+index 7b5d850..2173b0b 100644
 --- a/dom/element/element.rs
 +++ b/dom/element/element.rs
-@@ -124,7 +124,7 @@ use crate::dom::bindings::str::DOMString;
+@@ -111,6 +111,7 @@ use crate::dom::bindings::codegen::UnionTypes::{
+     TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString,
+     UnrestrictedDoubleOrKeyframeAnimationOptions, UnrestrictedDoubleOrKeyframeEffectOptions,
+ };
++use crate::dom::bindings::codegen::Bindings::AnimatableBinding::GetAnimationsOptions;
+ use crate::dom::bindings::conversions::DerivedFrom;
+ use crate::dom::bindings::domname::{
+     self, is_valid_attribute_local_name, namespace_from_domstring,
+@@ -124,7 +125,7 @@ use crate::dom::bindings::str::DOMString;
  use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
  use crate::dom::customelementregistry::{
      CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
@@ -275,7 +2168,7 @@ index 7b5d850..f921694 100644
  };
  use crate::dom::document::Document;
  use crate::dom::document::focus::FocusableArea;
-@@ -1882,6 +1882,48 @@ impl Element {
+@@ -1882,6 +1883,48 @@ impl Element {
          self.is_html_element() && self.upcast::<Node>().is_in_html_doc()
      }
  
@@ -324,7 +2217,7 @@ index 7b5d850..f921694 100644
      pub(crate) fn local_name(&self) -> &LocalName {
          &self.local_name
      }
-@@ -1910,6 +1952,11 @@ impl Element {
+@@ -1910,6 +1953,11 @@ impl Element {
          registry: Option<&CustomElementRegistry>,
          no_gc: &NoGC,
      ) {
@@ -336,7 +2229,7 @@ index 7b5d850..f921694 100644
          self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
      }
  
-@@ -2280,6 +2327,44 @@ impl Element {
+@@ -2280,6 +2328,44 @@ impl Element {
          self.handle_attribute_changes(cx, attr_ref, None, Some(&*attr_ref.value()));
      }
  
@@ -381,7 +2274,7 @@ index 7b5d850..f921694 100644
      /// <https://dom.spec.whatwg.org/#handle-attribute-changes>
      fn handle_attribute_changes(
          &self,
-@@ -2974,9 +3059,6 @@ impl Element {
+@@ -2974,9 +3060,6 @@ impl Element {
          markup: DOMString,
          cx: &mut JSContext,
      ) -> Fallible<DomRoot<DocumentFragment>> {
@@ -391,7 +2284,7 @@ index 7b5d850..f921694 100644
          // Step 3.
          // See https://github.com/w3c/DOM-Parsing/issues/61.
          let context_document = {
-@@ -2986,6 +3068,33 @@ impl Element {
+@@ -2986,6 +3069,33 @@ impl Element {
                  self.owner_document()
              }
          };
@@ -425,7 +2318,68 @@ index 7b5d850..f921694 100644
          let fragment = DocumentFragment::new(cx, &context_document);
          // Step 4.
          for child in new_children {
-@@ -5836,7 +5945,14 @@ impl Element {
+@@ -5230,14 +5340,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         //
+         // If the above procedure causes an exception to be thrown, propagate the exception and
+         // abort this procedure.
++        let mut id = None;
+         let parent_options = match options {
+             UnrestrictedDoubleOrKeyframeAnimationOptions::UnrestrictedDouble(value) => {
+                 UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(value)
+             },
+             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(options) => {
+-                UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(
+-                    options.into_inner().parent,
+-                )
++                let options = options.into_inner();
++                id = Some(options.id.clone());
++                UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options.parent)
+             },
+         };
+         let effect =
+@@ -5254,14 +5365,39 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+             Some(Some(&timeline)),
+         );
+ 
+-        // TODO: Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
++        // Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
+         // to animation’s id attribute.
++        // zro: done.
++        if let Some(id) = id {
++            animation.set_id(id);
++        }
+ 
+-        // TODO: Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
++        // Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
++        // zro: done. The rate is 1, so this cannot fail.
++        let _ = animation.play(cx, true);
+ 
+         // Step 7. Return animation.
+         animation
+     }
++
++    /// zro: <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
++    fn GetAnimations(&self, options: &GetAnimationsOptions) -> Vec<DomRoot<Animation>> {
++        let node = self.upcast::<Node>();
++        self.owner_document()
++            .animation_manager()
++            .web_animations()
++            .into_iter()
++            .filter(|animation| {
++                animation.target().is_some_and(|target| {
++                    if options.subtree {
++                        node.is_shadow_including_inclusive_ancestor_of(target.upcast())
++                    } else {
++                        *target == *self
++                    }
++                })
++            })
++            .collect()
++    }
+ }
+ 
+ impl VirtualMethods for Element {
+@@ -5836,7 +5972,14 @@ impl Element {
  
          // Add a pending restyle for this node which captures a snapshot of the state
          // before the change.
@@ -996,6 +2950,160 @@ index bc2b306..8ff8757 100644
  
          if let Some(form) = self.form_owner() {
              form.invalidate_default_button(cx.no_gc());
+diff --git a/dom/html/htmlallcollection.rs b/dom/html/htmlallcollection.rs
+new file mode 100644
+index 0000000..3aad02d
+--- /dev/null
++++ b/dom/html/htmlallcollection.rs
+@@ -0,0 +1,148 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: `document.all` (<https://html.spec.whatwg.org/multipage/#the-htmlallcollection-interface>).
++//!
++//! Pages compare values against `document.all` to tell "undefined" from
++//! "falsy" (YouTube's template sanitizer passes falsy bindings through only
++//! when `value !== document.all`). Without the object, `document.all` was
++//! `undefined` and every falsy binding was replaced with a truthy sentinel,
++//! which hid YouTube's guide icons. The JS class emulates undefined (see
++//! `HTMLAllCollection.webidl`), so legacy `if (document.all)` checks still
++//! take the non-IE path.
++
++use dom_struct::dom_struct;
++use html5ever::{local_name, ns};
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::HTMLAllCollectionBinding::HTMLAllCollectionMethods;
++use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
++use crate::dom::bindings::codegen::UnionTypes::HTMLCollectionOrElement;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::element::Element;
++use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::window::Window;
++
++#[dom_struct]
++pub(crate) struct HTMLAllCollection {
++    reflector_: Reflector,
++    /// Every element of the document, in tree order.
++    all: Dom<HTMLCollection>,
++}
++
++/// <https://html.spec.whatwg.org/multipage/#all-named-elements>
++fn is_all_named(element: &Element, name: &Atom) -> bool {
++    if element.get_id().is_some_and(|id| id == *name) {
++        return true;
++    }
++    element.namespace() == &ns!(html) &&
++        matches!(
++            *element.local_name(),
++            local_name!("a") |
++                local_name!("button") |
++                local_name!("embed") |
++                local_name!("form") |
++                local_name!("frame") |
++                local_name!("frameset") |
++                local_name!("iframe") |
++                local_name!("img") |
++                local_name!("input") |
++                local_name!("map") |
++                local_name!("meta") |
++                local_name!("object") |
++                local_name!("select") |
++                local_name!("textarea")
++        ) &&
++        element.get_name().is_some_and(|value| value == *name)
++}
++
++/// An ECMAScript array index: the canonical decimal form of a u32 below 2^32 - 1.
++fn array_index(key: &str) -> Option<u32> {
++    let index = key.parse::<u32>().ok()?;
++    (index != u32::MAX && index.to_string() == key).then_some(index)
++}
++
++impl HTMLAllCollection {
++    pub(crate) fn new(cx: &mut JSContext, window: &Window, document: &Node) -> DomRoot<Self> {
++        let all = HTMLCollection::new_with_filter_fn(cx, window, document, |_, _| true);
++        reflect_dom_object(
++            cx,
++            Box::new(HTMLAllCollection {
++                reflector_: Reflector::new(),
++                all: Dom::from_ref(&*all),
++            }),
++            window,
++        )
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#concept-get-all-named>
++    fn all_named(&self, cx: &mut JSContext, name: DOMString) -> Option<HTMLCollectionOrElement> {
++        if name.is_empty() {
++            return None;
++        }
++        let name = Atom::from(name);
++        let (first, more) = {
++            let mut matches = self
++                .all
++                .elements_iter(cx.no_gc())
++                .filter(|element| is_all_named(element, &name));
++            let first = matches.next()?.as_rooted();
++            (first, matches.next().is_some())
++        };
++        if !more {
++            return Some(HTMLCollectionOrElement::Element(first));
++        }
++
++        #[derive(JSTraceable, MallocSizeOf)]
++        struct AllNamedFilter {
++            #[no_trace]
++            name: Atom,
++        }
++        impl CollectionFilter for AllNamedFilter {
++            fn filter(&self, element: &Element, _root: &Node) -> bool {
++                is_all_named(element, &self.name)
++            }
++        }
++        let root = self.all.root_node();
++        let window = root.owner_window();
++        Some(HTMLCollectionOrElement::HTMLCollection(HTMLCollection::new(
++            cx,
++            &window,
++            &root,
++            Box::new(AllNamedFilter { name }),
++        )))
++    }
++}
++
++impl HTMLAllCollectionMethods<crate::DomTypeHolder> for HTMLAllCollection {
++    /// <https://html.spec.whatwg.org/multipage/#dom-htmlallcollection-length>
++    fn Length(&self, cx: &JSContext) -> u32 {
++        self.all.Length(cx)
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-htmlallcollection-nameditem>
++    fn NamedItem(&self, cx: &mut JSContext, name: DOMString) -> Option<HTMLCollectionOrElement> {
++        self.all_named(cx, name)
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-htmlallcollection-item>
++    fn Item(
++        &self,
++        cx: &mut JSContext,
++        name_or_index: Option<DOMString>,
++    ) -> Option<HTMLCollectionOrElement> {
++        let key = name_or_index?;
++        if let Some(index) = array_index(&String::from(key.clone())) {
++            return self
++                .all
++                .Item(cx, index)
++                .map(HTMLCollectionOrElement::Element);
++        }
++        self.all_named(cx, key)
++    }
++}
 diff --git a/dom/html/links/htmlhyperlinkelementutils.rs b/dom/html/links/htmlhyperlinkelementutils.rs
 index 78c6c6e..8018ddd 100644
 --- a/dom/html/links/htmlhyperlinkelementutils.rs
@@ -1013,6 +3121,18 @@ index 78c6c6e..8018ddd 100644
          // Step 2. If oldValue equals value, then return.
          if mutation.old_value(attr) == mutation.new_value(attr).map(|value| value.to_string()) {
              return;
+diff --git a/dom/html/mod.rs b/dom/html/mod.rs
+index 1dd75b4..14fd39c 100644
+--- a/dom/html/mod.rs
++++ b/dom/html/mod.rs
+@@ -23,6 +23,7 @@ pub(crate) mod tabular_data;
+ pub(crate) use self::tabular_data::*;
+ pub(crate) mod textual;
+ pub(crate) use self::textual::*;
++pub(crate) mod htmlallcollection;
+ pub(crate) mod htmlcollection;
+ pub(crate) mod htmlelement;
+ pub(crate) mod htmlslotelement;
 diff --git a/dom/html/scripting/htmlscriptelement.rs b/dom/html/scripting/htmlscriptelement.rs
 index fc061f8..899fa1b 100644
 --- a/dom/html/scripting/htmlscriptelement.rs
@@ -2025,13 +4145,81 @@ index 27fbb68..3b8d779 100644
          };
  
          let tb = XmlTreeBuilder::new(sink, Default::default());
+diff --git a/dom/svg/svgelement.rs b/dom/svg/svgelement.rs
+index a96d484..0b76625 100644
+--- a/dom/svg/svgelement.rs
++++ b/dom/svg/svgelement.rs
+@@ -483,6 +483,36 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
+     {
+         let element = self.upcast::<Element>();
+         if let Some(value) = element.get_attr_val_for_layout(&ns!(), &LocalName::from(attr_name)) {
++            // zro: presentation attributes are CSS values, so they may hold `var()`:
++            // `fill="var(--hds-color-surface-bg-quiet)"` (Stripe's buttons). The
++            // per-property parsers below reject it, which drew such shapes black.
++            // Parse them as a declaration, which keeps the value unresolved until
++            // the cascade substitutes the variable, as browsers do.
++            if value.to_ascii_lowercase().contains("var(") {
++                let Ok(id) = style::properties::PropertyId::parse_enabled_for_all_content(attr_name)
++                else {
++                    return;
++                };
++                let mut declarations = style::properties::SourcePropertyDeclaration::default();
++                if style::properties::parse_one_declaration_into(
++                    &mut declarations,
++                    id,
++                    value,
++                    Origin::Author,
++                    parser_context.url_data,
++                    None,
++                    parser_context.parsing_mode,
++                    parser_context.quirks_mode,
++                    CssRuleType::Style,
++                )
++                .is_ok()
++                {
++                    for declaration in declarations.declarations.drain(..) {
++                        push(declaration);
++                    }
++                }
++                return;
++            }
+             let mut parser = cssparser::Parser::new(value);
+             if let Ok(property) =
+                 parser.parse_entirely(|parse_input| parse(parser_context, parse_input))
 diff --git a/dom/svg/svgsvgelement.rs b/dom/svg/svgsvgelement.rs
-index 6a98c85..8fe6e48 100644
+index 6a98c85..304c5ec 100644
 --- a/dom/svg/svgsvgelement.rs
 +++ b/dom/svg/svgsvgelement.rs
-@@ -103,6 +103,19 @@ impl SVGSVGElement {
+@@ -102,7 +102,46 @@ impl SVGSVGElement {
+             return;
          }
  
++        self.copy_computed_paint(cx, &cloned_node);
++        // zro: the copy is drawn as a document of its own, whose viewport is
++        // its `width` and `height`, 100 by 100 when they are missing (an
++        // `<svg>` sized by CSS) and wrong when they are percentages. Give it
++        // the size layout used, so `50%` coordinates and `100%` rects fit the
++        // box: Stripe's "Sign in" draws its label at `x="50%" y="50%"`, which
++        // fell outside the button.
++        if let Some(root) = cloned_node.downcast::<Element>() &&
++            let Some(rect) = self.upcast::<Node>().padding_box_without_reflow()
++        {
++            for (name, size) in [
++                (local_name!("width"), rect.size.width),
++                (local_name!("height"), rect.size.height),
++            ] {
++                let value = root.get_string_attribute(&name);
++                let value = value.str();
++                let value = value.trim();
++                if (value.is_empty() || value.ends_with('%')) && size > app_units::Au(0) {
++                    root.set_attribute(
++                        cx,
++                        &name,
++                        AttrValue::String(size.to_f32_px().to_string()),
++                    );
++                }
++            }
++        }
          self.process_use_elements(cx, &cloned_node);
 +        Self::fix_namespace_attributes(cx, &cloned_node);
 +        // zro: the copy is drawn as a document of its own, where
@@ -2049,10 +4237,113 @@ index 6a98c85..8fe6e48 100644
  
          let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
              *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-@@ -118,6 +131,48 @@ impl SVGSVGElement {
+@@ -118,6 +157,151 @@ impl SVGSVGElement {
          };
      }
  
++    /// zro: the copy is drawn as a document of its own, which the page's CSS
++    /// does not reach: icons whose paint comes from a class
++    /// (`.icon { fill: currentColor }`, `.logo path { fill: #1ed760 }`) were
++    /// drawn black, invisible on dark pages. Each element's computed paint is
++    /// written onto its copy as presentation attributes (which say the same as
++    /// any the element has, as those are part of its style); values the
++    /// element inherits unchanged are left to inheritance. Paint servers
++    /// (`url(#gradient)`) keep their attribute. Runs before `<use>` elements
++    /// are expanded, while the copy matches the subtree node for node.
++    fn copy_computed_paint(&self, cx: &mut JSContext, copy: &Node) {
++        use style::properties::ComputedValues;
++        use style::values::computed::svg::SVGPaintKind;
++        use style_traits::ToCss;
++
++        fn inherited(style: &ComputedValues) -> [Option<String>; 12] {
++            let svg = style.get_inherited_svg();
++            let font = style.get_font();
++            let current = style.get_inherited_text().color;
++            let paint = |paint: &style::values::computed::SVGPaint| match &paint.kind {
++                SVGPaintKind::None => Some("none".to_owned()),
++                SVGPaintKind::Color(color) => {
++                    Some(color.resolve_to_absolute(&current).to_css_string())
++                },
++                _ => None,
++            };
++            [
++                paint(&svg.fill),
++                paint(&svg.stroke),
++                Some(svg.fill_opacity.to_css_string()),
++                Some(svg.stroke_opacity.to_css_string()),
++                Some(svg.stroke_width.to_css_string()),
++                Some(svg.fill_rule.to_css_string()),
++                Some(svg.stroke_linecap.to_css_string()),
++                Some(svg.stroke_linejoin.to_css_string()),
++                // The font, for `<text>`: the copy has no style sheets, so text
++                // that takes the page's font (Stripe's cut-out "Sign in") fell
++                // back to the SVG default.
++                Some(font.font_family.to_css_string()),
++                Some(format!("{}px", font.font_size.computed_size().px())),
++                Some(font.font_weight.to_css_string()),
++                Some(font.font_style.to_css_string()),
++            ]
++        }
++        let names = [
++            "fill",
++            "stroke",
++            "fill-opacity",
++            "stroke-opacity",
++            "stroke-width",
++            "fill-rule",
++            "stroke-linecap",
++            "stroke-linejoin",
++            "font-family",
++            "font-size",
++            "font-weight",
++            "font-style",
++        ];
++
++        let original = self.upcast::<Node>();
++        for (from, to) in original
++            .traverse_preorder(ShadowIncluding::No)
++            .zip(copy.traverse_preorder(ShadowIncluding::No))
++        {
++            let (Some(from), Some(to)) = (from.downcast::<Element>(), to.downcast::<Element>())
++            else {
++                continue;
++            };
++            if from.local_name() != to.local_name() {
++                break;
++            }
++            let Some(style) = from.style_without_reflow() else {
++                continue;
++            };
++            let values = inherited(&style);
++            let is_root = std::ptr::eq(from.upcast::<Node>(), original);
++            let parent_values = (!is_root)
++                .then(|| from.upcast::<Node>().GetParentElement())
++                .flatten()
++                .and_then(|parent| parent.style_without_reflow())
++                .map(|parent| inherited(&parent));
++            for (index, value) in values.into_iter().enumerate() {
++                let Some(value) = value else {
++                    continue;
++                };
++                if parent_values
++                    .as_ref()
++                    .is_some_and(|parent| parent[index].as_deref() == Some(value.as_str()))
++                {
++                    continue;
++                }
++                to.set_attribute(cx, &LocalName::from(names[index]), AttrValue::String(value));
++            }
++            let effects = style.get_effects();
++            if effects.opacity != 1.0 {
++                to.set_attribute(
++                    cx,
++                    &local_name!("opacity"),
++                    AttrValue::String(effects.opacity.to_string()),
++                );
++            }
++        }
++    }
++
 +    /// zro: prepares the copy of the subtree for the XML serializer, which
 +    /// declares each element's namespace itself and then writes any `xmlns`
 +    /// attribute again: a duplicate attribute, so the result was not XML
@@ -2312,6 +4603,166 @@ index be62025..3e9509f 100644
          debug!("{pipeline_id}: Sending PipelineExited message to constellation");
          self.senders
              .pipeline_to_constellation_sender
+diff --git a/event_loop/svg_font.rs b/event_loop/svg_font.rs
+index 08d0cb8..767f2b1 100644
+--- a/event_loop/svg_font.rs
++++ b/event_loop/svg_font.rs
+@@ -9,6 +9,7 @@ use fonts::{
+     FallbackFontSelectionOptions, FontContext, FontDescriptor, FontFamilyDescriptor,
+     FontSearchScope, fallback_font_families,
+ };
++use fonts_traits::FontData;
+ use icu_locale_core::subtags::Language;
+ use net_traits::image_cache::FontResolver;
+ use resvg::usvg::{Font, FontFamily, FontStretch, FontStyle, fontdb};
+@@ -24,11 +25,17 @@ use style::values::computed::{
+ use webrender_api::FontVariation;
+ 
+ /// Used to dynamically query fonts used in SVGs and insert them into the fontDB used when rasterizing.
++///
++/// zro: the caches hold font files, not `fontdb` IDs. Every SVG is parsed with
++/// its own copy of the (empty) database, so an ID from one SVG is not in the
++/// next one's database, or names another face there: the text of every SVG
++/// after the first that used a font was not drawn. A cached file is now
++/// looked up in, or added to, the database at hand (`face_in`).
+ #[derive(MallocSizeOf)]
+ pub struct SvgFontResolver {
+-    /// Cache for Font to ID
+-    font_id_cache: Mutex<FxHashMap<Font, fontdb::ID>>,
+-    fallback_id_cache: Mutex<FxHashMap<char, Vec<fontdb::ID>>>,
++    /// Cache for Font to its font file and index in it.
++    font_id_cache: Mutex<FxHashMap<Font, (FontData, u32)>>,
++    fallback_id_cache: Mutex<FxHashMap<char, Vec<(FontData, u32)>>>,
+     #[conditional_malloc_size_of]
+     context: Arc<FontContext>,
+ }
+@@ -50,7 +57,10 @@ impl SvgFontResolver {
+     ) -> Option<fontdb::ID> {
+         let font_descriptor = font_to_fontdescriptor(font);
+ 
+-        for family in font.families() {
++        // zro: when none of the families is there, use the default font, as
++        // browsers do; such text was not drawn.
++        let default = [FontFamily::Serif];
++        for family in font.families().iter().chain(&default) {
+             let family_descriptor = FontFamilyDescriptor::new(
+                 fontfamily_to_singlefontfamily(family),
+                 FontSearchScope::Any,
+@@ -75,12 +85,11 @@ impl SvgFontResolver {
+             let Ok(data_and_index) = font_ref.font_data_and_index() else {
+                 continue;
+             };
+-            let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(Arc::new(
+-                data_and_index.data.clone(),
+-            )));
+-
+-            if let Some(id) = ids.get(data_and_index.index as usize).copied() {
+-                self.font_id_cache.lock().unwrap().insert(font.clone(), id);
++            if let Some(id) = face_in(database, &data_and_index.data, data_and_index.index) {
++                self.font_id_cache.lock().unwrap().insert(
++                    font.clone(),
++                    (data_and_index.data.clone(), data_and_index.index),
++                );
+                 return Some(id);
+             }
+         }
+@@ -89,6 +98,27 @@ impl SvgFontResolver {
+     }
+ }
+ 
++/// zro: the ID of face `index` of font file `data` in `database`, adding the
++/// file if the database does not have it yet.
++fn face_in(
++    database: &mut Arc<fontdb::Database>,
++    data: &FontData,
++    index: u32,
++) -> Option<fontdb::ID> {
++    let bytes = data.as_ref().as_ptr();
++    let existing = database.faces().find(|face| {
++        face.index == index &&
++            matches!(&face.source, fontdb::Source::Binary(source)
++                if (**source).as_ref().as_ptr() == bytes)
++    });
++    if let Some(face) = existing {
++        return Some(face.id);
++    }
++    let ids =
++        Arc::make_mut(database).load_font_source(fontdb::Source::Binary(Arc::new(data.clone())));
++    ids.get(index as usize).copied()
++}
++
+ fn font_to_fontdescriptor(font: &Font) -> FontDescriptor {
+     let style = match font.style() {
+         FontStyle::Normal => ServoFontStyle::normal(),
+@@ -158,11 +188,9 @@ fn fontfamily_to_singlefontfamily(family: &FontFamily) -> SingleFontFamily {
+ 
+ impl FontResolver for SvgFontResolver {
+     fn resolve(&self, font: &Font, database: &mut Arc<fontdb::Database>) -> Option<fontdb::ID> {
+-        {
+-            let id_cache = self.font_id_cache.lock().unwrap();
+-            if let Some(font_id) = id_cache.get(font) {
+-                return Some(*font_id);
+-            }
++        let cached = self.font_id_cache.lock().unwrap().get(font).cloned();
++        if let Some((data, index)) = cached {
++            return face_in(database, &data, index);
+         }
+         self.insert_into_database(font, database)
+     }
+@@ -173,13 +201,18 @@ impl FontResolver for SvgFontResolver {
+         excluded: &[fontdb::ID],
+         database: &mut Arc<fontdb::Database>,
+     ) -> Option<fontdb::ID> {
+-        {
+-            let id_cache = self.fallback_id_cache.lock().unwrap();
+-            if let Some(font_id) = id_cache
+-                .get(&character)
+-                .and_then(|font_ids| font_ids.iter().find(|font_id| !excluded.contains(font_id)))
++        let cached = self
++            .fallback_id_cache
++            .lock()
++            .unwrap()
++            .get(&character)
++            .cloned()
++            .unwrap_or_default();
++        for (data, index) in cached {
++            if let Some(id) = face_in(database, &data, index) &&
++                !excluded.contains(&id)
+             {
+-                return Some(*font_id);
++                return Some(id);
+             }
+         }
+         let fallback_options =
+@@ -211,15 +244,11 @@ impl FontResolver for SvgFontResolver {
+                     continue;
+                 };
+ 
+-                let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(
+-                    Arc::new(data_and_index.data.clone()),
+-                ));
+-
+-                let Some(id) = ids.get(data_and_index.index as usize) else {
++                let Some(id) = face_in(database, &data_and_index.data, data_and_index.index) else {
+                     continue;
+                 };
+ 
+-                if excluded.contains(id) {
++                if excluded.contains(&id) {
+                     continue;
+                 }
+ 
+@@ -228,8 +257,8 @@ impl FontResolver for SvgFontResolver {
+                     .unwrap()
+                     .entry(character)
+                     .or_default()
+-                    .push(*id);
+-                return Some(*id);
++                    .push((data_and_index.data.clone(), data_and_index.index));
++                return Some(id);
+             }
+         }
+         None
 diff --git a/lib.rs b/lib.rs
 index d590371..18595a6 100644
 --- a/lib.rs

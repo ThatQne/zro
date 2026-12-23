@@ -6,8 +6,8 @@ Servo 0.9.0 comes from crates.io. A few crates are replaced through
 ## Setup
 
 `servo-script`, `servo-script-bindings`, `servo-net`, `servo-storage`,
-`servo-allocator`, `servo-paint`, `servo-layout` and `mozangle` are not committed:
-only their `.diff` files are. After cloning, create them once:
+`servo-allocator`, `servo-paint`, `servo-layout`, `servo-fonts`, `mozangle` and
+`stylo` are not committed: only their `.diff` files are. After cloning, create them once:
 
 ```
 cargo fetch
@@ -181,10 +181,78 @@ modules on sites with strict policies such as YouTube. Search for
   element's computed `color`, as `fill="currentColor"` drew black instead of
   the text colour.
 
+- Inline SVG copies also get the computed paint of every element: `fill`,
+  `stroke`, their opacities, `stroke-width`, `fill-rule`, line caps and joins
+  and `opacity`, written where they differ from the parent's
+  (`copy_computed_paint`). Icon sets colour their SVGs from CSS classes
+  (`.icon path { fill: #1db954 }`), which the serialized copy loses, so
+  Spotify's logo and navigation icons were drawn black or not at all.
+
+- `document.all` (`dom/html/htmlallcollection.rs`). Its interface object has
+  SpiderMonkey's `JSCLASS_EMULATES_UNDEFINED`, so it is falsy, `typeof` gives
+  `"undefined"` and it equals `null`, as in every browser. Without it,
+  Polymer's sanitizer (YouTube) took the missing `document.all` as its
+  "not set" marker and replaced every falsy binding with a placeholder:
+  the mini-guide icons were empty. `length`, `item()` and `namedItem()` work;
+  indexed and named property access and calling it as a function do not.
+
+- Web Animations: `Element.animate()`, `getAnimations()` on elements and the
+  document, and the `Animation` members (`play`, `pause`, `finish`,
+  `cancel`, `reverse`, `currentTime`, `startTime`, `playbackRate`,
+  `playState`, `pending`, the `ready` and `finished` promises, `onfinish`,
+  `oncancel`, `onremove`, `persist`, `commitStyles`), behind
+  `dom_web_animations_enabled`, which the shell turns on. Stripe's home page
+  called `getAnimations()` without checking for it and showed "Unexpected
+  error". `dom/animations/animation.rs` holds the timing model (phases,
+  iterations, direction, effect easing, fill, the finished state, removal
+  of replaced animations); each animation with a target has a style
+  animation (see stylo below) that applies its keyframes at the progress
+  worked out here, updated once a frame by the document's animation manager.
+  `KeyframeEffect` now reads its timing options, the composite operation,
+  property-indexed keyframes (`{ opacity: [0, 1] }`) and computes missing
+  keyframe offsets. Simplifications: `pause()` and rate changes apply at
+  once (a `play()` waits for the next frame, as the spec's pending play
+  task does), events are plain `Event`s rather than
+  `AnimationPlaybackEvent`s, pseudo-element targets and the `offset` and
+  `composite` members of property-indexed keyframes are not supported, and
+  CSS animations and transitions are not listed by `getAnimations()`. A test
+  page (fills, easing, pause and seek, infinite alternation,
+  property-indexed and single keyframes, cancel through `getAnimations()`,
+  `finish()`, promises and events) gives the same log as Chrome, apart from
+  the order of two promises settled in the same frame, and the same
+  picture.
+
+- SVG presentation attributes holding `var()` (`fill="var(--brand, #fff)"`)
+  were dropped, as the per-property parsers reject `var()`, so such shapes
+  were black: Stripe's buttons and customer logos. They are now parsed as a
+  declaration that the cascade resolves (`parse_svg_attribute`).
+
+- The serialized copy of an inline `<svg>` also gets its used size as
+  `width` and `height` when those are missing or percentages (an `<svg>`
+  sized by CSS): drawn as a document of its own, it otherwise had a 100 by
+  100 viewport, and `x="50%"` text fell outside the box. It also gets the
+  computed font (`font-family`, `font-size`, `font-weight`, `font-style`), so
+  `<text>` uses the page's fonts, web fonts included.
+
+- SVG text (`event_loop/svg_font.rs`). The font resolver cached `fontdb` IDs,
+  but every SVG is parsed with its own copy of an empty font database: in
+  every SVG after the first that used a font, the cached ID was missing or
+  named another face, and the text was not drawn. The cache now holds the
+  font files, which are found in or added to the database at hand. A family
+  that is not installed falls back to the default font, as in browsers,
+  instead of drawing nothing.
+
 ## servo-script-bindings (`servo-script-bindings.diff`)
 
 The `loading` IDL attribute on `HTMLImageElement`, part of servo/servo#50809,
 so pages that feature-detect native lazy loading find it.
+
+`HTMLAllCollection.webidl` and `Document.all`; in the code generator,
+`HTMLAllCollection` objects get `JSCLASS_EMULATES_UNDEFINED`.
+
+The Web Animations members listed above: `Animation.webidl` (with the
+`AnimationPlayState` and `AnimationReplaceState` enums),
+`Animatable.getAnimations()` and `Document.getAnimations()`.
 
 ## servo-net (`servo-net.diff`)
 
@@ -306,6 +374,13 @@ of border, shadow, blur, backdrop-filter and animation tests unchanged.
 `ZRO_SHARED_SURFACE` overrides it, `ZRO_TILE_SIZE=<w>x<h>` the picture cache
 tile size (see the main README for why tiles stay at 1024x512).
 
+A WebGL canvas that has not presented a frame yet has no front buffer. Its
+external image lock returned texture 0, which samples as opaque black, so
+until the page drew, the canvas covered what is behind it with a black box
+(Stripe's page-sized hero canvas). `webrender_external_images.rs` locks such
+a canvas to a 1x1 transparent texture instead, made once, keeping
+WebRender's texture and unpack-buffer bindings.
+
 ## servo-layout (`servo-layout.diff`)
 
 Display lists cover the viewport and a margin, not the whole page. Every
@@ -343,10 +418,88 @@ across display lists by content (`MaskImages`), so equal icons share one
 image; once there are more than 64 or they hold more than 8 MB, those unused
 for two display lists are freed. An image that is
 missing or not loaded yet masks everything, as the specification says.
-Gradient masks and references to SVG `<mask>` elements are not drawn yet;
-such elements stay unmasked, as before. A test page of eight cases (shapes,
-`contain`, repeats, luminance, a missing image, opacity with a masked child)
-matches Chrome's screenshot.
+References to SVG `<mask>` elements are not drawn yet; such elements stay
+unmasked, as before. A test page of eight cases (shapes, `contain`, repeats,
+luminance, a missing image, opacity with a masked child) matches Chrome's
+screenshot.
+
+Gradient mask layers (`mask-image: linear-gradient(to right, transparent,
+#000 20%)`, the usual way to fade the edges of carousels and text) are drawn
+too: `gradient::resolve` now gives a gradient's geometry and colour stops
+without handing them to WebRender, and `draw_gradient` draws one tile of it
+(linear, radial, conic, repeating) for the layer. Stripe's GDP counter hid
+its next value below the line this way, and showed both. Nine cases (fades,
+circles and ellipses, stripes, conic, luminance, sized, composited) match
+Chrome.
+
+`stylesheets/servo.css` no longer has `svg > * { display: none }`. It kept
+SVG children from being laid out as HTML before inline `<svg>` became a
+replaced element; since, it only stopped style from reaching anything
+below the first level of an SVG, so the serialized copy lost the colours of
+elements inside a `<g>` (Stripe's Ford logo drew black) and
+`getComputedStyle()` reported `display: none` for SVG children. Styling the
+865 SVG elements of YouTube's home page moved its load CPU time less than
+run-to-run noise, and peak memory by 2 to 7 MB.
+
+`clip-path: polygon()`, `path()` and `shape()` were ignored, so elements
+meant to be clipped away showed: eBay's "skip to main content" link sat over
+its header. `display_list/mask.rs` (`ShapeOutline`) flattens the shape,
+curves and arcs included, and draws its coverage into an alpha mask with the
+shape's fill rule; the stacking context gets it as an image-mask clip
+(`shape_clip_chain`), as for CSS masks.
+
+`text-overflow: ellipsis` (with the pref the shell turns on): lines of a
+block with `overflow` other than `visible` that run past its end are cut at
+the last glyph that fits with the ellipsis, and the ellipsis is drawn in the
+line's style (`line::apply_text_overflow`, `ShapedTextSlice::
+truncated_to_advance` in servo-fonts). GitHub's file list and commit
+messages, Twitch's titles.
+
+CSS counters (`counters.rs`). Servo numbered list items by their position
+among siblings only and drew `counter()` as `0`, so `<ol start>`,
+`<li value>`, `reversed`, nested lists and every counter a page defines
+(Tailwind's code line numbers, numbered headings) were wrong. Before box
+construction, one pass over the flat tree in document order applies
+`counter-reset`, `counter-increment` and `counter-set` (with the pref the
+shell turns on), the implicit `list-item` counter of list items and lists,
+`start`, `reversed` and `value`, and records the text of every `counter()` /
+`counters()` in `::before` / `::after` content and the `list-item` value of
+every numbered `::marker`; box construction reads them. Counter styles
+include decimal, leading zeros, Roman, Latin and Greek letters, CJK and
+other script digits and `symbols()`. When a value changes (an item is
+inserted), the element that shows it gets box damage, so no reused box
+keeps an old number. The pass takes about half a microsecond an element, so
+it runs again only when the part of the tree being restyled has box damage,
+and on pages without counters only when that part starts using them: on a
+Wikipedia article it ran 16 times while loading instead of 104, and not
+once for animation frames. A test page of twelve cases matches Chrome, as
+does a list that gets an item inserted later.
+
+## servo-fonts (`servo-fonts.diff`)
+
+`src: local()` in `@font-face` matched the font family alone and took its
+first face, so Stack Overflow, which declares its weights and styles as
+`local("Segoe UI Bold")`, `local("Segoe UI Italic")` and so on, drew all its
+text in whichever face came first: italic. `local_face_candidates` now reads
+the style words in the local name (bold, semibold, light, italic, condensed
+and others) and picks the family's face closest in width, style and weight
+(`local_face_distance`).
+
+`ShapedTextSlice::truncated_to_advance`, for `text-overflow`.
+
+## stylo (`stylo.diff`)
+
+Animations whose timing script drives, for Web Animations. A style
+animation (`servo/animation.rs`) can be `script_driven`: script keeps its
+state at `Paused(progress)`, with the effect's easing already applied, and
+its fill mode at `both` while the effect applies; the style no longer
+cancels it when `animation-name` does not list it, and it asks for animation
+ticks while `script_ticking`. Script cannot build its keyframes, which need
+the element's style, so it queues a `ScriptAnimationRequest` in the
+element's `ElementAnimationSet::pending_script`, and the next restyle of the
+element (`matching.rs`, `start_script_animations`) computes the keyframes as
+for `@keyframes`, with each keyframe's easing as its
+`animation-timing-function`.
 
 ## mozangle (`mozangle.diff`)
 

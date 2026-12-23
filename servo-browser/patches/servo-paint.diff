@@ -262,3 +262,93 @@ index 0000000..ccfd24b
 +        let _ = std::fs::remove_file(self.path(binary.source_digest()));
 +    }
 +}
+diff --git a/webrender_external_images.rs b/webrender_external_images.rs
+index 66ad199..56fcf95 100644
+--- a/webrender_external_images.rs
++++ b/webrender_external_images.rs
+@@ -21,6 +21,8 @@ pub struct WebGLExternalImages {
+     swap_chains: SwapChains<WebGLContextId, Device>,
+     busy_webgl_context_map: WebGLContextBusyMap,
+     locked_front_buffers: FxHashMap<WebGLContextId, SurfaceTexture>,
++    /// zro: a 1x1 transparent texture, shown for a context that has no frame yet.
++    empty_texture: Option<u32>,
+ }
+ 
+ impl WebGLExternalImages {
+@@ -36,9 +38,64 @@ impl WebGLExternalImages {
+             swap_chains,
+             busy_webgl_context_map,
+             locked_front_buffers: FxHashMap::default(),
++            empty_texture: None,
+         }
+     }
+ 
++    /// zro: A WebGL canvas that has not presented a frame yet (nothing drawn, or
++    /// drawn only after its first animation frame) has no front buffer. Its
++    /// lock returned texture 0, which samples as opaque black, so the canvas
++    /// covered what is behind it with a black box until the page drew; in
++    /// browsers a new canvas is transparent black. Stripe's home page has a
++    /// page-sized WebGL canvas over a white hero. Lock such a canvas to this
++    /// transparent texture instead. It is made once, keeping WebRender's
++    /// texture and unpack buffer bindings, as WebRender is mid-frame here.
++    #[expect(unsafe_code)]
++    fn empty_texture(&mut self) -> u32 {
++        if let Some(texture) = self.empty_texture {
++            return texture;
++        }
++        use gleam::gl;
++        let api = self.rendering_context.gleam_gl_api();
++        let mut texture_binding = [0];
++        let mut unpack_buffer = [0];
++        // SAFETY: each query writes one integer.
++        unsafe {
++            api.get_integer_v(gl::TEXTURE_BINDING_2D, &mut texture_binding);
++            api.get_integer_v(gl::PIXEL_UNPACK_BUFFER_BINDING, &mut unpack_buffer);
++        }
++        if unpack_buffer[0] != 0 {
++            api.bind_buffer(gl::PIXEL_UNPACK_BUFFER, 0);
++        }
++        let texture = api.gen_textures(1)[0];
++        api.bind_texture(gl::TEXTURE_2D, texture);
++        for (name, value) in [
++            (gl::TEXTURE_MIN_FILTER, gl::LINEAR),
++            (gl::TEXTURE_MAG_FILTER, gl::LINEAR),
++            (gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE),
++            (gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE),
++        ] {
++            api.tex_parameter_i(gl::TEXTURE_2D, name, value as i32);
++        }
++        api.tex_image_2d(
++            gl::TEXTURE_2D,
++            0,
++            gl::RGBA as i32,
++            1,
++            1,
++            0,
++            gl::RGBA,
++            gl::UNSIGNED_BYTE,
++            Some(&[0; 4]),
++        );
++        api.bind_texture(gl::TEXTURE_2D, texture_binding[0] as u32);
++        if unpack_buffer[0] != 0 {
++            api.bind_buffer(gl::PIXEL_UNPACK_BUFFER, unpack_buffer[0] as u32);
++        }
++        self.empty_texture = Some(texture);
++        texture
++    }
++
+     fn lock_swap_chain(&mut self, id: WebGLContextId) -> Option<(u32, Size2D<i32>)> {
+         debug!("... locking chain {:?}", id);
+ 
+@@ -81,7 +138,10 @@ impl WebGLExternalImages {
+ 
+ impl WebRenderExternalImageApi for WebGLExternalImages {
+     fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, Size2D<i32>) {
+-        let (texture_id, size) = self.lock_swap_chain(WebGLContextId(id)).unwrap_or_default();
++        let (texture_id, size) = match self.lock_swap_chain(WebGLContextId(id)) {
++            Some(locked) => locked,
++            None => (self.empty_texture(), Size2D::new(1, 1)),
++        };
+         (ExternalImageSource::NativeTexture(texture_id), size)
+     }
+ 

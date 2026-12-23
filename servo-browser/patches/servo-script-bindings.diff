@@ -1,3 +1,177 @@
+diff --git a/codegen/Bindings.conf b/codegen/Bindings.conf
+index 8c9c17a..b6f2461 100644
+--- a/codegen/Bindings.conf
++++ b/codegen/Bindings.conf
+@@ -286,6 +286,7 @@ DOMInterfaces = {
+     'additionalTraits': ["crate::interfaces::DocumentHelpers"],
+     'cx': [
+         'AdoptNode',
++        'All',
+         'Anchors',
+         'Append',
+         'Applets',
+@@ -724,6 +725,11 @@ DOMInterfaces = {
+     'cx_no_gc': ['Length', 'Item', 'IndexedGetter', 'NamedGetter', 'NamedItem'],
+ },
+ 
++'HTMLAllCollection': {
++    'cx_no_gc': ['Length'],
++    'cx': ['Item', 'NamedItem'],
++},
++
+ 'HTMLCanvasElement': {
+     'cx': ['CaptureStream', 'GetContext', 'TransferControlToOffscreen'],
+     'weakReferenceable': True,
+@@ -1154,6 +1160,10 @@ DOMInterfaces = {
+     'cx': ['EnumerateDevices'],
+ },
+ 
++'Animation': {
++    'cx': ['Cancel', 'Finish', 'Play', 'Pause', 'Reverse', 'UpdatePlaybackRate', 'SetCurrentTime', 'SetStartTime', 'SetPlaybackRate', 'Ready', 'Finished', 'CommitStyles', 'Persist', 'SetEffect', 'SetTimeline'],
++},
++
+ 'MediaList': {
+     'no_gc': ['AppendMedium', 'DeleteMedium', 'SetMediaText'],
+ },
+diff --git a/codegen/codegen.py b/codegen/codegen.py
+index 762c6e5..2f35462 100644
+--- a/codegen/codegen.py
++++ b/codegen/codegen.py
+@@ -2712,6 +2712,11 @@ class CGDOMJSClass(CGThing):
+                 args["resolveHook"] = "Some(resolve_global)"
+                 args["mayResolveHook"] = "Some(may_resolve_global)"
+             args["traceHook"] = "js::jsapi::JS_GlobalObjectTraceHook"
++        if self.descriptor.interface.identifier.name == "HTMLAllCollection":
++            # zro: `document.all` is falsy, typeof "undefined" and == null
++            # (HTML [[IsHTMLDDA]]); SpiderMonkey does that for classes with
++            # this flag.
++            args["flags"] += " | js::jsapi::JSCLASS_EMULATES_UNDEFINED"
+         return f"""
+ static CLASS_OPS: ThreadUnsafeOnceLock<JSClassOps> = ThreadUnsafeOnceLock::new();
+ pub static Class: ThreadUnsafeOnceLock<DOMJSClass> = ThreadUnsafeOnceLock::new();
+diff --git a/webidls/Animatable.webidl b/webidls/Animatable.webidl
+index d658e87..909f75c 100644
+--- a/webidls/Animatable.webidl
++++ b/webidls/Animatable.webidl
+@@ -8,7 +8,9 @@ interface mixin Animatable {
+     [Pref="dom_web_animations_enabled"]
+     Animation           animate(object? keyframes ,
+                                 optional (unrestricted double or KeyframeAnimationOptions) options = {});
+-    // sequence<Animation> getAnimations(optional GetAnimationsOptions options = {});
++    // zro: implemented.
++    [Pref="dom_web_animations_enabled"]
++    sequence<Animation> getAnimations(optional GetAnimationsOptions options = {});
+ };
+ 
+ dictionary KeyframeAnimationOptions : KeyframeEffectOptions {
+diff --git a/webidls/Animation.webidl b/webidls/Animation.webidl
+index c0f4bbd..238cbba 100644
+--- a/webidls/Animation.webidl
++++ b/webidls/Animation.webidl
+@@ -8,27 +8,35 @@
+ interface Animation : EventTarget {
+   constructor(optional AnimationEffect? effect = null,
+               optional AnimationTimeline? timeline);
+-  //          attribute DOMString                id;
++  // zro: the timing model is implemented in script; style applies the
++  // keyframes at the progress script works out (see dom/animations/animation.rs).
++              attribute DOMString                id;
+               attribute AnimationEffect?         effect;
+               attribute AnimationTimeline?       timeline;
+-  //          attribute double?                  startTime;
+-  //          attribute double?                  currentTime;
+-  //          attribute double                   playbackRate;
+-  // readonly attribute AnimationPlayState       playState;
+-  // readonly attribute AnimationReplaceState    replaceState;
+-  // readonly attribute boolean                  pending;
+-  // readonly attribute Promise<Animation>       ready;
+-  // readonly attribute Promise<Animation>       finished;
+-  //          attribute EventHandler             onfinish;
+-  //          attribute EventHandler             oncancel;
+-  //          attribute EventHandler             onremove;
+-  // undefined cancel();
+-  // undefined finish();
+-  // undefined play();
+-  // undefined pause();
+-  // undefined updatePlaybackRate(double playbackRate);
+-  // undefined reverse();
+-  // undefined persist();
+-  // [CEReactions]
+-  // undefined commitStyles();
++              attribute double?                  startTime;
++  [SetterThrows] attribute double?               currentTime;
++              attribute double                   playbackRate;
++  readonly attribute AnimationPlayState       playState;
++  readonly attribute AnimationReplaceState    replaceState;
++  readonly attribute boolean                  pending;
++  readonly attribute Promise<Animation>       ready;
++  readonly attribute Promise<Animation>       finished;
++              attribute EventHandler             onfinish;
++              attribute EventHandler             oncancel;
++              attribute EventHandler             onremove;
++  undefined cancel();
++  [Throws] undefined finish();
++  [Throws] undefined play();
++  [Throws] undefined pause();
++  undefined updatePlaybackRate(double playbackRate);
++  [Throws] undefined reverse();
++  undefined persist();
++  [CEReactions, Throws]
++  undefined commitStyles();
+ };
++
++// https://drafts.csswg.org/web-animations-1/#the-animationplaystate-enumeration
++enum AnimationPlayState { "idle", "running", "paused", "finished" };
++
++// https://drafts.csswg.org/web-animations-1/#the-animationreplacestate-enumeration
++enum AnimationReplaceState { "active", "removed", "persisted" };
+diff --git a/webidls/Document.webidl b/webidls/Document.webidl
+index f7543e8..5264282 100644
+--- a/webidls/Document.webidl
++++ b/webidls/Document.webidl
+@@ -194,7 +194,8 @@ partial interface Document {
+   undefined releaseEvents();
+ 
+   // Tracking issue for document.all: https://github.com/servo/servo/issues/7396
+-  // readonly attribute HTMLAllCollection all;
++  // zro: implemented (HTMLAllCollection.webidl).
++  [SameObject] readonly attribute HTMLAllCollection all;
+ };
+ 
+ // https://fullscreen.spec.whatwg.org/#api
+@@ -244,3 +245,9 @@ partial interface Document {
+   [Throws]
+   static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
+ };
++
++// https://drafts.csswg.org/web-animations-1/#extensions-to-the-documentorshadowroot-interface-mixin
++// zro: implemented.
++partial interface Document {
++  [Pref="dom_web_animations_enabled"] sequence<Animation> getAnimations();
++};
+diff --git a/webidls/HTMLAllCollection.webidl b/webidls/HTMLAllCollection.webidl
+new file mode 100644
+index 0000000..371b426
+--- /dev/null
++++ b/webidls/HTMLAllCollection.webidl
+@@ -0,0 +1,17 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://html.spec.whatwg.org/multipage/#the-htmlallcollection-interface
++//
++// zro: `document.all`. The object is falsy, `typeof` "undefined" and
++// `== null` ([[IsHTMLDDA]]): its JS class carries JSCLASS_EMULATES_UNDEFINED
++// (codegen.py). The indexed/named getters and the legacy caller are left
++// out (they would need a proxy class that also emulates undefined); `item()`
++// and `namedItem()` cover the same lookups.
++[Exposed=Window]
++interface HTMLAllCollection {
++  readonly attribute unsigned long length;
++  (HTMLCollection or Element)? namedItem(DOMString name);
++  (HTMLCollection or Element)? item(optional DOMString nameOrIndex);
++};
 diff --git a/webidls/HTMLImageElement.webidl b/webidls/HTMLImageElement.webidl
 index 83b2929..9186115 100644
 --- a/webidls/HTMLImageElement.webidl

@@ -1,8 +1,19 @@
 diff --git a/context.rs b/context.rs
-index 4918a59..cb3ba7b 100644
+index 4918a59..d01e747 100644
 --- a/context.rs
 +++ b/context.rs
-@@ -140,6 +140,9 @@ pub(crate) struct ImageResolver {
+@@ -63,6 +63,10 @@ pub(crate) struct LayoutContext<'a> {
+ 
+     /// The device dimensions on which this layout is running, in device pixels.
+     pub device_size: Size2D<f32, DevicePixel>,
++
++    /// zro: counter values for this layout (`counters.rs`), set after styling
++    /// and before box construction.
++    pub counters: std::sync::OnceLock<std::sync::Arc<crate::counters::CounterMap>>,
+ }
+ 
+ impl LayoutContext<'_> {
+@@ -140,6 +144,9 @@ pub(crate) struct ImageResolver {
  
      /// The current animation timeline value used to properly initialize animating images.
      pub animation_timeline_value: f64,
@@ -12,6 +23,772 @@ index 4918a59..cb3ba7b 100644
  }
  
  impl Drop for ImageResolver {
+diff --git a/counters.rs b/counters.rs
+new file mode 100644
+index 0000000..30bd918
+--- /dev/null
++++ b/counters.rs
+@@ -0,0 +1,760 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: CSS counters (<https://drafts.csswg.org/css-lists-3/#auto-numbering>).
++//!
++//! Upstream Servo renders every counter as 0, so every `<ol>` read "0. 0. 0."
++//! and author counters (`counter-increment` + `content: counter(x)`) never
++//! advanced. Counter values depend on everything before an element in tree
++//! order, while box construction runs in parallel and incrementally, so the
++//! values are worked out here in one ordered walk over the flat tree after
++//! styling and before box construction. The walk records, for each
++//! pseudo-element that shows counters, the text of each `counter()` /
++//! `counters()` item (or of the whole list marker), and box construction reads
++//! it from [`CounterMap`]. When a value differs from the previous layout's,
++//! the element that shows it gets box damage, so no reused box keeps an old
++//! number.
++//!
++//! The walk touches every element (about half a microsecond each, mostly
++//! memory latency), so it only runs again when something under the style
++//! dirty root has box damage (nodes added or removed, `display` or counter
++//! properties changed); on pages without counters, only when that damaged
++//! part starts using them ([`needs_walk`]).
++
++use std::collections::HashMap;
++
++use layout_api::{
++    LayoutDamage, LayoutElement, LayoutElementType, LayoutNode, LayoutNodeType,
++    PseudoElementChain,
++};
++use script::layout_dom::ServoLayoutNode;
++use style::context::SharedStyleContext;
++use style::counter_style::{CounterStyle, Symbol, SymbolsType};
++use style::dom::OpaqueNode;
++use style::properties::ComputedValues;
++use style::dom::TElement;
++use style::selector_parser::{PseudoElement, RestyleDamage};
++use style::properties::longhands::list_style_type::computed_value::T as ListStyleType;
++use style::values::generics::counters::{Content, ContentItem};
++use stylo_atoms::{Atom, atom};
++use web_atoms::{LocalName, local_name, ns};
++
++pub(crate) type CounterKey = (OpaqueNode, PseudoElementChain);
++
++/// Counter text for each `::before` / `::after` that shows counters (one
++/// string per `counter()` / `counters()` content item, in order), and the
++/// `list-item` value of each numbered list item's `::marker`.
++#[derive(Debug, Default, PartialEq)]
++pub(crate) struct CounterMap {
++    texts: HashMap<CounterKey, Box<[String]>>,
++    markers: HashMap<CounterKey, i32>,
++}
++
++impl CounterMap {
++    pub(crate) fn get(&self, node: OpaqueNode, chain: PseudoElementChain) -> Option<&[String]> {
++        self.texts.get(&(node, chain)).map(|strings| &**strings)
++    }
++
++    /// The `list-item` value for a `::marker`.
++    pub(crate) fn marker(&self, node: OpaqueNode, chain: PseudoElementChain) -> Option<i32> {
++        self.markers.get(&(node, chain)).copied()
++    }
++
++    fn changed(&self, other: &Self, key: &CounterKey) -> bool {
++        self.texts.get(key) != other.texts.get(key) ||
++            self.markers.get(key) != other.markers.get(key)
++    }
++}
++
++struct Instance {
++    value: i32,
++    /// Depth of the element (or pseudo-element) that created the counter. The
++    /// counter is in scope for that element's following siblings and their
++    /// descendants, so it goes away when the walk leaves its parent.
++    depth: u32,
++    reversed: bool,
++}
++
++struct Walk<'a, 'dom> {
++    context: &'a SharedStyleContext<'a>,
++    counters: HashMap<Atom, Vec<Instance>>,
++    /// Every instance created, in order, so leaving an element can drop the
++    /// ones its children created.
++    created: Vec<(u32, Atom)>,
++    out: CounterMap,
++    /// The element each entry of `out` belongs to.
++    origins: Vec<(CounterKey, ServoLayoutNode<'dom>)>,
++    /// Whether any element sets `counter-reset`, `counter-increment` or
++    /// `counter-set`.
++    explicit: bool,
++    list_item: Atom,
++}
++
++/// The counters of the last walk.
++pub(crate) struct CounterState {
++    pub map: std::sync::Arc<CounterMap>,
++    /// Whether the page uses counters at all; if not, a change can only
++    /// matter where it adds them.
++    pub active: bool,
++}
++
++/// Work out every counter value in the document. Also returns the element
++/// each value belongs to, for [`damage_changed`], and whether the page uses
++/// counters ([`CounterState::active`]).
++pub(crate) fn compute<'dom>(
++    context: &SharedStyleContext,
++    root: ServoLayoutNode<'dom>,
++) -> (CounterMap, Vec<(CounterKey, ServoLayoutNode<'dom>)>, bool) {
++    let mut walk = Walk {
++        context,
++        counters: HashMap::new(),
++        created: Vec::new(),
++        out: CounterMap::default(),
++        origins: Vec::new(),
++        explicit: false,
++        list_item: Atom::from("list-item"),
++    };
++    walk.element(root, 0);
++    let active = walk.explicit || !walk.out.texts.is_empty() || !walk.out.markers.is_empty();
++    (walk.out, walk.origins, active)
++}
++
++fn shows_number(style: &ComputedValues) -> bool {
++    style.get_box().display.is_list_item() &&
++        match &style.get_list().list_style_type.0 {
++            CounterStyle::None | CounterStyle::String(_) => false,
++            CounterStyle::Name(name) => !matches!(
++                name.0,
++                atom!("disc") |
++                    atom!("circle") |
++                    atom!("square") |
++                    atom!("disclosure-open") |
++                    atom!("disclosure-closed")
++            ),
++            CounterStyle::Symbols { .. } => true,
++        }
++}
++
++fn uses_counters(style: &ComputedValues) -> bool {
++    let counters = style.get_counters();
++    !counters.counter_reset.is_empty() ||
++        !counters.counter_increment.is_empty() ||
++        !counters.counter_set.is_empty() ||
++        shows_number(style)
++}
++
++fn shows_counter(style: &ComputedValues) -> bool {
++    match &style.get_counters().content {
++        Content::Items(items) => items.items.iter().any(|item| {
++            matches!(item, ContentItem::Counter(..) | ContentItem::Counters(..))
++        }),
++        _ => false,
++    }
++}
++
++/// Whether anything in the subtree uses counters.
++fn subtree_uses_counters(context: &SharedStyleContext, node: ServoLayoutNode) -> bool {
++    let Some(element) = node.as_element() else {
++        return false;
++    };
++    if element.style_data().is_none() {
++        return false;
++    }
++    let style = element.style(context);
++    if style.get_box().display.is_none() {
++        return false;
++    }
++    if uses_counters(&style) {
++        return true;
++    }
++    for pseudo in [PseudoElement::Before, PseudoElement::After] {
++        if let Some(pseudo_element) = element.with_pseudo(pseudo) {
++            let pseudo_style = pseudo_element.style(context);
++            if uses_counters(&pseudo_style) || shows_counter(&pseudo_style) {
++                return true;
++            }
++        }
++    }
++    node.flat_tree_children()
++        .any(|child| subtree_uses_counters(context, child))
++}
++
++/// Whether counter values may have changed since the last walk: some element
++/// under the style dirty root has box damage and the page uses counters, or
++/// the damaged part does.
++#[expect(unsafe_code)]
++pub(crate) fn needs_walk(
++    context: &SharedStyleContext,
++    dirty_root: ServoLayoutNode,
++    active: bool,
++) -> bool {
++    let Some(element) = dirty_root.as_element() else {
++        return false;
++    };
++    if element.style_data().is_none() {
++        return false;
++    }
++    let damage = LayoutDamage::from(element.element_data().damage);
++    if damage.intersects(LayoutDamage::DescendantHasBoxDamage) {
++        return active || subtree_uses_counters(context, dirty_root);
++    }
++    let style_element = unsafe { element.dangerous_style_element() };
++    if !style_element.has_dirty_descendants() {
++        return false;
++    }
++    dirty_root
++        .flat_tree_children()
++        .any(|child| needs_walk(context, child, active))
++}
++
++/// Give box damage to every element whose counter text changed since the
++/// last layout, and mark the path to it (and to the style dirty root) as
++/// having dirty descendants so the damage walk from the root reaches it.
++/// Returns whether anything changed; the damage walk must then start at the
++/// root.
++#[expect(unsafe_code)]
++pub(crate) fn damage_changed<'dom>(
++    previous: &CounterMap,
++    current: &CounterMap,
++    origins: &[(CounterKey, ServoLayoutNode<'dom>)],
++    dirty_root: ServoLayoutNode<'dom>,
++) -> bool {
++    let mark_path = |node: ServoLayoutNode<'dom>| {
++        let mut parent = unsafe { node.dangerous_flat_tree_parent() };
++        while let Some(ancestor) = parent {
++            if let Some(element) = ancestor.as_element() {
++                let style_element = unsafe { element.dangerous_style_element() };
++                if style_element.has_dirty_descendants() {
++                    break;
++                }
++                unsafe { style_element.set_dirty_descendants() };
++            }
++            parent = unsafe { ancestor.dangerous_flat_tree_parent() };
++        }
++    };
++    let mut changed = false;
++    for (key, node) in origins {
++        if !previous.changed(current, key) {
++            continue;
++        }
++        let Some(element) = node.as_element() else {
++            continue;
++        };
++        element
++            .element_data_mut()
++            .damage
++            .insert(RestyleDamage::from(LayoutDamage::DescendantHasBoxDamage));
++        mark_path(*node);
++        changed = true;
++    }
++    if changed {
++        mark_path(dirty_root);
++    }
++    changed
++}
++
++fn html_element_is(node: ServoLayoutNode, names: &[LocalName]) -> bool {
++    let Some(element) = node.as_html_element() else {
++        return false;
++    };
++    names.contains(element.local_name())
++}
++
++fn integer_attribute(node: ServoLayoutNode, name: &LocalName) -> Option<i32> {
++    let element = node.as_html_element()?;
++    let value = element.attribute_as_str(&ns!(), name)?;
++    value.trim().parse::<i32>().ok()
++}
++
++impl<'dom> Walk<'_, 'dom> {
++    /// <https://drafts.csswg.org/css-lists-3/#instantiate-counter>
++    fn instantiate(&mut self, name: &Atom, value: i32, depth: u32, reversed: bool) {
++        let stack = self.counters.entry(name.clone()).or_default();
++        // A counter created by this element or a previous sibling is replaced.
++        if let Some(top) = stack.last_mut() {
++            if top.depth == depth {
++                top.value = value;
++                top.reversed = reversed;
++                return;
++            }
++        }
++        stack.push(Instance {
++            value,
++            depth,
++            reversed,
++        });
++        self.created.push((depth, name.clone()));
++    }
++
++    fn innermost(&mut self, name: &Atom, depth: u32) -> &mut Instance {
++        if self.counters.get(name).is_none_or(|stack| stack.is_empty()) {
++            self.instantiate(name, 0, depth, false);
++        }
++        self.counters
++            .get_mut(name)
++            .and_then(|stack| stack.last_mut())
++            .expect("just instantiated")
++    }
++
++    /// Drop the counters created below `depth`.
++    fn leave(&mut self, depth: u32) {
++        while self
++            .created
++            .last()
++            .is_some_and(|(created_depth, _)| *created_depth > depth)
++        {
++            let (_, name) = self.created.pop().unwrap();
++            if let Some(stack) = self.counters.get_mut(&name) {
++                stack.pop();
++            }
++        }
++    }
++
++    /// Apply `counter-reset`, `counter-increment` and `counter-set` (plus the
++    /// implicit `list-item` ones) for an element or pseudo-element at `depth`.
++    fn apply(&mut self, style: &ComputedValues, node: Option<ServoLayoutNode<'dom>>, depth: u32) {
++        let counters = style.get_counters();
++        let list_item = self.list_item.clone();
++        let is_list_item = style.get_box().display.is_list_item();
++
++        self.explicit |= !counters.counter_reset.is_empty() ||
++            !counters.counter_increment.is_empty() ||
++            !counters.counter_set.is_empty();
++
++        let mut reset_list_item = false;
++        for pair in counters.counter_reset.iter() {
++            let name = &pair.name.0;
++            reset_list_item |= *name == list_item;
++            let value = if pair.is_reversed && pair.value == i32::MIN {
++                node.map_or(0, |node| self.reversed_start(node, name))
++            } else {
++                pair.value
++            };
++            self.instantiate(name, value, depth, pair.is_reversed);
++        }
++
++        // HTML list owners start a new `list-item` count (`<ol start reversed>`).
++        if let Some(node) = node {
++            if !reset_list_item &&
++                html_element_is(
++                    node,
++                    &[
++                        local_name!("ol"),
++                        local_name!("ul"),
++                        local_name!("menu"),
++                        local_name!("dir"),
++                    ],
++                )
++            {
++                let is_ol = html_element_is(node, &[local_name!("ol")]);
++                let reversed = is_ol &&
++                    node.as_html_element().is_some_and(|element| {
++                        element
++                            .attribute(&ns!(), &local_name!("reversed"))
++                            .is_some()
++                    });
++                let start = if is_ol {
++                    integer_attribute(node, &local_name!("start"))
++                } else {
++                    None
++                };
++                let value = match (reversed, start) {
++                    (false, Some(start)) => start.saturating_sub(1),
++                    (false, None) => 0,
++                    (true, Some(start)) => start.saturating_add(1),
++                    (true, None) => self.reversed_start(node, &list_item),
++                };
++                self.instantiate(&list_item, value, depth, reversed);
++            }
++        }
++
++        let mut list_item_named = false;
++        for pair in counters.counter_increment.iter() {
++            list_item_named |= pair.name.0 == list_item;
++            let instance = self.innermost(&pair.name.0, depth);
++            instance.value = instance.value.wrapping_add(pair.value);
++        }
++        list_item_named |= counters
++            .counter_set
++            .iter()
++            .any(|pair| pair.name.0 == list_item);
++        if is_list_item && !list_item_named {
++            let instance = self.innermost(&list_item, depth);
++            let step = if instance.reversed { -1 } else { 1 };
++            instance.value = instance.value.wrapping_add(step);
++        }
++
++        let mut set_list_item = false;
++        for pair in counters.counter_set.iter() {
++            set_list_item |= pair.name.0 == list_item;
++            self.innermost(&pair.name.0, depth).value = pair.value;
++        }
++        // `<li value>`.
++        if let Some(node) = node {
++            if is_list_item && !set_list_item && html_element_is(node, &[local_name!("li")]) {
++                if let Some(value) = integer_attribute(node, &local_name!("value")) {
++                    self.innermost(&list_item, depth).value = value;
++                }
++            }
++        }
++    }
++
++    /// The start of a `reversed()` counter: one more than the number of list
++    /// items among the element's children.
++    fn reversed_start(&self, node: ServoLayoutNode<'dom>, _name: &Atom) -> i32 {
++        let items = node
++            .flat_tree_children()
++            .filter(|child| {
++                child.as_element().is_some_and(|element| {
++                    element.style_data().is_some() &&
++                        element
++                            .style(self.context)
++                            .get_box()
++                            .display
++                            .is_list_item()
++                })
++            })
++            .count();
++        i32::try_from(items).unwrap_or(i32::MAX - 1) + 1
++    }
++
++    fn values(&mut self, name: &Atom, depth: u32) -> Vec<i32> {
++        self.innermost(name, depth);
++        self.counters
++            .get(name)
++            .map(|stack| stack.iter().map(|instance| instance.value).collect())
++            .unwrap_or_default()
++    }
++
++    /// Record the text of the counters in a pseudo-element's `content`.
++    fn content(
++        &mut self,
++        style: &ComputedValues,
++        key: CounterKey,
++        origin: ServoLayoutNode<'dom>,
++        depth: u32,
++    ) {
++        let Content::Items(items) = &style.get_counters().content else {
++            return;
++        };
++        let mut strings = Vec::new();
++        for item in items.items.iter() {
++            match item {
++                ContentItem::Counter(name, counter_style) => {
++                    let value = self.innermost(&name.0, depth).value;
++                    strings.push(represent(value, counter_style));
++                },
++                ContentItem::Counters(name, separator, counter_style) => {
++                    let values = self.values(&name.0, depth);
++                    let parts: Vec<String> = values
++                        .iter()
++                        .map(|value| represent(*value, counter_style))
++                        .collect();
++                    strings.push(parts.join(&**separator));
++                },
++                _ => {},
++            }
++        }
++        if !strings.is_empty() {
++            self.out.texts.insert(key, strings.into_boxed_slice());
++            self.origins.push((key, origin));
++        }
++    }
++
++    fn pseudo(&mut self, node: ServoLayoutNode<'dom>, pseudo: PseudoElement, depth: u32) {
++        let Some(pseudo_node) = node.with_pseudo(pseudo) else {
++            return;
++        };
++        let Some(element) = pseudo_node.as_element() else {
++            return;
++        };
++        let style = element.style(self.context);
++        if style.ineffective_content_property() || style.get_box().display.is_none() {
++            return;
++        }
++        self.apply(&style, None, depth);
++        let key = (pseudo_node.opaque(), pseudo_node.pseudo_element_chain());
++        self.content(&style, key, node, depth);
++    }
++
++    fn marker(&mut self, node: ServoLayoutNode<'dom>, style: &ComputedValues, depth: u32) {
++        // Glyph and image markers don't show a number.
++        if !shows_number(style) {
++            return;
++        }
++        // The marker's own style is computed lazily, which is costly for
++        // every list item on every layout, so only its `list-item` value is
++        // kept; box construction formats it with the marker's style.
++        let Some(marker_node) = node.with_pseudo(PseudoElement::Marker) else {
++            return;
++        };
++        let key = (marker_node.opaque(), marker_node.pseudo_element_chain());
++        let list_item = self.list_item.clone();
++        let value = self.innermost(&list_item, depth + 1).value;
++        self.out.markers.insert(key, value);
++        self.origins.push((key, node));
++    }
++
++    fn element(&mut self, node: ServoLayoutNode<'dom>, depth: u32) {
++        let Some(element) = node.as_element() else {
++            return;
++        };
++        if element.style_data().is_none() {
++            return;
++        }
++        let style = element.style(self.context);
++        let display = style.get_box().display;
++        if display.is_none() {
++            return;
++        }
++
++        self.apply(&style, Some(node), depth);
++        if display.is_list_item() {
++            self.marker(node, &style, depth);
++        }
++
++        // Children of replaced elements and form controls don't render as
++        // boxes of their own.
++        let skip_children = matches!(
++            node.type_id(),
++            Some(LayoutNodeType::Element(
++                LayoutElementType::HTMLCanvasElement |
++                    LayoutElementType::HTMLIFrameElement |
++                    LayoutElementType::HTMLImageElement |
++                    LayoutElementType::HTMLInputElement |
++                    LayoutElementType::HTMLMediaElement |
++                    LayoutElementType::HTMLObjectElement |
++                    LayoutElementType::HTMLSelectElement |
++                    LayoutElementType::HTMLTextAreaElement |
++                    LayoutElementType::SVGSVGElement
++            ))
++        );
++        if !skip_children {
++            self.pseudo(node, PseudoElement::Before, depth + 1);
++            for child in node.flat_tree_children() {
++                self.element(child, depth + 1);
++            }
++            self.pseudo(node, PseudoElement::After, depth + 1);
++        }
++
++        self.leave(depth);
++    }
++}
++
++/// <https://drafts.csswg.org/css-lists/#marker-string>, for a counter value.
++pub(crate) fn marker_string_for_value(list_style_type: &ListStyleType, value: i32) -> Option<String> {
++    let suffix = match &list_style_type.0 {
++        CounterStyle::None => return None,
++        CounterStyle::String(string) => return Some(string.to_string()),
++        CounterStyle::Name(name) => match name.0 {
++            atom!("disc") |
++            atom!("circle") |
++            atom!("square") |
++            atom!("disclosure-open") |
++            atom!("disclosure-closed") => " ",
++            atom!("hiragana") |
++            atom!("hiragana-iroha") |
++            atom!("katakana") |
++            atom!("katakana-iroha") |
++            atom!("cjk-decimal") |
++            atom!("cjk-earthly-branch") |
++            atom!("cjk-heavenly-stem") |
++            atom!("japanese-informal") |
++            atom!("japanese-formal") |
++            atom!("simp-chinese-informal") |
++            atom!("simp-chinese-formal") |
++            atom!("trad-chinese-informal") |
++            atom!("trad-chinese-formal") |
++            atom!("cjk-ideographic") => "\u{3001}",
++            atom!("korean-hangul-formal") |
++            atom!("korean-hanja-informal") |
++            atom!("korean-hanja-formal") => ", ",
++            atom!("ethiopic-numeric") => "/ ",
++            _ => ". ",
++        },
++        CounterStyle::Symbols { .. } => " ",
++    };
++    Some(format!("{}{}", represent(value, &list_style_type.0), suffix))
++}
++
++fn symbol_str(symbol: &Symbol) -> &str {
++    match symbol {
++        Symbol::String(string) => string,
++        Symbol::Ident(ident) => &ident.0,
++    }
++}
++
++fn decimal(value: i32) -> String {
++    value.to_string()
++}
++
++/// Positional notation with the given digits (`digits[0]` is zero).
++fn numeric<S: AsRef<str>>(value: i32, digits: &[S]) -> String {
++    let base = digits.len() as u64;
++    if base < 2 {
++        return decimal(value);
++    }
++    let mut magnitude = value.unsigned_abs() as u64;
++    let mut out = Vec::new();
++    loop {
++        out.push(digits[(magnitude % base) as usize].as_ref());
++        magnitude /= base;
++        if magnitude == 0 {
++            break;
++        }
++    }
++    out.reverse();
++    let body = out.concat();
++    if value < 0 { format!("-{body}") } else { body }
++}
++
++/// Bijective base-n (a, b, ..., z, aa, ab, ...), for values from 1.
++fn alphabetic<S: AsRef<str>>(value: i32, letters: &[S]) -> String {
++    let base = letters.len() as u64;
++    if value < 1 || base < 2 {
++        return decimal(value);
++    }
++    let mut magnitude = value as u64;
++    let mut out = Vec::new();
++    while magnitude > 0 {
++        magnitude -= 1;
++        out.push(letters[(magnitude % base) as usize].as_ref());
++        magnitude /= base;
++    }
++    out.reverse();
++    out.concat()
++}
++
++fn roman(value: i32, upper: bool) -> String {
++    if !(1..=3999).contains(&value) {
++        return decimal(value);
++    }
++    const TABLE: [(i32, &str); 13] = [
++        (1000, "m"),
++        (900, "cm"),
++        (500, "d"),
++        (400, "cd"),
++        (100, "c"),
++        (90, "xc"),
++        (50, "l"),
++        (40, "xl"),
++        (10, "x"),
++        (9, "ix"),
++        (5, "v"),
++        (4, "iv"),
++        (1, "i"),
++    ];
++    let mut rest = value;
++    let mut out = String::new();
++    for (amount, letters) in TABLE {
++        while rest >= amount {
++            out.push_str(letters);
++            rest -= amount;
++        }
++    }
++    if upper { out.to_uppercase() } else { out }
++}
++
++/// Decimal digits in a script whose digits are consecutive code points.
++fn script_digits(value: i32, zero: char) -> String {
++    let digits: Vec<String> = (0..10)
++        .map(|offset| char::from_u32(zero as u32 + offset).unwrap_or('0').to_string())
++        .collect();
++    numeric(value, &digits)
++}
++
++const LATIN: [&str; 26] = [
++    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
++    "t", "u", "v", "w", "x", "y", "z",
++];
++const LATIN_UPPER: [&str; 26] = [
++    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
++    "T", "U", "V", "W", "X", "Y", "Z",
++];
++const GREEK: [&str; 24] = [
++    "\u{3B1}", "\u{3B2}", "\u{3B3}", "\u{3B4}", "\u{3B5}", "\u{3B6}", "\u{3B7}", "\u{3B8}",
++    "\u{3B9}", "\u{3BA}", "\u{3BB}", "\u{3BC}", "\u{3BD}", "\u{3BE}", "\u{3BF}", "\u{3C0}",
++    "\u{3C1}", "\u{3C3}", "\u{3C4}", "\u{3C5}", "\u{3C6}", "\u{3C7}", "\u{3C8}", "\u{3C9}",
++];
++const CJK_DECIMAL: [&str; 10] = [
++    "\u{3007}", "\u{4E00}", "\u{4E8C}", "\u{4E09}", "\u{56DB}", "\u{4E94}", "\u{516D}", "\u{4E03}",
++    "\u{516B}", "\u{4E5D}",
++];
++
++/// <https://drafts.csswg.org/css-counter-styles-3/#generate-a-counter>
++pub(crate) fn represent(value: i32, counter_style: &CounterStyle) -> String {
++    match counter_style {
++        CounterStyle::None => String::new(),
++        CounterStyle::String(string) => string.to_string(),
++        CounterStyle::Name(name) => match name.0 {
++            atom!("none") => String::new(),
++            atom!("disc") => "\u{2022}".into(),
++            atom!("circle") => "\u{25E6}".into(),
++            atom!("square") => "\u{25AA}".into(),
++            atom!("disclosure-open") => "\u{25BE}".into(),
++            atom!("disclosure-closed") => "\u{25B8}".into(),
++            atom!("decimal-leading-zero") => {
++                if (0..10).contains(&value) {
++                    format!("0{value}")
++                } else if (-9..0).contains(&value) {
++                    format!("-0{}", -value)
++                } else {
++                    decimal(value)
++                }
++            },
++            atom!("lower-roman") => roman(value, false),
++            atom!("upper-roman") => roman(value, true),
++            atom!("lower-alpha") | atom!("lower-latin") => alphabetic(value, &LATIN),
++            atom!("upper-alpha") | atom!("upper-latin") => alphabetic(value, &LATIN_UPPER),
++            atom!("lower-greek") => alphabetic(value, &GREEK),
++            atom!("arabic-indic") => script_digits(value, '\u{660}'),
++            atom!("persian") => script_digits(value, '\u{6F0}'),
++            atom!("devanagari") => script_digits(value, '\u{966}'),
++            atom!("bengali") => script_digits(value, '\u{9E6}'),
++            atom!("gurmukhi") => script_digits(value, '\u{A66}'),
++            atom!("gujarati") => script_digits(value, '\u{AE6}'),
++            atom!("oriya") => script_digits(value, '\u{B66}'),
++            atom!("tamil") => script_digits(value, '\u{BE6}'),
++            atom!("telugu") => script_digits(value, '\u{C66}'),
++            atom!("kannada") => script_digits(value, '\u{CE6}'),
++            atom!("malayalam") => script_digits(value, '\u{D66}'),
++            atom!("thai") => script_digits(value, '\u{E50}'),
++            atom!("lao") => script_digits(value, '\u{ED0}'),
++            atom!("tibetan") => script_digits(value, '\u{F20}'),
++            atom!("myanmar") => script_digits(value, '\u{1040}'),
++            atom!("cambodian") | atom!("khmer") => script_digits(value, '\u{17E0}'),
++            atom!("mongolian") => script_digits(value, '\u{1810}'),
++            atom!("cjk-decimal") => numeric(value, &CJK_DECIMAL),
++            // decimal, and styles not implemented here (their fallback).
++            _ => decimal(value),
++        },
++        CounterStyle::Symbols { ty, symbols } => {
++            let symbols: Vec<&str> = symbols.0.iter().map(symbol_str).collect();
++            if symbols.is_empty() {
++                return decimal(value);
++            }
++            let count = symbols.len() as i64;
++            match ty {
++                SymbolsType::Cyclic => {
++                    let index = (value as i64 - 1).rem_euclid(count) as usize;
++                    symbols[index].to_string()
++                },
++                SymbolsType::Numeric => numeric(value, &symbols),
++                SymbolsType::Alphabetic => alphabetic(value, &symbols),
++                SymbolsType::Symbolic => {
++                    if value < 1 {
++                        return decimal(value);
++                    }
++                    let index = ((value as i64 - 1) % count) as usize;
++                    let repeat = ((value as i64 - 1) / count + 1) as usize;
++                    symbols[index].repeat(repeat.min(64))
++                },
++                SymbolsType::Fixed => match usize::try_from(value - 1) {
++                    Ok(index) if index < symbols.len() => symbols[index].to_string(),
++                    _ => decimal(value),
++                },
++            }
++        },
++    }
++}
 diff --git a/display_list/background.rs b/display_list/background.rs
 index 1cd6b26..4e0e0bc 100644
 --- a/display_list/background.rs
@@ -42,12 +819,262 @@ index 1cd6b26..4e0e0bc 100644
      tile_size: &mut f32,
      mut repeat: Repeat,
      position: &LengthPercentage,
+diff --git a/display_list/clip.rs b/display_list/clip.rs
+index ee62192..e535242 100644
+--- a/display_list/clip.rs
++++ b/display_list/clip.rs
+@@ -85,19 +85,13 @@ impl StackingContextTreeClipStore {
+         containing_block_origin: PhysicalPoint<Au>,
+     ) -> Option<ClipId> {
+         let geometry_box = match clip_path {
+-            ClipPath::Shape(_, ShapeGeometryBox::ShapeBox(shape_box)) => *shape_box,
+-            ClipPath::Shape(_, ShapeGeometryBox::ElementDependent) => ShapeBox::BorderBox,
+-            ClipPath::Box(ShapeGeometryBox::ShapeBox(shape_box)) => *shape_box,
+-            ClipPath::Box(ShapeGeometryBox::ElementDependent) => ShapeBox::BorderBox,
++            ClipPath::Shape(_, geometry_box) | ClipPath::Box(geometry_box) => {
++                shape_box(geometry_box)
++            },
+             _ => return None,
+         };
+         let fragment_builder = BuilderForBoxFragment::new(box_fragment, containing_block_origin);
+-        let layout_rect = match geometry_box {
+-            ShapeBox::BorderBox => fragment_builder.border_rect,
+-            ShapeBox::ContentBox => *fragment_builder.content_rect(),
+-            ShapeBox::PaddingBox => *fragment_builder.padding_rect(),
+-            ShapeBox::MarginBox => *fragment_builder.margin_rect(),
+-        };
++        let layout_rect = reference_box(geometry_box, &fragment_builder);
+         if let ClipPath::Shape(shape, _) = clip_path {
+             match **shape {
+                 BasicShape::Circle(_) | BasicShape::Ellipse(_) | BasicShape::Rect(_) => self
+@@ -107,7 +101,17 @@ impl StackingContextTreeClipStore {
+                         parent_scroll_node_id,
+                         parent_clip_chain_id,
+                     ),
+-                BasicShape::Polygon(_) | BasicShape::PathOrShape(_) => None,
++                // zro: the shape's bounds clip here (nothing, for a shape with no
++                // area); `mask` cuts the shape itself out of the stacking context.
++                BasicShape::Polygon(_) | BasicShape::PathOrShape(_) => {
++                    let outline = super::mask::ShapeOutline::new(shape, layout_rect)?;
++                    Some(self.add(
++                        BorderRadius::zero(),
++                        outline.bounds(),
++                        parent_scroll_node_id,
++                        parent_clip_chain_id,
++                    ))
++                },
+             }
+         } else {
+             Some(self.add(
+@@ -235,6 +239,27 @@ impl StackingContextTreeClipStore {
+     }
+ }
+ 
++/// The box a `clip-path` shape is drawn in.
++pub(super) fn shape_box(geometry_box: &ShapeGeometryBox) -> ShapeBox {
++    match geometry_box {
++        ShapeGeometryBox::ShapeBox(shape_box) => *shape_box,
++        // For a box with CSS layout, fill-box is its content box and the other
++        // SVG boxes its border box.
++        ShapeGeometryBox::FillBox => ShapeBox::ContentBox,
++        _ => ShapeBox::BorderBox,
++    }
++}
++
++/// The rectangle of `shape_box` for the fragment.
++pub(super) fn reference_box(shape_box: ShapeBox, fragment_builder: &BuilderForBoxFragment) -> LayoutRect {
++    match shape_box {
++        ShapeBox::BorderBox => fragment_builder.border_rect,
++        ShapeBox::ContentBox => *fragment_builder.content_rect(),
++        ShapeBox::PaddingBox => *fragment_builder.padding_rect(),
++        ShapeBox::MarginBox => *fragment_builder.margin_rect(),
++    }
++}
++
+ fn compute_shape_radius_for_circle(
+     center: LayoutPoint,
+     radius: &GenericShapeRadius<LengthPercentage>,
+diff --git a/display_list/gradient.rs b/display_list/gradient.rs
+index 1cee3e8..f47ff2c 100644
+--- a/display_list/gradient.rs
++++ b/display_list/gradient.rs
+@@ -26,12 +26,62 @@ pub(super) enum WebRenderGradient {
+     Conic(WebRenderConicGradient),
+ }
+ 
++/// zro: a gradient's geometry and colour stops, before they go to WebRender.
++/// Masks draw gradients themselves (`mask.rs`).
++pub(super) struct ResolvedGradient {
++    pub(super) shape: GradientShape,
++    pub(super) stops: Vec<wr::GradientStop>,
++    pub(super) extend_mode: ExtendMode,
++}
++
++pub(super) enum GradientShape {
++    Linear {
++        start: units::LayoutPoint,
++        end: units::LayoutPoint,
++    },
++    Radial {
++        center: units::LayoutPoint,
++        radii: units::LayoutSize,
++    },
++    Conic {
++        center: units::LayoutPoint,
++        angle: f32,
++    },
++}
++
+ pub(super) fn build(
+     style: &ComputedValues,
+     gradient: &Gradient,
+     size: Size2D<f32, LayoutPixel>,
+     builder: &mut super::DisplayListBuilder,
+ ) -> WebRenderGradient {
++    let ResolvedGradient {
++        shape,
++        stops,
++        extend_mode,
++    } = resolve(style, gradient, size);
++    match shape {
++        GradientShape::Linear { start, end } => WebRenderGradient::Linear(
++            builder.wr().create_gradient(start, end, stops, extend_mode),
++        ),
++        GradientShape::Radial { center, radii } => WebRenderGradient::Radial(
++            builder
++                .wr()
++                .create_radial_gradient(center, radii, stops, extend_mode),
++        ),
++        GradientShape::Conic { center, angle } => WebRenderGradient::Conic(
++            builder
++                .wr()
++                .create_conic_gradient(center, angle, stops, extend_mode),
++        ),
++    }
++}
++
++pub(super) fn resolve(
++    style: &ComputedValues,
++    gradient: &Gradient,
++    size: Size2D<f32, LayoutPixel>,
++) -> ResolvedGradient {
+     match gradient {
+         Gradient::Linear {
+             items,
+@@ -46,7 +96,6 @@ pub(super) fn build(
+             color_interpolation_method,
+             *flags,
+             size,
+-            builder,
+         ),
+         Gradient::Radial {
+             shape,
+@@ -63,7 +112,6 @@ pub(super) fn build(
+             color_interpolation_method,
+             *flags,
+             size,
+-            builder,
+         ),
+         Gradient::Conic {
+             angle,
+@@ -79,7 +127,6 @@ pub(super) fn build(
+             items,
+             *flags,
+             size,
+-            builder,
+         ),
+     }
+ }
+@@ -92,8 +139,7 @@ pub(super) fn build_linear(
+     color_interpolation_method: &ColorInterpolationMethod,
+     flags: GradientFlags,
+     gradient_box: Size2D<f32, LayoutPixel>,
+-    builder: &mut super::DisplayListBuilder,
+-) -> WebRenderGradient {
++) -> ResolvedGradient {
+     use style::values::specified::position::HorizontalPositionKeyword::*;
+     use style::values::specified::position::VerticalPositionKeyword::*;
+     use units::LayoutVector2D as Vec2;
+@@ -181,12 +227,14 @@ pub(super) fn build_linear(
+         gradient_items_to_color_stops(style, items, Au::from_f32_px(gradient_line_length));
+     let stops = create_webrender_stops(&mut color_stops, color_interpolation_method, extend_mode);
+ 
+-    WebRenderGradient::Linear(builder.wr().create_gradient(
+-        start_point,
+-        end_point,
++    ResolvedGradient {
++        shape: GradientShape::Linear {
++            start: start_point,
++            end: end_point,
++        },
+         stops,
+         extend_mode,
+-    ))
++    }
+ }
+ 
+ /// <https://drafts.csswg.org/css-images-3/#radial-gradients>
+@@ -199,8 +247,7 @@ pub(super) fn build_radial(
+     color_interpolation_method: &ColorInterpolationMethod,
+     flags: GradientFlags,
+     gradient_box: Size2D<f32, LayoutPixel>,
+-    builder: &mut super::DisplayListBuilder,
+-) -> WebRenderGradient {
++) -> ResolvedGradient {
+     let center = units::LayoutPoint::new(
+         center
+             .horizontal
+@@ -287,12 +334,11 @@ pub(super) fn build_radial(
+         gradient_items_to_color_stops(style, items, Au::from_f32_px(gradient_line_length));
+     let stops = create_webrender_stops(&mut color_stops, color_interpolation_method, extend_mode);
+ 
+-    WebRenderGradient::Radial(builder.wr().create_radial_gradient(
+-        center,
+-        radii,
++    ResolvedGradient {
++        shape: GradientShape::Radial { center, radii },
+         stops,
+         extend_mode,
+-    ))
++    }
+ }
+ 
+ /// <https://drafts.csswg.org/css-images-4/#conic-gradients>
+@@ -305,8 +351,7 @@ fn build_conic(
+     items: &[GradientItem<Color, AngleOrPercentage>],
+     flags: GradientFlags,
+     gradient_box: Size2D<f32, LayoutPixel>,
+-    builder: &mut super::DisplayListBuilder<'_>,
+-) -> WebRenderGradient {
++) -> ResolvedGradient {
+     let center = units::LayoutPoint::new(
+         center
+             .horizontal
+@@ -327,12 +372,14 @@ fn build_conic(
+     let mut color_stops = conic_gradient_items_to_color_stops(style, items);
+     let stops = create_webrender_stops(&mut color_stops, color_interpolation_method, extend_mode);
+ 
+-    WebRenderGradient::Conic(builder.wr().create_conic_gradient(
+-        center,
+-        angle.radians(),
++    ResolvedGradient {
++        shape: GradientShape::Conic {
++            center,
++            angle: angle.radians(),
++        },
+         stops,
+         extend_mode,
+-    ))
++    }
+ }
+ 
+ fn conic_gradient_items_to_color_stops(
 diff --git a/display_list/mask.rs b/display_list/mask.rs
 new file mode 100644
-index 0000000..547ca3f
+index 0000000..68a58ab
 --- /dev/null
 +++ b/display_list/mask.rs
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,1083 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -68,8 +1095,11 @@ index 0000000..547ca3f
 +//! box filled with `background-color: currentColor`. Without masks every such
 +//! icon was a solid square.
 +//!
-+//! Gradient layers and references to SVG `<mask>` elements are not drawn
-+//! yet; such elements stay unmasked, as they were before.
++//! Gradient layers (`mask-image: linear-gradient(black 80%, transparent)`,
++//! the usual way to fade out the edges of a carousel or a long text) are
++//! drawn here too, from the same geometry and colour stops as gradient
++//! backgrounds (`gradient::resolve`). References to SVG `<mask>` elements
++//! are not drawn yet; such elements stay unmasked, as they were before.
 +
 +use app_units::Au;
 +use euclid::Size2D;
@@ -86,7 +1116,14 @@ index 0000000..547ca3f
 +use style::computed_values::mask_composite::single_value::T as MaskComposite;
 +use style::computed_values::mask_mode::single_value::T as MaskMode;
 +use style::computed_values::mask_origin::single_value::T as MaskOrigin;
-+use style::values::computed::Image;
++use style::values::computed::basic_shape::{BasicShape, ClipPath};
++use style::values::computed::{Image, Length};
++use style::values::generics::Optional;
++use style::values::generics::basic_shape::{
++    ArcSize, ArcSweep, FillRule as ShapeFillRule, GenericPathOrShapeFunction as PathOrShapeFunction,
++    Path as ShapePath,
++};
++use style::values::specified::svg_path::CoordPair;
 +use style::values::computed::background::BackgroundSize as Size;
 +use style::values::specified::background::BackgroundRepeat as RepeatXY;
 +use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutRect, LayoutSize};
@@ -95,6 +1132,7 @@ index 0000000..547ca3f
 +};
 +
 +use super::background::{get_cyclic, layout_1d};
++use super::gradient::{self, GradientShape, ResolvedGradient};
 +use super::{BuilderForBoxFragment, DisplayListBuilder, StackingContext};
 +use crate::context::{ResolveImageError, ResolvedImage};
 +
@@ -214,6 +1252,8 @@ index 0000000..547ca3f
 +/// One mask layer, placed in device pixels of the mask bitmap.
 +struct Layer {
 +    source: Option<RasterImage>,
++    /// A drawn gradient tile: premultiplied RGBA8 pixels, width and height.
++    pixels: Option<(Vec<u8>, usize, usize)>,
 +    mode: MaskMode,
 +    composite: MaskComposite,
 +    /// Top-left corner of the first tile, in bitmap pixels.
@@ -366,6 +1406,7 @@ index 0000000..547ca3f
 +            };
 +            let empty_layer = |composite| Layer {
 +                source: None,
++                pixels: None,
 +                mode,
 +                composite,
 +                origin: (0.0, 0.0),
@@ -380,8 +1421,10 @@ index 0000000..547ca3f
 +                    if url.fragment().is_some() {
 +                        return None;
 +                    }
-+                    (image, size)
++                    (Some(image), size)
 +                },
++                // Gradients have no natural size.
++                Ok(ResolvedImage::Gradient(_)) => (None, Size2D::zero()),
 +                Ok(_) => return None,
 +                Err(
 +                    ResolveImageError::None |
@@ -431,9 +1474,25 @@ index 0000000..547ca3f
 +                }
 +            };
 +
++            let mut pixels = None;
 +            let source = match &cached_image {
-+                CachedImage::Raster(raster) => Some((**raster).clone()),
-+                CachedImage::Vector(vector) => node.and_then(|node| {
++                None => {
++                    let Image::Gradient(gradient) = image else {
++                        return None;
++                    };
++                    let resolved = gradient::resolve(&style, gradient, tile);
++                    let width = (tile.width * scale).round().clamp(1.0, 4096.0) as usize;
++                    let height = (tile.height * scale).round().clamp(1.0, 4096.0) as usize;
++                    hash_gradient(&resolved, &mut recipe);
++                    pixels = Some((
++                        draw_gradient(&resolved, tile, width, height),
++                        width,
++                        height,
++                    ));
++                    None
++                },
++                Some(CachedImage::Raster(raster)) => Some((**raster).clone()),
++                Some(CachedImage::Vector(vector)) => node.and_then(|node| {
 +                    self.image_resolver.rasterize_vector_image(
 +                        vector.id,
 +                        Size2D::new(
@@ -459,6 +1518,7 @@ index 0000000..547ca3f
 +                ),
 +                clip: to_bitmap(&clip_rect),
 +                source,
++                pixels,
 +            };
 +            index.hash(&mut recipe);
 +            match &layer.source {
@@ -466,6 +1526,7 @@ index 0000000..547ca3f
 +                    Some(key) => key.hash(&mut recipe),
 +                    None => (Arc::as_ptr(&source.bytes) as usize).hash(&mut recipe),
 +                },
++                None if layer.pixels.is_some() => {},
 +                None => u64::MAX.hash(&mut recipe),
 +            }
 +            (layer.mode as u8, layer.composite as u8).hash(&mut recipe);
@@ -563,15 +1624,29 @@ index 0000000..547ca3f
 +    let mut coverage = vec![0f32; width * height];
 +    for (position, layer) in layers.iter().rev().enumerate() {
 +        let bottom = position == 0;
-+        let frame = layer.source.as_ref().map(|source| {
-+            let frame = source.first_frame();
-+            SourcePixels {
-+                bytes: frame.bytes,
-+                width: frame.width as usize,
-+                height: frame.height as usize,
-+                format: source.format,
-+            }
-+        });
++        let frame = layer
++            .source
++            .as_ref()
++            .map(|source| {
++                let frame = source.first_frame();
++                SourcePixels {
++                    bytes: frame.bytes,
++                    width: frame.width as usize,
++                    height: frame.height as usize,
++                    format: source.format,
++                }
++            })
++            .or_else(|| {
++                layer
++                    .pixels
++                    .as_ref()
++                    .map(|(bytes, width, height)| SourcePixels {
++                        bytes,
++                        width: *width,
++                        height: *height,
++                        format: PixelFormat::RGBA8,
++                    })
++            });
 +        for y in 0..height {
 +            for x in 0..width {
 +                let source = match &frame {
@@ -601,8 +1676,490 @@ index 0000000..547ca3f
 +        .map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8)
 +        .collect()
 +}
++
++/// Feeds what decides a gradient's pixels to a mask's cache key.
++fn hash_gradient(gradient: &ResolvedGradient, hasher: &mut FxHasher) {
++    let values: Vec<f32> = match gradient.shape {
++        GradientShape::Linear { start, end } => vec![0.0, start.x, start.y, end.x, end.y],
++        GradientShape::Radial { center, radii } => {
++            vec![1.0, center.x, center.y, radii.width, radii.height]
++        },
++        GradientShape::Conic { center, angle } => vec![2.0, center.x, center.y, angle],
++    };
++    for value in values {
++        value.to_bits().hash(hasher);
++    }
++    (gradient.extend_mode == wr::ExtendMode::Repeat).hash(hasher);
++    for stop in &gradient.stops {
++        for value in [stop.offset, stop.color.r, stop.color.g, stop.color.b, stop.color.a] {
++            value.to_bits().hash(hasher);
++        }
++    }
++}
++
++/// Draws one gradient tile of `tile` layout pixels at `width` by `height`
++/// pixels, as premultiplied RGBA8.
++fn draw_gradient(gradient: &ResolvedGradient, tile: LayoutSize, width: usize, height: usize) -> Vec<u8> {
++    let stops = &gradient.stops;
++    let mut out = vec![0u8; width * height * 4];
++    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
++        return out;
++    };
++    let (first, last) = (first.offset, last.offset);
++    let premultiplied = |stop: &wr::GradientStop| {
++        let a = stop.color.a.clamp(0.0, 1.0);
++        [stop.color.r * a, stop.color.g * a, stop.color.b * a, a]
++    };
++    let colour_at = |mut t: f32| -> [f32; 4] {
++        if gradient.extend_mode == wr::ExtendMode::Repeat && last > first {
++            t = first + (t - first).rem_euclid(last - first);
++        }
++        if t <= first {
++            return premultiplied(&stops[0]);
++        }
++        if t >= last {
++            return premultiplied(&stops[stops.len() - 1]);
++        }
++        for pair in stops.windows(2) {
++            let (a, b) = (&pair[0], &pair[1]);
++            if t <= b.offset {
++                let span = b.offset - a.offset;
++                let f = if span > 0.0 { (t - a.offset) / span } else { 1.0 };
++                let (ca, cb) = (premultiplied(a), premultiplied(b));
++                return std::array::from_fn(|i| ca[i] + (cb[i] - ca[i]) * f);
++            }
++        }
++        premultiplied(&stops[stops.len() - 1])
++    };
++    let (sx, sy) = (tile.width / width as f32, tile.height / height as f32);
++    for y in 0..height {
++        for x in 0..width {
++            let p = LayoutPoint::new((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy);
++            let t = match gradient.shape {
++                GradientShape::Linear { start, end } => {
++                    let line = end - start;
++                    let length = line.square_length();
++                    if length > 0.0 {
++                        (p - start).dot(line) / length
++                    } else {
++                        0.0
++                    }
++                },
++                GradientShape::Radial { center, radii } => {
++                    if radii.width > 0.0 && radii.height > 0.0 {
++                        let d = p - center;
++                        ((d.x / radii.width).powi(2) + (d.y / radii.height).powi(2)).sqrt()
++                    } else {
++                        last
++                    }
++                },
++                GradientShape::Conic { center, angle } => {
++                    let d = p - center;
++                    // 0 points up and angles run clockwise, as for `conic-gradient()`.
++                    let turn = d.x.atan2(-d.y) - angle;
++                    turn.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU
++                },
++            };
++            let colour = colour_at(t);
++            let at = (y * width + x) * 4;
++            for i in 0..4 {
++                out[at + i] = (colour[i] * 255.0).round().clamp(0.0, 255.0) as u8;
++            }
++        }
++    }
++    out
++}
++
++/// zro: the outline of a `clip-path: polygon()` or `path()`, in layout
++/// coordinates. `clip` clips to its bounds (to nothing, for an outline with no
++/// area) and, unless the outline is its bounds, the stacking context gets an
++/// image-mask clip of the shape from [`DisplayListBuilder::shape_clip_chain`].
++pub(super) struct ShapeOutline {
++    contours: Vec<Vec<LayoutPoint>>,
++    even_odd: bool,
++    bounds: LayoutRect,
++}
++
++impl ShapeOutline {
++    /// `None` for shapes other than `polygon()` and `path()`.
++    pub(super) fn new(shape: &BasicShape, reference: LayoutRect) -> Option<Self> {
++        let origin = reference.min;
++        let (contours, fill) = match shape {
++            BasicShape::Polygon(polygon) => {
++                let width = Length::new(reference.width());
++                let height = Length::new(reference.height());
++                let points = polygon
++                    .coordinates
++                    .iter()
++                    .map(|point| {
++                        LayoutPoint::new(
++                            origin.x + point.0.resolve(width).px(),
++                            origin.y + point.1.resolve(height).px(),
++                        )
++                    })
++                    .collect();
++                (vec![points], polygon.fill)
++            },
++            BasicShape::PathOrShape(PathOrShapeFunction::Path(path)) => {
++                (flatten_path(path, origin), path.fill)
++            },
++            _ => return None,
++        };
++        let mut points = contours.iter().flatten();
++        let bounds = match points.next() {
++            Some(first) => points.fold(LayoutRect::new(*first, *first), |bounds, point| {
++                LayoutRect::new(bounds.min.min(*point), bounds.max.max(*point))
++            }),
++            None => LayoutRect::new(origin, origin),
++        };
++        let point_count: usize = contours.iter().map(Vec::len).sum();
++        let bounds = if point_count < 3 || bounds.width() < 1e-3 || bounds.height() < 1e-3 {
++            LayoutRect::new(bounds.min, bounds.min)
++        } else {
++            bounds
++        };
++        Some(Self {
++            contours,
++            even_odd: fill == ShapeFillRule::Evenodd,
++            bounds,
++        })
++    }
++
++    /// The rectangle the shape fits in; empty when it has no area.
++    pub(super) fn bounds(&self) -> LayoutRect {
++        self.bounds
++    }
++
++    /// Whether clipping to the bounds is not enough.
++    fn needs_mask(&self) -> bool {
++        if self.bounds.is_empty() {
++            return false;
++        }
++        let (min, max) = (self.bounds.min, self.bounds.max);
++        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
++        let all_corners = self.contours.len() == 1 &&
++            self.contours[0].iter().all(|point| {
++                (near(point.x, min.x) || near(point.x, max.x)) &&
++                    (near(point.y, min.y) || near(point.y, max.y))
++            });
++        if !all_corners {
++            return true;
++        }
++        // Only corners: the bounds themselves, unless the corners are visited
++        // crosswise (a bow tie).
++        let contour = &self.contours[0];
++        let twice_area: f32 = (0..contour.len())
++            .map(|i| {
++                let (a, b) = (contour[i], contour[(i + 1) % contour.len()]);
++                a.x * b.y - b.x * a.y
++            })
++            .sum();
++        !near(twice_area.abs() / 2.0, self.bounds.area())
++    }
++
++    /// Coverage (0-255) of each pixel of a `size` bitmap over `area`, with
++    /// `scale` bitmap pixels per layout pixel: four rows of samples a pixel,
++    /// exact horizontal coverage.
++    fn draw(&self, size: DeviceIntSize, area: LayoutRect, scale: f32) -> Vec<u8> {
++        const ROWS: usize = 4;
++        let (width, height) = (size.width as usize, size.height as usize);
++        let edges: Vec<(f32, f32, f32, f32)> = self
++            .contours
++            .iter()
++            .flat_map(|contour| {
++                (0..contour.len()).map(move |i| (contour[i], contour[(i + 1) % contour.len()]))
++            })
++            .filter(|(a, b)| a.y != b.y)
++            .map(|(a, b)| {
++                (
++                    (a.x - area.min.x) * scale,
++                    (a.y - area.min.y) * scale,
++                    (b.x - area.min.x) * scale,
++                    (b.y - area.min.y) * scale,
++                )
++            })
++            .collect();
++        let mut out = vec![0u8; width * height];
++        let mut row = vec![0f32; width + 1];
++        let mut crossings: Vec<(f32, i32)> = Vec::new();
++        for y in 0..height {
++            row.iter_mut().for_each(|value| *value = 0.0);
++            for sample in 0..ROWS {
++                let sample_y = y as f32 + (sample as f32 + 0.5) / ROWS as f32;
++                crossings.clear();
++                for &(x0, y0, x1, y1) in &edges {
++                    let (low, high, direction) = if y0 < y1 { (y0, y1, 1) } else { (y1, y0, -1) };
++                    if sample_y < low || sample_y >= high {
++                        continue;
++                    }
++                    let x = x0 + (sample_y - y0) * (x1 - x0) / (y1 - y0);
++                    crossings.push((x, direction));
++                }
++                crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
++                let mut winding = 0;
++                for pair in 0..crossings.len() {
++                    winding += crossings[pair].1;
++                    let inside = if self.even_odd {
++                        (pair + 1) % 2 == 1
++                    } else {
++                        winding != 0
++                    };
++                    if !inside || pair + 1 >= crossings.len() {
++                        continue;
++                    }
++                    let start = crossings[pair].0.clamp(0.0, width as f32);
++                    let end = crossings[pair + 1].0.clamp(0.0, width as f32);
++                    add_span(&mut row, start, end);
++                }
++            }
++            for (x, value) in out[y * width..(y + 1) * width].iter_mut().enumerate() {
++                *value = (row[x] / ROWS as f32 * 255.0).round().clamp(0.0, 255.0) as u8;
++            }
++        }
++        out
++    }
++
++    fn hash(&self, hasher: &mut FxHasher) {
++        self.even_odd.hash(hasher);
++        for contour in &self.contours {
++            contour.len().hash(hasher);
++            for point in contour {
++                (point.x - self.bounds.min.x).to_bits().hash(hasher);
++                (point.y - self.bounds.min.y).to_bits().hash(hasher);
++            }
++        }
++    }
++}
++
++/// Adds the coverage of the span from `start` to `end` to `row`.
++fn add_span(row: &mut [f32], start: f32, end: f32) {
++    if end <= start {
++        return;
++    }
++    let (first, last) = (start.floor() as usize, end.floor() as usize);
++    if first == last {
++        row[first] += end - start;
++        return;
++    }
++    row[first] += first as f32 + 1.0 - start;
++    for value in &mut row[first + 1..last] {
++        *value += 1.0;
++    }
++    if last < row.len() {
++        row[last] += end - last as f32;
++    }
++}
++
++/// The contours of a `path()`, with curves cut into lines. Its coordinates
++/// are pixels from `origin`.
++fn flatten_path(path: &ShapePath, origin: LayoutPoint) -> Vec<Vec<LayoutPoint>> {
++    use style::values::generics::basic_shape::GenericShapeCommand as Command;
++    let to_point = |pair: CoordPair| LayoutPoint::new(origin.x + pair.x, origin.y + pair.y);
++    let mut contours: Vec<Vec<LayoutPoint>> = Vec::new();
++    let mut current: Vec<LayoutPoint> = Vec::new();
++    let mut position = origin;
++    let normalized = path.path.normalize(true);
++    for command in normalized.commands() {
++        match *command {
++            Command::Move { point } => {
++                if current.len() > 1 {
++                    contours.push(std::mem::take(&mut current));
++                }
++                current.clear();
++                position = to_point(point.into());
++                current.push(position);
++            },
++            Command::Line { point } => {
++                position = to_point(point.into());
++                current.push(position);
++            },
++            Command::CubicCurve {
++                point,
++                control1,
++                control2,
++            } => {
++                let (p0, p1, p2, p3) = (
++                    position,
++                    to_point(control1.into()),
++                    to_point(control2.into()),
++                    to_point(point.into()),
++                );
++                let length = (p1 - p0).length() + (p2 - p1).length() + (p3 - p2).length();
++                let steps = (length / 4.0).ceil().clamp(1.0, 64.0) as usize;
++                for step in 1..=steps {
++                    let t = step as f32 / steps as f32;
++                    let u = 1.0 - t;
++                    let x = u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x;
++                    let y = u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y;
++                    current.push(LayoutPoint::new(x, y));
++                }
++                position = p3;
++            },
++            Command::Arc {
++                point,
++                radii,
++                arc_sweep,
++                arc_size,
++                rotate,
++            } => {
++                let end = to_point(point.into());
++                let ry = match radii.ry {
++                    Optional::Some(ry) => ry,
++                    Optional::None => radii.rx,
++                };
++                flatten_arc(
++                    &mut current,
++                    position,
++                    end,
++                    (radii.rx.abs(), ry.abs()),
++                    rotate.to_radians(),
++                    arc_size == ArcSize::Large,
++                    arc_sweep == ArcSweep::Cw,
++                );
++                position = end;
++            },
++            Command::Close => {
++                if let Some(first) = current.first() {
++                    position = *first;
++                }
++                if current.len() > 1 {
++                    contours.push(std::mem::take(&mut current));
++                }
++                current.clear();
++                current.push(position);
++            },
++            // `normalize(true)` leaves only the commands above.
++            _ => {},
++        }
++    }
++    if current.len() > 1 {
++        contours.push(current);
++    }
++    contours
++}
++
++/// Adds the points of an SVG elliptical arc from `from` to `to` to `points`
++/// (SVG 1.1 implementation notes, F.6.5).
++fn flatten_arc(
++    points: &mut Vec<LayoutPoint>,
++    from: LayoutPoint,
++    to: LayoutPoint,
++    (mut rx, mut ry): (f32, f32),
++    angle: f32,
++    large: bool,
++    sweep: bool,
++) {
++    if rx == 0.0 || ry == 0.0 || from == to {
++        points.push(to);
++        return;
++    }
++    let (sin, cos) = angle.sin_cos();
++    let (dx, dy) = ((from.x - to.x) / 2.0, (from.y - to.y) / 2.0);
++    let (x1, y1) = (cos * dx + sin * dy, -sin * dx + cos * dy);
++    let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
++    if lambda > 1.0 {
++        rx *= lambda.sqrt();
++        ry *= lambda.sqrt();
++    }
++    let numerator = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1;
++    let denominator = rx * rx * y1 * y1 + ry * ry * x1 * x1;
++    let mut factor = (numerator / denominator).max(0.0).sqrt();
++    if large == sweep {
++        factor = -factor;
++    }
++    let (cx1, cy1) = (factor * rx * y1 / ry, -factor * ry * x1 / rx);
++    let center = LayoutPoint::new(
++        cos * cx1 - sin * cy1 + (from.x + to.x) / 2.0,
++        sin * cx1 + cos * cy1 + (from.y + to.y) / 2.0,
++    );
++    let vector_angle = |ux: f32, uy: f32, vx: f32, vy: f32| {
++        let sign = if ux * vy - uy * vx < 0.0 { -1.0 } else { 1.0 };
++        let dot = (ux * vx + uy * vy) / ((ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt());
++        sign * dot.clamp(-1.0, 1.0).acos()
++    };
++    let start = vector_angle(1.0, 0.0, (x1 - cx1) / rx, (y1 - cy1) / ry);
++    let mut delta = vector_angle(
++        (x1 - cx1) / rx,
++        (y1 - cy1) / ry,
++        (-x1 - cx1) / rx,
++        (-y1 - cy1) / ry,
++    );
++    let tau = std::f32::consts::TAU;
++    if !sweep && delta > 0.0 {
++        delta -= tau;
++    } else if sweep && delta < 0.0 {
++        delta += tau;
++    }
++    let steps = ((delta.abs() * rx.max(ry)) / 4.0).ceil().clamp(2.0, 64.0) as usize;
++    for step in 1..=steps {
++        let theta = start + delta * step as f32 / steps as f32;
++        let (x, y) = (rx * theta.cos(), ry * theta.sin());
++        points.push(LayoutPoint::new(
++            center.x + cos * x - sin * y,
++            center.y + sin * x + cos * y,
++        ));
++    }
++}
++
++impl DisplayListBuilder<'_> {
++    /// zro: the clip chain for the stacking context of an element with a
++    /// `polygon()` or `path()` clip-path: `parent` with the shape added.
++    /// `None` when clipping to the shape's bounds (see `clip`) is enough.
++    pub(super) fn shape_clip_chain(
++        &mut self,
++        stacking_context: &StackingContext,
++        parent: Option<ClipChainId>,
++    ) -> Option<ClipChainId> {
++        let fragment = stacking_context.fragment()?;
++        let style = fragment.style();
++        let ClipPath::Shape(shape, geometry_box) = &style.get_svg().clip_path else {
++            return None;
++        };
++        if !matches!(**shape, BasicShape::Polygon(_) | BasicShape::PathOrShape(_)) {
++            return None;
++        }
++        let with_style = fragment.with_style();
++        let builder = BuilderForBoxFragment::new(&with_style, stacking_context.containing_block_origin);
++        let reference = super::clip::reference_box(super::clip::shape_box(geometry_box), &builder);
++        let outline = ShapeOutline::new(shape, reference)?;
++        if !outline.needs_mask() {
++            return None;
++        }
++        let area = outline.bounds();
++        let mut scale = self.device_pixel_ratio.get();
++        let pixels = area.width() * area.height() * scale * scale;
++        if pixels > MAX_MASK_PIXELS {
++            scale *= (MAX_MASK_PIXELS / pixels).sqrt();
++        }
++        let size = DeviceIntSize::new(
++            (area.width() * scale).ceil().max(1.0) as i32,
++            (area.height() * scale).ceil().max(1.0) as i32,
++        );
++        let mut recipe = FxHasher::default();
++        "clip-path".hash(&mut recipe);
++        size.hash(&mut recipe);
++        scale.to_bits().hash(&mut recipe);
++        outline.hash(&mut recipe);
++        let key = self
++            .image_resolver
++            .mask_images
++            .get_or_make(recipe.finish(), || (size, outline.draw(size, area, scale)))?;
++        let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
++        let rect = LayoutRect::from_origin_and_size(
++            area.min,
++            LayoutSize::new(size.width as f32 / scale, size.height as f32 / scale),
++        );
++        let clip = self.wr().define_clip_image_mask(
++            spatial_id,
++            wr::ImageMask { image: key, rect },
++            &[],
++            wr::FillRule::Nonzero,
++        );
++        Some(self.wr().define_clip_chain(parent, [clip]))
++    }
++}
 diff --git a/display_list/mod.rs b/display_list/mod.rs
-index 2a4a536..570bf80 100644
+index 2a4a536..f197ebd 100644
 --- a/display_list/mod.rs
 +++ b/display_list/mod.rs
 @@ -75,12 +75,14 @@ mod clip;
@@ -733,7 +2290,7 @@ index 2a4a536..570bf80 100644
                  {
                      return false;
                  }
-@@ -557,10 +614,14 @@ impl DisplayListBuilder<'_> {
+@@ -557,10 +614,18 @@ impl DisplayListBuilder<'_> {
          // should be used for primitives, but `None` is used for stacking contexts and
          // clip chains. We convert to the `Option<ClipChainId>` representation here. Just
          // passing Some(ClipChainId::INVALID) causes a panic.
@@ -746,10 +2303,14 @@ index 2a4a536..570bf80 100644
 +        if has_mask && let Some(masked) = self.mask_clip_chain(stacking_context, clip_chain_id) {
 +            clip_chain_id = Some(masked);
 +        }
++        // zro: so does a `polygon()` or `path()` clip-path.
++        if let Some(shaped) = self.shape_clip_chain(stacking_context, clip_chain_id) {
++            clip_chain_id = Some(shaped);
++        }
          let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
  
          self.wr().push_stacking_context(
-@@ -1048,6 +1109,18 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+@@ -1048,6 +1113,18 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
          fragment.base.visit_fragment(self);
      }
  
@@ -810,8 +2371,237 @@ index f5d750f..1712d44 100644
      fn visit_box_for_root_background(&mut self, _state: &TraversalState) {}
      fn visit_box_for_outline(&mut self, _state: &TraversalState, _fragment: &Arc<BoxFragment>) {}
      fn visit_box_for_collapsed_table_borders(
+diff --git a/dom_traversal.rs b/dom_traversal.rs
+index b83cd7a..6b7a12c 100644
+--- a/dom_traversal.rs
++++ b/dom_traversal.rs
+@@ -380,6 +380,21 @@ pub(crate) fn generate_pseudo_element_content(
+     pseudo_element_info: &NodeAndStyleInfo,
+     context: &LayoutContext,
+ ) -> Vec<PseudoElementContentItem> {
++    // zro: counter values worked out in tree order (`counters.rs`).
++    let counter_key = (
++        pseudo_element_info.node.opaque(),
++        pseudo_element_info.node.pseudo_element_chain(),
++    );
++    let counter_texts = context
++        .counters
++        .get()
++        .and_then(|map| map.get(counter_key.0, counter_key.1));
++    // A `::marker` with `content: counter(list-item)` uses its list item's value.
++    let marker_value = context
++        .counters
++        .get()
++        .and_then(|map| map.marker(counter_key.0, counter_key.1));
++    let mut counter_index = 0;
+     match &pseudo_element_info.style.get_counters().content {
+         Content::Items(items) => {
+             items
+@@ -419,10 +434,18 @@ pub(crate) fn generate_pseudo_element_content(
+                             maybe_quote.map(PseudoElementContentItem::Text)
+                         },
+                         ContentItem::Counter(_, style) | ContentItem::Counters(_, _, style) => {
+-                            // TODO: Add support for counters, this assumes a value of 0.
+-                            Some(PseudoElementContentItem::Text(
+-                                generate_counter_representation(style).to_string(),
+-                            ))
++                            let text = counter_texts
++                                .and_then(|texts| texts.get(counter_index))
++                                .cloned()
++                                .or_else(|| {
++                                    marker_value
++                                        .map(|value| crate::counters::represent(value, style))
++                                })
++                                .unwrap_or_else(|| {
++                                    generate_counter_representation(style).to_string()
++                                });
++                            counter_index += 1;
++                            Some(PseudoElementContentItem::Text(text))
+                         },
+                         ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => None,
+                     }
+diff --git a/flow/inline/line.rs b/flow/inline/line.rs
+index f91bfe2..239305d 100644
+--- a/flow/inline/line.rs
++++ b/flow/inline/line.rs
+@@ -977,3 +977,160 @@ fn sort_by_indices_in_place<T>(data: &mut [T], mut indices: Vec<usize>) {
+         }
+     }
+ }
++
++/// zro: `text-overflow: ellipsis`. When the block container clips its
++/// overflow and this line runs past the inline end of its content box, the
++/// content past that edge, less room for an ellipsis, is dropped and an
++/// ellipsis (in the font of the text before it) ends the line instead.
++/// Left-to-right lines only.
++pub(super) fn apply_text_overflow(
++    layout: &InlineFormattingContextLayout,
++    line_items: &mut Vec<LineItem>,
++    line_start: Au,
++) {
++    use fonts::ShapedTextSlicer;
++    use style::computed_values::overflow_x::T as Overflow;
++    use style::values::specified::text::TextOverflowSide;
++
++    let containing_block = layout.placement_state.containing_block;
++    let style = containing_block.style;
++    if style.get_text().text_overflow.second != TextOverflowSide::Ellipsis ||
++        style.get_box().overflow_x == Overflow::Visible ||
++        !style.writing_mode.is_horizontal() ||
++        !style.writing_mode.is_bidi_ltr()
++    {
++        return;
++    }
++
++    let pbm_start = |state: &InlineBoxContainerState| state.pbm_inline_start();
++    let pbm_end = |state: &InlineBoxContainerState| state.pbm_inline_end();
++    let advance = |item: &LineItem| match item {
++        LineItem::InlineStartBoxPaddingBorderMargin(state) => pbm_start(state),
++        LineItem::InlineEndBoxPaddingBorderMargin(state) => pbm_end(state),
++        LineItem::TextRun(_, text) => text.text.iter().map(|slice| slice.total_advance()).sum(),
++        LineItem::Atomic(_, atomic) => atomic.size.inline,
++        LineItem::Tab { advance, .. } => *advance,
++        _ => Au::zero(),
++    };
++    let available = containing_block.size.inline_size - line_start;
++    let total: Au = line_items.iter().map(advance).sum();
++    if total <= available {
++        return;
++    }
++    if line_items.iter().any(|item| match item {
++        LineItem::TextRun(_, text) => text.info.font_info.bidi_level.is_rtl(),
++        LineItem::Atomic(_, atomic) => atomic.bidi_level.is_rtl(),
++        _ => false,
++    }) {
++        return;
++    }
++
++    // The ellipsis, shaped in the font of the text it follows (or the line's
++    // first text, if it follows none).
++    let make_ellipsis = |text: &TextRunLineItem| -> Option<TextRunLineItem> {
++        let font = &text.info.font_info.font;
++        let ellipsis = if font.has_glyph_for('\u{2026}') { "\u{2026}" } else { "..." };
++        let options: fonts::ShapingOptions = (&text.info).into();
++        let shaped = font.shape_text(ellipsis, &options);
++        let slice = ShapedTextSlicer::new(shaped).slice_until_character_offset(
++            Utf32CodeUnits(ellipsis.chars().count() as u32),
++            TrailingWhiteSpace {
++                hangable: Utf32CodeUnits(0),
++                removable: Utf32CodeUnits(0),
++            },
++            false,
++        )?;
++        let end = text.character_range_in_dom_node.end;
++        Some(TextRunLineItem {
++            text_fragment_run_data: text.text_fragment_run_data.clone(),
++            info: text.info.clone(),
++            base_fragment_info: text.base_fragment_info,
++            text: vec![slice],
++            character_range_in_dom_node: end..end,
++            is_empty_for_text_cursor: false,
++        })
++    };
++    let Some(first_text) = line_items.iter().find_map(|item| match item {
++        LineItem::TextRun(_, text) if !text.text.is_empty() => Some(text),
++        _ => None,
++    }) else {
++        return;
++    };
++    let Some(probe) = make_ellipsis(first_text) else {
++        return;
++    };
++    let ellipsis_width: Au = probe.text.iter().map(|slice| slice.total_advance()).sum();
++    let limit = (available - ellipsis_width).max(Au::zero());
++
++    let mut position = Au::zero();
++    let mut cut_at = None;
++    for (index, item) in line_items.iter_mut().enumerate() {
++        let item_advance = advance(item);
++        if position + item_advance <= limit || !item.is_in_flow_content() {
++            position += item_advance;
++            continue;
++        }
++        if let LineItem::TextRun(_, text) = item {
++            let mut kept = Vec::new();
++            let mut characters = Utf32CodeUnits(0);
++            for slice in &text.text {
++                let room = limit - position;
++                if slice.total_advance() <= room {
++                    position += slice.total_advance();
++                    characters += slice.character_count();
++                    kept.push(slice.clone());
++                    continue;
++                }
++                if let Some(partial) = slice.truncated_to_advance(room) {
++                    position += partial.total_advance();
++                    characters += partial.character_count();
++                    kept.push(partial);
++                }
++                break;
++            }
++            text.text = kept;
++            let start = text.character_range_in_dom_node.start;
++            text.character_range_in_dom_node = start..start + characters;
++            cut_at = Some((index + 1, index));
++        } else {
++            cut_at = Some((index, index));
++        }
++        break;
++    }
++    let Some((insert_at, cut_index)) = cut_at else {
++        return;
++    };
++
++    // The text the ellipsis follows: the cut text run, or the last one before it.
++    let ellipsis = line_items[..=cut_index.min(line_items.len() - 1)]
++        .iter()
++        .rev()
++        .find_map(|item| match item {
++            LineItem::TextRun(_, text) => make_ellipsis(text),
++            _ => None,
++        })
++        .unwrap_or(probe);
++    let identifier = line_items[..insert_at.min(line_items.len())]
++        .iter()
++        .rev()
++        .find_map(|item| match item {
++            LineItem::TextRun(identifier, _) => Some(*identifier),
++            _ => None,
++        })
++        .unwrap_or(None);
++
++    // Drop the in-flow content after the cut; keep inline box edges,
++    // floats and positioned boxes.
++    let mut index = insert_at;
++    while index < line_items.len() {
++        if matches!(
++            line_items[index],
++            LineItem::TextRun(..) | LineItem::Atomic(..) | LineItem::Tab { .. }
++        ) {
++            line_items.remove(index);
++        } else {
++            index += 1;
++        }
++    }
++    line_items.insert(insert_at, LineItem::TextRun(identifier, ellipsis));
++}
+diff --git a/flow/inline/mod.rs b/flow/inline/mod.rs
+index 4d978bc..da3f05f 100644
+--- a/flow/inline/mod.rs
++++ b/flow/inline/mod.rs
+@@ -1354,6 +1354,10 @@ impl InlineFormattingContextLayout<'_> {
+ 
+         let baseline_offset = effective_block_advance.find_baseline_offset();
+         let start_positioning_context_length = self.positioning_context.len();
++        // zro: `text-overflow: ellipsis`.
++        if !is_phantom_line && !line_to_layout.for_block_level {
++            line::apply_text_overflow(self, &mut line_to_layout.line_items, inline_start_position);
++        }
+         let fragments = LineItemLayout::layout_line_items(
+             self,
+             line_to_layout.line_items,
 diff --git a/layout_impl.rs b/layout_impl.rs
-index 0b656c9..f9c42d7 100644
+index 0b656c9..720899a 100644
 --- a/layout_impl.rs
 +++ b/layout_impl.rs
 @@ -187,6 +187,10 @@ pub struct LayoutThread {
@@ -825,7 +2615,17 @@ index 0b656c9..f9c42d7 100644
      /// Whether or not cumulative containing blocks offsets have been set into the
      /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
      /// construction, but if a layout query needs these value beforehand, they are
-@@ -213,6 +217,9 @@ pub struct LayoutThread {
+@@ -202,6 +206,9 @@ pub struct LayoutThread {
+     /// The box tree.
+     box_tree: RefCell<Option<Arc<BoxTree>>>,
+ 
++    /// zro: the counter values the current box tree was built with.
++    counter_state: RefCell<Option<crate::counters::CounterState>>,
++
+     /// The fragment tree.
+     fragment_tree: RefCell<Option<Rc<FragmentTree>>>,
+ 
+@@ -213,6 +220,9 @@ pub struct LayoutThread {
      // image data, or an error if the image cache failed to load/decode the image.
      resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
  
@@ -835,7 +2635,7 @@ index 0b656c9..f9c42d7 100644
      /// The executors for paint worklets.
      registered_painters: RegisteredPaintersImpl,
  
-@@ -780,6 +787,7 @@ impl Layout for LayoutThread {
+@@ -780,6 +790,7 @@ impl Layout for LayoutThread {
              .paint_info
              .scroll_tree
              .set_all_scroll_offsets(scroll_states);
@@ -843,13 +2643,14 @@ index 0b656c9..f9c42d7 100644
  
          // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
          // makes every one of them stale without any reflow occurring. Requesting an accessibility
-@@ -926,10 +934,15 @@ impl LayoutThread {
+@@ -926,10 +937,16 @@ impl LayoutThread {
              device_has_changed: false,
              need_containing_block_calculation: Cell::new(false),
              need_new_display_list: Cell::new(false),
 +            display_list_cull_range: Cell::new(None),
              need_new_stacking_context_tree: Cell::new(false),
              box_tree: Default::default(),
++            counter_state: Default::default(),
              fragment_tree: Default::default(),
              stacking_context_tree: Default::default(),
 +            mask_images: Arc::new(crate::display_list::MaskImages::new(
@@ -859,7 +2660,7 @@ index 0b656c9..f9c42d7 100644
              paint_api: config.paint_api,
              stylist: Stylist::new(device, QuirksMode::NoQuirks),
              resolved_images_cache: Default::default(),
-@@ -1145,6 +1158,7 @@ impl LayoutThread {
+@@ -1145,6 +1162,7 @@ impl LayoutThread {
              origin: reflow_request.origin.clone(),
              image_cache: self.image_cache.clone(),
              resolved_images_cache: self.resolved_images_cache.clone(),
@@ -867,7 +2668,71 @@ index 0b656c9..f9c42d7 100644
              pending_images: Mutex::default(),
              pending_rasterization_images: Mutex::default(),
              pending_svg_elements_for_serialization: Mutex::default(),
-@@ -1665,6 +1679,8 @@ impl LayoutThread {
+@@ -1382,6 +1400,7 @@ impl LayoutThread {
+             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
+             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
+             device_size: reflow_request.viewport_details.device_size.cast_unit(),
++            counters: Default::default(),
+         };
+ 
+         let restyle = reflow_request
+@@ -1425,6 +1444,46 @@ impl LayoutThread {
+         };
+ 
+         let mut box_tree = self.box_tree.borrow_mut();
++
++        // zro: CSS counters. Work out every counter value in tree order before
++        // box construction reads them. Boxes reused from the last layout may
++        // show old values: elements whose values changed get box damage, and
++        // the damage walk then starts at the root to reach them.
++        let mut damage_root = dirty_root.layout_node();
++        let previous_counters = self.counter_state.borrow_mut().take();
++        let counter_state = match previous_counters {
++            Some(previous)
++                if box_tree.is_some() &&
++                    !crate::counters::needs_walk(
++                        &layout_context.style_context,
++                        damage_root,
++                        previous.active,
++                    ) =>
++            {
++                previous
++            },
++            previous => {
++                let (counter_map, counter_origins, active) =
++                    crate::counters::compute(&layout_context.style_context, root_node);
++                if let Some(previous) = previous.filter(|_| box_tree.is_some()) {
++                    if crate::counters::damage_changed(
++                        &previous.map,
++                        &counter_map,
++                        &counter_origins,
++                        damage_root,
++                    ) {
++                        damage_root = root_node;
++                    }
++                }
++                crate::counters::CounterState {
++                    map: Arc::new(counter_map),
++                    active,
++                }
++            },
++        };
++        let _ = layout_context.counters.set(counter_state.map.clone());
++        *self.counter_state.borrow_mut() = Some(counter_state);
++
+         let mut layout_roots = Vec::new();
+         let damage = {
+             let box_tree = &mut *box_tree;
+@@ -1432,7 +1491,7 @@ impl LayoutThread {
+                 compute_damage_and_rebuild_box_tree(
+                     box_tree,
+                     &layout_context,
+-                    dirty_root.layout_node(),
++                    damage_root,
+                     root_node,
+                     damage_from_environment,
+                     &mut layout_roots,
+@@ -1665,6 +1724,8 @@ impl LayoutThread {
              },
          };
  
@@ -876,7 +2741,7 @@ index 0b656c9..f9c42d7 100644
          let built_display_list = DisplayListBuilder::build(
              stacking_context_tree,
              fragment_tree,
-@@ -1675,6 +1691,7 @@ impl LayoutThread {
+@@ -1675,6 +1736,7 @@ impl LayoutThread {
              paint_timing_handler,
              reflow_statistics,
              reflow_request.frame_focused,
@@ -884,7 +2749,7 @@ index 0b656c9..f9c42d7 100644
          );
  
          stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
-@@ -1719,6 +1736,17 @@ impl LayoutThread {
+@@ -1719,6 +1781,17 @@ impl LayoutThread {
          true
      }
  
@@ -902,7 +2767,7 @@ index 0b656c9..f9c42d7 100644
      fn set_scroll_offset_from_script(
          &self,
          external_scroll_id: ExternalScrollId,
-@@ -1738,6 +1766,7 @@ impl LayoutThread {
+@@ -1738,6 +1811,7 @@ impl LayoutThread {
                  ScrollType::Script,
              )
          {
@@ -910,6 +2775,56 @@ index 0b656c9..f9c42d7 100644
              self.paint_api.scroll_node_by_delta(
                  self.webview_id,
                  self.id.into(),
+diff --git a/lib.rs b/lib.rs
+index 22111d1..1129ab0 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -10,6 +10,7 @@
+ mod accessibility;
+ mod cell;
+ mod containing_block;
++mod counters;
+ mod context;
+ mod display_list;
+ mod dom;
+diff --git a/lists.rs b/lists.rs
+index 3eaf55e..581f417 100644
+--- a/lists.rs
++++ b/lists.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use layout_api::LayoutNode;
+ use style::counter_style::{CounterStyle, Symbol, SymbolsType};
+ use style::properties::longhands::list_style_type::computed_value::T as ListStyleType;
+ use style::values::computed::Image;
+@@ -48,9 +49,22 @@ pub(crate) fn make_marker<'dom>(
+         Content::Items(_) => generate_pseudo_element_content(&marker_info, context),
+         Content::None => return None,
+         Content::Normal => marker_image().or_else(|| {
+-            Some(vec![PseudoElementContentItem::Text(marker_string(
+-                &list_style.list_style_type,
+-            )?)])
++            // zro: the list item's number (`counters.rs`).
++            let counted = context
++                .counters
++                .get()
++                .and_then(|map| {
++                    map.marker(
++                        marker_info.node.opaque(),
++                        marker_info.node.pseudo_element_chain(),
++                    )
++                })
++                .and_then(|value| {
++                    crate::counters::marker_string_for_value(&list_style.list_style_type, value)
++                });
++            Some(vec![PseudoElementContentItem::Text(
++                counted.or_else(|| marker_string(&list_style.list_style_type))?,
++            )])
+         })?,
+     };
+ 
 diff --git a/style_ext.rs b/style_ext.rs
 index c55b84d..01fbba3 100644
 --- a/style_ext.rs
@@ -934,3 +2849,28 @@ index c55b84d..01fbba3 100644
          // From <https://www.w3.org/TR/compositing-1/#isolation>
          // > For CSS, setting `isolation` to `isolate` will turn the element into a stacking context.
          // Note `will-change: isolation` is handled above by `STACKING_CONTEXT_UNCONDITIONAL`.
+diff --git a/stylesheets/servo.css b/stylesheets/servo.css
+index cfdb29d..6cfba1b 100644
+--- a/stylesheets/servo.css
++++ b/stylesheets/servo.css
+@@ -437,13 +437,14 @@ details[open]::details-content {
+ }
+ 
+ /*
+- * Until servo supports svg properly, make sure to at least prevent svg
+- * children from being layed out and rendered like usual html.
+- * https://github.com/servo/servo/issues/10646
++ * zro: `svg > * { display: none }` kept SVG children from being laid out as
++ * HTML (servo/servo#10646). An inline `<svg>` is a replaced element now,
++ * drawn from a serialized copy, so box construction never visits its
++ * children; but the rule also stopped style from reaching anything below the
++ * first level, so the copy lost every class-based or `var()` colour of
++ * elements inside a `<g>` (Stripe's Ford logo drew black), and
++ * `getComputedStyle()` reported `display: none` for them.
+  */
+-svg > * {
+-  display: none;
+-}
+ 
+ *|*::-servo-anonymous-box {
+   unicode-bidi: inherit;

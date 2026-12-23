@@ -17,7 +17,9 @@ servo-browser/patches/servo-storage/
 servo-browser/patches/servo-allocator/
 servo-browser/patches/servo-paint/
 servo-browser/patches/servo-layout/
+servo-browser/patches/servo-fonts/
 servo-browser/patches/mozangle/
+servo-browser/patches/stylo/
 src-tauri/gen/schemas/
 
 # tauri updater signing key — NEVER commit

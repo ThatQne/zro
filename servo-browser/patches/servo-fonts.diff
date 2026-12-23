@@ -1,0 +1,198 @@
+diff --git a/font_context.rs b/font_context.rs
+index 1048612..41c8667 100644
+--- a/font_context.rs
++++ b/font_context.rs
+@@ -1138,15 +1138,26 @@ impl FontContext {
+                 }
+             })
+             .map(|family_name| {
+-                let family = SingleFontFamily::FamilyName(FamilyName {
+-                    name: family_name.name.clone(),
+-                    syntax: FontFamilyNameSyntax::Quoted,
+-                });
+-                let matching_font_templates = self
+-                    .system_font_service_proxy
+-                    .find_matching_font_templates(None, &family);
+-                let value = matching_font_templates.first();
+-                (family_name.name.clone(), value.cloned())
++                // zro: `local()` names a face ("Segoe UI", "Segoe UI Bold",
++                // "SegoeUI-Semibold"), not a family: find its family and take the
++                // face its name asks for, not just the family's first face (which
++                // for Segoe UI is an italic one, so whole pages came out italic).
++                let value = local_face_candidates(&family_name.name)
++                    .into_iter()
++                    .find_map(|(family, target)| {
++                        let family = SingleFontFamily::FamilyName(FamilyName {
++                            name: family.as_str().into(),
++                            syntax: FontFamilyNameSyntax::Quoted,
++                        });
++                        self.system_font_service_proxy
++                            .find_matching_font_templates(None, &family)
++                            .into_iter()
++                            .min_by(|a, b| {
++                                local_face_distance(&a.descriptor(), target)
++                                    .total_cmp(&local_face_distance(&b.descriptor(), target))
++                            })
++                    });
++                (family_name.name.clone(), value)
+             });
+ 
+         let local_fonts = FxHashMap::from_iter(sources_transformed);
+@@ -1773,3 +1784,107 @@ fn font_face_rules_conflict(
+         first_rule.font_weight == second_rule.font_weight &&
+         first_rule.unicode_range == second_rule.unicode_range
+ }
++
++/// zro: the face a `local()` name asks for: its weight (100-900) and whether
++/// it is italic.
++#[derive(Clone, Copy)]
++struct LocalFaceTarget {
++    weight: f32,
++    italic: bool,
++}
++
++/// zro: families to look for a `local()` face in, each with the face wanted:
++/// the whole name as a family, then the name without its style words, then
++/// the family part of a PostScript name ("HelveticaNeue-Bold").
++fn local_face_candidates(name: &str) -> Vec<(String, LocalFaceTarget)> {
++    let regular = LocalFaceTarget {
++        weight: 400.0,
++        italic: false,
++    };
++    let words: Vec<&str> = name.split([' ', '-', '_']).filter(|w| !w.is_empty()).collect();
++    let mut target = regular;
++    let mut family_words = words.len();
++    while family_words > 1 && apply_style_word(words[family_words - 1], &mut target) {
++        family_words -= 1;
++    }
++    let mut candidates = vec![(name.to_owned(), target)];
++    if family_words < words.len() {
++        candidates.push((words[..family_words].join(" "), target));
++    }
++    if let Some((family, style)) = name.split_once('-') {
++        let mut target = regular;
++        if apply_style_word(style, &mut target) || style.is_empty() {
++            let mut spaced = String::new();
++            let chars: Vec<char> = family.chars().collect();
++            for (i, c) in chars.iter().enumerate() {
++                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
++                if i > 0 && c.is_uppercase() && (chars[i - 1].is_lowercase() || next_lower) {
++                    spaced.push(' ');
++                }
++                spaced.push(*c);
++            }
++            candidates.push((spaced, target));
++        }
++    }
++    candidates
++}
++
++/// zro: reads a style word of a face name ("Bold", "SemiboldItalic") into
++/// `target`; false if it is not one.
++fn apply_style_word(word: &str, target: &mut LocalFaceTarget) -> bool {
++    let lower = word.to_ascii_lowercase();
++    let (rest, italic) = ["italic", "oblique", "it"]
++        .iter()
++        .find_map(|suffix| lower.strip_suffix(suffix).map(|rest| (rest, true)))
++        .unwrap_or((lower.as_str(), false));
++    let weight = match rest {
++        "" if italic => None,
++        "thin" | "hairline" => Some(100.0),
++        "extralight" | "ultralight" => Some(200.0),
++        "light" => Some(300.0),
++        "semilight" => Some(350.0),
++        "regular" | "normal" | "book" | "roman" => Some(400.0),
++        "medium" => Some(500.0),
++        "semibold" | "demibold" | "demi" => Some(600.0),
++        "bold" => Some(700.0),
++        "extrabold" | "ultrabold" => Some(800.0),
++        "black" | "heavy" => Some(900.0),
++        _ => return false,
++    };
++    if let Some(weight) = weight {
++        target.weight = weight;
++    }
++    target.italic |= italic;
++    true
++}
++
++/// zro: how far a face is from the one a `local()` name asks for: width first,
++/// then style, then weight.
++fn local_face_distance(
++    descriptor: &fonts_traits::FontTemplateDescriptor,
++    target: LocalFaceTarget,
++) -> f32 {
++    use style::values::computed::font::{FontStyle, FontWidth};
++    let width = if descriptor.width.0 <= FontWidth::NORMAL && FontWidth::NORMAL <= descriptor.width.1 {
++        0.0
++    } else {
++        1.0
++    };
++    let (low, high) = (descriptor.style.0, descriptor.style.1);
++    let can_be_normal = low <= FontStyle::NORMAL && FontStyle::NORMAL <= high;
++    let can_be_italic = !(low == FontStyle::NORMAL && high == FontStyle::NORMAL);
++    let style = if (target.italic && can_be_italic) || (!target.italic && can_be_normal) {
++        0.0
++    } else {
++        1.0
++    };
++    let (low, high) = (descriptor.weight.0.value(), descriptor.weight.1.value());
++    let weight = if target.weight < low {
++        low - target.weight
++    } else if target.weight > high {
++        target.weight - high
++    } else {
++        0.0
++    };
++    width * 1.0e6 + style * 1.0e4 + weight
++}
+diff --git a/glyph.rs b/glyph.rs
+index fdf47fd..425d70e 100644
+--- a/glyph.rs
++++ b/glyph.rs
+@@ -742,6 +742,45 @@ impl ShapedTextSlice {
+         })
+     }
+ 
++    /// zro: the logical start of this slice that fits in `max_advance`, in whole
++    /// glyphs (for `text-overflow`); `None` if no glyph fits.
++    pub fn truncated_to_advance(&self, max_advance: Au) -> Option<Arc<Self>> {
++        let glyphs = self.shaped_text.glyph_slice(self.glyph_range.clone());
++        let mut count = 0;
++        let mut advance = Au::zero();
++        let mut fit = |glyph: GlyphInfo<'_>| {
++            if advance + glyph.advance() > max_advance {
++                return false;
++            }
++            advance += glyph.advance();
++            count += 1;
++            true
++        };
++        if self.shaped_text.is_rtl {
++            for glyph in glyphs.rev() {
++                if !fit(glyph) {
++                    break;
++                }
++            }
++        } else {
++            for glyph in glyphs {
++                if !fit(glyph) {
++                    break;
++                }
++            }
++        }
++        if count == 0 {
++            return None;
++        }
++        let mut new = self.clone();
++        new.split_off_count(self.glyph_count() - count);
++        new.trailing_white_space = TrailingWhiteSpace {
++            hangable: GlyphCountAndAdvance::new(0, Au::zero()),
++            removable: GlyphCountAndAdvance::new(0, Au::zero()),
++        };
++        Some(Arc::new(new))
++    }
++
+     /// Produce a new [`ShapedTextSlice`] that includes all of the glyphs that `self`
+     /// does except for the removable portion of the slice.
+     pub fn without_removable_white_space(&self) -> Arc<Self> {

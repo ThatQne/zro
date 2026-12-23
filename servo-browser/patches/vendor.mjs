@@ -12,9 +12,9 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const VERSION = '0.9.0';
-const CRATES = ['servo-script', 'servo-script-bindings', 'servo-net', 'servo-storage', 'servo-allocator', 'servo-paint', 'servo-layout', 'mozangle'];
+const CRATES = ['servo-script', 'servo-script-bindings', 'servo-net', 'servo-storage', 'servo-allocator', 'servo-paint', 'servo-layout', 'servo-fonts', 'mozangle', 'stylo'];
 // Crates that are not part of the Servo release keep their own version.
-const VERSIONS = { mozangle: '0.7.1' };
+const VERSIONS = { mozangle: '0.7.1', stylo: '0.25.0' };
 const force = process.argv.includes('--force');
 
 const registry = join(process.env.CARGO_HOME || join(homedir(), '.cargo'), 'registry', 'src');
