@@ -7273,6 +7273,7 @@ dependencies = [
  "webdriver",
  "webrender_api",
  "xml5ever",
+ "zro-media",
 ]
 
 [[package]]
@@ -10114,6 +10115,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
+name = "zro-media"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "servo-base",
+ "servo-malloc-size-of",
+ "servo-media",
+ "servo-media-audio",
+ "servo-media-dummy",
+ "servo-media-player",
+ "servo-media-streams",
+ "servo-media-traits",
+ "servo-media-webrtc",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "zro-servo"
 version = "0.1.0"
 dependencies = [
@@ -10139,6 +10158,7 @@ dependencies = [
  "webrender_api",
  "windows-sys 0.61.2",
  "winit",
+ "zro-media",
 ]
 
 [[package]]

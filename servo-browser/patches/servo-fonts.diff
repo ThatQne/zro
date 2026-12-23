@@ -1173,52 +1173,72 @@ index 6bf502f..ef7b06c 100644
          debug!("Font metrics (@{} pt): {:?}", self.em_size * 12., metrics);
          metrics
 diff --git a/platform/windows/font_list.rs b/platform/windows/font_list.rs
-index c640e93..6f867f0 100644
+index c640e93..19be0d2 100644
 --- a/platform/windows/font_list.rs
 +++ b/platform/windows/font_list.rs
-@@ -16,6 +16,14 @@ use crate::{
+@@ -16,6 +16,22 @@ use crate::{
      FontTemplateDescriptor, LowercaseFontFamilyName,
  };
  
 +/// zro: names of families that Windows does not have, and those that stand in
 +/// for them, in every browser on Windows.
-+const FAMILY_ALIASES: [(&str, &str); 3] = [
-+    ("Helvetica", "Arial"),
-+    ("Times", "Times New Roman"),
-+    ("Courier", "Courier New"),
++///
++/// The ones with a weight are what older programs call one weight of a family.
++const FAMILY_ALIASES: [(&str, &str, Option<u32>); 9] = [
++    ("Helvetica", "Arial", None),
++    ("Times", "Times New Roman", None),
++    ("Courier", "Courier New", None),
++    ("Arial Black", "Arial", Some(900)),
++    ("Calibri Light", "Calibri", Some(300)),
++    ("Segoe UI Light", "Segoe UI", Some(300)),
++    ("Segoe UI Semilight", "Segoe UI", Some(350)),
++    ("Segoe UI Semibold", "Segoe UI", Some(600)),
++    ("Segoe UI Black", "Segoe UI", Some(900)),
 +];
 +
  pub(crate) fn for_each_available_family<F>(mut callback: F)
  where
      F: FnMut(&str),
-@@ -26,6 +34,10 @@ where
+@@ -26,6 +42,10 @@ where
              callback(&family_name);
          }
      }
 +    // `for_each_variation` prefers a family that has the name after all.
-+    for (alias, _) in FAMILY_ALIASES {
++    for (alias, ..) in FAMILY_ALIASES {
 +        callback(alias);
 +    }
  }
  
  pub(crate) fn for_each_variation<F>(family_name: &str, mut callback: F)
-@@ -33,7 +45,14 @@ where
+@@ -33,12 +53,26 @@ where
      F: FnMut(FontTemplate),
  {
      let system_fc = FontCollection::system();
 -    if let Ok(Some(family)) = system_fc.font_family_by_name(family_name) {
++    let mut only_weight = None;
 +    let family = match system_fc.font_family_by_name(family_name) {
 +        Ok(None) => FAMILY_ALIASES
 +            .iter()
-+            .find(|(alias, _)| alias.eq_ignore_ascii_case(family_name))
-+            .and_then(|(_, family)| system_fc.font_family_by_name(family).ok().flatten()),
++            .find(|(alias, ..)| alias.eq_ignore_ascii_case(family_name))
++            .and_then(|(_, family, weight)| {
++                only_weight = *weight;
++                system_fc.font_family_by_name(family).ok().flatten()
++            }),
 +        family => family.ok().flatten(),
 +    };
 +    if let Some(family) = family {
          let count = family.get_font_count();
          for i in 0..count {
              let Ok(font) = family.font(i) else {
-@@ -344,7 +363,7 @@ pub(crate) fn default_system_generic_font_family(
+                 continue;
+             };
++            if only_weight.is_some_and(|weight| font.weight().to_u32() != weight) {
++                continue;
++            }
+             let template_descriptor = font_template_descriptor_from_font(&font);
+             let local_font_identifier = LocalFontIdentifier {
+                 font_descriptor: Arc::new(font.to_descriptor()),
+@@ -344,7 +378,7 @@ pub(crate) fn default_system_generic_font_family(
      match generic {
          GenericFontFamily::None | GenericFontFamily::Serif => "Times New Roman",
          GenericFontFamily::SansSerif => "Arial",

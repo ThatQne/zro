@@ -82,7 +82,7 @@ index d8c298c..da96df6 100644
              let scroll_trees_memory_usage = self
                  .painters
 diff --git a/painter.rs b/painter.rs
-index 4a4ba11..3e9246f 100644
+index 4a4ba11..018fd6f 100644
 --- a/painter.rs
 +++ b/painter.rs
 @@ -261,6 +261,26 @@ impl Painter {
@@ -185,7 +185,34 @@ index 4a4ba11..3e9246f 100644
      }
  
      pub(crate) fn change_running_animations_state(
-@@ -1719,3 +1757,22 @@ impl SceneBuilderHooks for BoostWebRenderThread {
+@@ -1160,6 +1198,8 @@ impl Painter {
+ 
+     pub(crate) fn update_images(&mut self, updates: SmallVec<[ImageUpdate; 1]>) {
+         let mut txn = Transaction::new();
++        // zro: a new frame of a video needs no new display list.
++        let mut has_video_frame = false;
+         for update in updates {
+             match update {
+                 ImageUpdate::AddImage(key, description, data, is_animated_image) => {
+@@ -1182,6 +1222,8 @@ impl Painter {
+                 ImageUpdate::UpdateImage(key, desc, data, epoch) => {
+                     if let Some(epoch) = epoch {
+                         self.frame_delayer.update_image(key, epoch);
++                    } else {
++                        has_video_frame = true;
+                     }
+                     txn.update_image(key, desc, data.into(), &DirtyRect::All)
+                 },
+@@ -1213,6 +1255,8 @@ impl Painter {
+ 
+             self.screenshot_taker
+                 .prepare_screenshot_requests_for_render(&*self);
++        } else if has_video_frame && !self.frame_delayer.pending_frame {
++            self.generate_frame(&mut txn, RenderReasons::ASYNC_IMAGE);
+         }
+ 
+         self.send_transaction(txn);
+@@ -1719,3 +1763,22 @@ impl SceneBuilderHooks for BoostWebRenderThread {
  
      fn deregister(&self) {}
  }

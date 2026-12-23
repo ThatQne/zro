@@ -1,5 +1,5 @@
 diff --git a/codegen/Bindings.conf b/codegen/Bindings.conf
-index 8c9c17a..8aa18b2 100644
+index 8c9c17a..afa4ea9 100644
 --- a/codegen/Bindings.conf
 +++ b/codegen/Bindings.conf
 @@ -286,6 +286,7 @@ DOMInterfaces = {
@@ -31,7 +31,30 @@ index 8c9c17a..8aa18b2 100644
  'HTMLCanvasElement': {
      'cx': ['CaptureStream', 'GetContext', 'TransferControlToOffscreen'],
      'weakReferenceable': True,
-@@ -1154,6 +1160,10 @@ DOMInterfaces = {
+@@ -908,6 +914,14 @@ DOMInterfaces = {
+     'cx': ['AddTextTrack', 'AudioTracks', 'Buffered', 'Played', 'Seekable', 'TextTracks', 'Load', 'Pause', 'VideoTracks'],
+ },
+ 
++'MediaSource': {
++    'cx': ['AddSourceBuffer'],
++},
++
++'SourceBuffer': {
++    'cx': ['GetBuffered'],
++},
++
+ 'HTMLMenuElement': {
+     'weakReferenceable': True,
+ },
+@@ -1083,6 +1097,7 @@ DOMInterfaces = {
+ 
+ 'HTMLVideoElement': {
+     'weakReferenceable': True,
++    'cx': ['GetVideoPlaybackQuality'],
+ },
+ 
+ 'IDBCursor': {
+@@ -1154,6 +1169,10 @@ DOMInterfaces = {
      'cx': ['EnumerateDevices'],
  },
  
@@ -223,3 +246,121 @@ index 83b2929..9186115 100644
  
    Promise<undefined> decode();
  
+diff --git a/webidls/MediaSource.webidl b/webidls/MediaSource.webidl
+new file mode 100644
+index 0000000..a72cbf8
+--- /dev/null
++++ b/webidls/MediaSource.webidl
+@@ -0,0 +1,26 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/media-source/#mediasource
++enum ReadyState { "closed", "open", "ended" };
++enum EndOfStreamError { "network", "decode" };
++
++[Exposed=Window]
++interface MediaSource : EventTarget {
++  constructor();
++
++  readonly attribute SourceBufferList sourceBuffers;
++  readonly attribute SourceBufferList activeSourceBuffers;
++  readonly attribute ReadyState readyState;
++  [SetterThrows] attribute unrestricted double duration;
++
++  attribute EventHandler onsourceopen;
++  attribute EventHandler onsourceended;
++  attribute EventHandler onsourceclose;
++
++  [Throws] SourceBuffer addSourceBuffer(DOMString type);
++  [Throws] undefined removeSourceBuffer(SourceBuffer sourceBuffer);
++  [Throws] undefined endOfStream(optional EndOfStreamError error);
++  static boolean isTypeSupported(DOMString type);
++};
+diff --git a/webidls/SourceBuffer.webidl b/webidls/SourceBuffer.webidl
+new file mode 100644
+index 0000000..eb0816d
+--- /dev/null
++++ b/webidls/SourceBuffer.webidl
+@@ -0,0 +1,26 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/media-source/#sourcebuffer
++enum AppendMode { "segments", "sequence" };
++
++[Exposed=Window]
++interface SourceBuffer : EventTarget {
++  [SetterThrows] attribute AppendMode mode;
++  readonly attribute boolean updating;
++  [Throws] readonly attribute TimeRanges buffered;
++  [SetterThrows] attribute double timestampOffset;
++  [SetterThrows] attribute double appendWindowStart;
++  [SetterThrows] attribute unrestricted double appendWindowEnd;
++
++  attribute EventHandler onupdatestart;
++  attribute EventHandler onupdate;
++  attribute EventHandler onupdateend;
++  attribute EventHandler onerror;
++  attribute EventHandler onabort;
++
++  [Throws] undefined appendBuffer(BufferSource data);
++  [Throws] undefined abort();
++  [Throws] undefined remove(double start, unrestricted double end);
++};
+diff --git a/webidls/SourceBufferList.webidl b/webidls/SourceBufferList.webidl
+new file mode 100644
+index 0000000..acddb59
+--- /dev/null
++++ b/webidls/SourceBufferList.webidl
+@@ -0,0 +1,13 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/media-source/#sourcebufferlist
++[Exposed=Window]
++interface SourceBufferList : EventTarget {
++  readonly attribute unsigned long length;
++  getter SourceBuffer (unsigned long index);
++
++  attribute EventHandler onaddsourcebuffer;
++  attribute EventHandler onremovesourcebuffer;
++};
+diff --git a/webidls/URL.webidl b/webidls/URL.webidl
+index 4bb54c1..197df29 100644
+--- a/webidls/URL.webidl
++++ b/webidls/URL.webidl
+@@ -26,7 +26,7 @@ interface URL {
+            attribute USVString hash;
+ 
+   // https://w3c.github.io/FileAPI/#creating-revoking
+-  static DOMString createObjectURL(Blob blob);
++  static DOMString createObjectURL((Blob or MediaSource) obj);
+   static undefined revokeObjectURL(DOMString url);
+ 
+   USVString toJSON();
+diff --git a/webidls/VideoPlaybackQuality.webidl b/webidls/VideoPlaybackQuality.webidl
+new file mode 100644
+index 0000000..a3ac699
+--- /dev/null
++++ b/webidls/VideoPlaybackQuality.webidl
+@@ -0,0 +1,16 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/media-playback-quality/#videoplaybackquality-interface
++[Exposed=Window]
++interface VideoPlaybackQuality {
++  readonly attribute DOMHighResTimeStamp creationTime;
++  readonly attribute unsigned long droppedVideoFrames;
++  readonly attribute unsigned long totalVideoFrames;
++  readonly attribute unsigned long corruptedVideoFrames;
++};
++
++partial interface HTMLVideoElement {
++  VideoPlaybackQuality getVideoPlaybackQuality();
++};

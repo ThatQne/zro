@@ -84,12 +84,21 @@ modules on sites with strict policies such as YouTube. Search for
   2026-12-14, after 0.9.0). Off-screen images are not fetched or decoded
   until they come within 600px of the viewport, and no longer hold up the
   page's load event.
-- Media without a media backend: this build has no GStreamer, so nothing
-  can be decoded, but Servo's placeholder player never reported success or
-  failure. A page with a `<video>` kept its load event waiting forever and
-  downloaded the video for nothing. Such loads now fail the way an
-  unsupported format does (an `error` event), before any download. Search
-  for `media_backend_available`.
+- Media: `../media` (`zro-media`) is a media backend on top of Media
+  Foundation, and `servo-script` depends on it for Media Source Extensions
+  (`dom/media/mediasource.rs`, `sourcebuffer.rs`, `sourcebufferlist.rs`).
+  `htmlmediaelement.rs` attaches a source to its player, follows the
+  autoplay rules of Chrome, fetches `preload="none"` files when they are
+  played, and no longer pauses the player on every state update. A new frame
+  of the same size goes straight to the painter (`painter.rs`, `ASYNC_IMAGE`)
+  instead of laying out the page again. Where no backend starts, loads fail
+  at once as an unsupported format does (`media_backend_available`), instead
+  of holding the page's load event forever.
+- SVG `clip-path: path()`: the SVG renderer only knows references to
+  `<clipPath>` elements, so the serialized copy gets one. The logo in "Sign in
+  with Google" buttons was a coloured square without it.
+- Windows fonts: families named after one weight ("Segoe UI Semibold",
+  "Arial Black", "Calibri Light") are found, as in Chrome.
 - Paced CSS animations: every frame of a running animation marked its
   element dirty, and the restyle that followed laid out and repainted the
   whole document. On Wikipedia one infinite animation (`.mw-pulsating-dot`)

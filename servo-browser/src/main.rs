@@ -1363,6 +1363,10 @@ fn main() {
     // servo-config has no setting for. Layout draws them (zro patch, see
     // servo-layout `display_list/mask.rs`); icon sets use them for glyphs.
     stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+    // Servo keeps the first media backend that it gets.
+    #[cfg(windows)]
+    zro_media::init();
+
     // `text-wrap: balance`, which headings use.
     stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
     // Pages turn the native look of controls off to draw their own.

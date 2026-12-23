@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+# Video and audio with the decoders of Windows.
+zro-media = { path = "media" }
 # no-wgl: draw through ANGLE on Direct3D 11 instead of the driver's OpenGL
 # (see patches/README, mozangle).
 servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs","bundled","js_jit","clipboard","harfrust","subtlecrypto","brotli-compression-stream","webgl","no-wgl"] }
