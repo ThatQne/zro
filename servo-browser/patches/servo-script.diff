@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 4ea867c..46b4033 100644
+index 4ea867c..b83b93f 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -341,6 +341,9 @@ features = ["derive"]
@@ -11,6 +11,33 @@ index 4ea867c..46b4033 100644
 +
  [dependencies.servo-background-hang-monitor-api]
  version = "=0.9.0"
+ 
+@@ -378,6 +381,9 @@ version = "=0.9.0"
+ [dependencies.servo_arc]
+ version = "0.6.0"
+ 
++[dependencies.sha2]
++version = "0.11"
++
+ [dependencies.smallvec]
+ version = "1.15"
+ features = [
+diff --git a/css/stylesheet_loader.rs b/css/stylesheet_loader.rs
+index dfa498d..f65a716 100644
+--- a/css/stylesheet_loader.rs
++++ b/css/stylesheet_loader.rs
+@@ -311,7 +311,11 @@ impl StylesheetContext {
+         if let Some(ref shadow_root) = self.shadow_root {
+             shadow_root.root().invalidate_stylesheets(cx.no_gc());
+         } else {
+-            document.invalidate_stylesheets(cx.no_gc());
++            // zro: layout was told of a link's sheet when it was set.
++            match &self.source {
++                StylesheetContextSource::LinkElement => document.stylesheets_changed(cx.no_gc()),
++                StylesheetContextSource::Import(_) => document.invalidate_stylesheets(cx.no_gc()),
++            }
+         }
+         owner.set_origin_clean(cx, self.origin_clean);
  
 diff --git a/dom/animations/animation.rs b/dom/animations/animation.rs
 index 7493d51..3a77451 100644
@@ -1652,6 +1679,763 @@ index d5ef7fe..5fb58e1 100644
  
      // Step 7. Return keyframe output.
      Ok(keyframe_output)
+diff --git a/dom/css/cssconditionrule.rs b/dom/css/cssconditionrule.rs
+index d91bbe1..044f74d 100644
+--- a/dom/css/cssconditionrule.rs
++++ b/dom/css/cssconditionrule.rs
+@@ -9,6 +9,7 @@ use servo_arc::Arc;
+ use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard};
+ use style::stylesheets::CssRules as StyleCssRules;
+ 
++use super::csscontainerrule::CSSContainerRule;
+ use super::cssgroupingrule::CSSGroupingRule;
+ use super::cssmediarule::CSSMediaRule;
+ use super::cssstylesheet::CSSStyleSheet;
+@@ -66,6 +67,8 @@ impl CSSConditionRuleMethods<crate::DomTypeHolder> for CSSConditionRule {
+             rule.get_condition_text()
+         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+             rule.get_condition_text()
++        } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
++            rule.get_condition_text()
+         } else {
+             unreachable!()
+         }
+diff --git a/dom/css/csscontainerrule.rs b/dom/css/csscontainerrule.rs
+new file mode 100644
+index 0000000..769f1ad
+--- /dev/null
++++ b/dom/css/csscontainerrule.rs
+@@ -0,0 +1,115 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::RefCell;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::reflect_dom_object;
++use servo_arc::Arc;
++use style::shared_lock::{SharedRwLockReadGuard, ToCssWithGuard};
++use style::stylesheets::container_rule::ContainerRule;
++use style::stylesheets::CssRuleType;
++use style_traits::ToCss;
++
++use super::cssconditionrule::CSSConditionRule;
++use super::cssrule::SpecificCSSRule;
++use super::cssstylesheet::CSSStyleSheet;
++use crate::dom::bindings::codegen::Bindings::CSSContainerRuleBinding::CSSContainerRuleMethods;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::css::cssgroupingrule::CSSGroupingRule;
++use crate::dom::window::Window;
++
++#[dom_struct]
++pub(crate) struct CSSContainerRule {
++    css_condition_rule: CSSConditionRule,
++    #[ignore_malloc_size_of = "Stylo"]
++    #[no_trace]
++    container_rule: RefCell<Arc<ContainerRule>>,
++}
++
++impl CSSContainerRule {
++    fn new_inherited(
++        parent_rule: Option<&CSSGroupingRule>,
++        parent_stylesheet: &CSSStyleSheet,
++        containerrule: Arc<ContainerRule>,
++    ) -> CSSContainerRule {
++        let list = containerrule.rules.clone();
++        CSSContainerRule {
++            css_condition_rule: CSSConditionRule::new_inherited(
++                parent_rule,
++                parent_stylesheet,
++                list,
++            ),
++            container_rule: RefCell::new(containerrule),
++        }
++    }
++
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        parent_rule: Option<&CSSGroupingRule>,
++        parent_stylesheet: &CSSStyleSheet,
++        containerrule: Arc<ContainerRule>,
++    ) -> DomRoot<CSSContainerRule> {
++        reflect_dom_object(
++            cx,
++            Box::new(CSSContainerRule::new_inherited(
++                parent_rule,
++                parent_stylesheet,
++                containerrule,
++            )),
++            window,
++        )
++    }
++
++    /// <https://drafts.csswg.org/css-conditional-5/#the-csscontainerrule-interface>
++    pub(crate) fn get_condition_text(&self) -> DOMString {
++        self.container_rule.borrow().conditions.to_css_string().into()
++    }
++
++    pub(crate) fn update_rule(
++        &self,
++        containerrule: Arc<ContainerRule>,
++        guard: &SharedRwLockReadGuard,
++    ) {
++        self.css_condition_rule
++            .update_rules(containerrule.rules.clone(), guard);
++        *self.container_rule.borrow_mut() = containerrule;
++    }
++}
++
++impl SpecificCSSRule for CSSContainerRule {
++    fn ty(&self) -> CssRuleType {
++        CssRuleType::Container
++    }
++
++    fn get_css(&self) -> DOMString {
++        let guard = self.css_condition_rule.shared_lock().read();
++        self.container_rule.borrow().to_css_string(&guard).into()
++    }
++}
++
++impl CSSContainerRuleMethods<crate::DomTypeHolder> for CSSContainerRule {
++    /// <https://drafts.csswg.org/css-conditional-5/#dom-csscontainerrule-containername>
++    fn ContainerName(&self) -> DOMString {
++        // Empty for a rule with several conditions.
++        match &*self.container_rule.borrow().conditions.0 {
++            [condition] if !condition.name().is_none() => condition.name().to_css_string().into(),
++            _ => DOMString::new(),
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-conditional-5/#dom-csscontainerrule-containerquery>
++    fn ContainerQuery(&self) -> DOMString {
++        match &*self.container_rule.borrow().conditions.0 {
++            [condition] => condition
++                .query_condition()
++                .map(|query| query.to_css_string().into())
++                .unwrap_or_default(),
++            _ => DOMString::new(),
++        }
++    }
++}
+diff --git a/dom/css/cssrule.rs b/dom/css/cssrule.rs
+index 14e2bf4..ea2cdec 100644
+--- a/dom/css/cssrule.rs
++++ b/dom/css/cssrule.rs
+@@ -23,6 +23,7 @@ use super::cssnesteddeclarations::CSSNestedDeclarations;
+ use super::csspropertyrule::CSSPropertyRule;
+ use super::cssstylerule::CSSStyleRule;
+ use super::cssstylesheet::CSSStyleSheet;
++use super::csscontainerrule::CSSContainerRule;
+ use super::csssupportsrule::CSSSupportsRule;
+ use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
+ use crate::dom::bindings::inheritance::Castable;
+@@ -71,6 +72,8 @@ impl CSSRule {
+             rule as &dyn SpecificCSSRule
+         } else if let Some(rule) = self.downcast::<CSSImportRule>() {
+             rule as &dyn SpecificCSSRule
++        } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
++            rule as &dyn SpecificCSSRule
+         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+             rule as &dyn SpecificCSSRule
+         } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
+@@ -153,8 +156,14 @@ impl CSSRule {
+                 s,
+             )),
+             StyleCssRule::Page(_) => unreachable!(),
+-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+-            StyleCssRule::Document(_) => unimplemented!(),  // TODO
++            StyleCssRule::Container(s) => DomRoot::upcast(CSSContainerRule::new(
++                cx,
++                window,
++                parent_rule,
++                parent_stylesheet,
++                s,
++            )),
++            StyleCssRule::Document(_) => unimplemented!(), // TODO
+             StyleCssRule::LayerBlock(s) => DomRoot::upcast(CSSLayerBlockRule::new(
+                 cx,
+                 window,
+@@ -265,8 +274,12 @@ impl CSSRule {
+                 }
+             },
+             StyleCssRule::Page(_) => unreachable!(),
+-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+-            StyleCssRule::Document(_) => unimplemented!(),  // TODO
++            StyleCssRule::Container(s) => {
++                if let Some(rule) = self.downcast::<CSSContainerRule>() {
++                    rule.update_rule(s.clone(), guard);
++                }
++            },
++            StyleCssRule::Document(_) => unimplemented!(), // TODO
+             StyleCssRule::LayerBlock(s) => {
+                 if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
+                     rule.update_rule(s.clone(), guard);
+diff --git a/dom/css/cssrulelist.rs b/dom/css/cssrulelist.rs
+index d60c874..9c7dab7 100644
+--- a/dom/css/cssrulelist.rs
++++ b/dom/css/cssrulelist.rs
+@@ -6,15 +6,16 @@ use std::cell::RefCell;
+ 
+ use dom_struct::dom_struct;
+ use itertools::izip;
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::inheritance::Castable;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::str::DOMString;
+ use servo_arc::Arc;
+ use style::shared_lock::{Locked, SharedRwLockReadGuard};
++use style::invalidation::stylesheets::RuleChangeKind;
+ use style::stylesheets::{
+-    AllowImportRules, CssRuleTypes, CssRules, KeyframesRule, RulesMutateError,
++    AllowImportRules, CssRule, CssRuleTypes, CssRules, KeyframesRule, RulesMutateError,
+     StylesheetInDocument, StylesheetLoader as StyleStylesheetLoader,
+ };
+ 
+@@ -195,20 +196,38 @@ impl CSSRuleList {
+             window,
+             self.created_by_rule.as_deref(),
+             parent_stylesheet,
+-            new_rule,
++            new_rule.clone(),
+         );
+         self.dom_rules
+             .safe_borrow_mut(cx.no_gc())
+             .insert(index, MutNullableDom::new(Some(&*dom_rule)));
+-        parent_stylesheet.notify_invalidations(cx.no_gc());
++        self.notify_rule_changed(cx.no_gc(), &new_rule, RuleChangeKind::Insertion);
+         Ok(idx)
+     }
+ 
++    /// zro: tells layout of a rule added to or removed from this list. Rules
++    /// inside other rules depend on conditions it would have to be told of too.
++    fn notify_rule_changed(&self, no_gc: &NoGC, rule: &CssRule, change_kind: RuleChangeKind) {
++        if self.created_by_rule.is_none() {
++            self.parent_stylesheet
++                .notify_rule_changed(no_gc, rule, change_kind);
++        } else {
++            self.parent_stylesheet.notify_invalidations(no_gc);
++        }
++    }
++
+     /// In case of a keyframe rule, index must be valid.
+     pub(crate) fn remove_rule(&self, cx: &mut JSContext, index: u32) -> ErrorResult {
+         self.parent_stylesheet.will_modify(cx.no_gc());
+ 
+         let index = index as usize;
++        let removed_rule = match *self.rules.borrow() {
++            RulesSource::Rules(ref css_rules) => {
++                let guard = self.parent_stylesheet.shared_lock().read();
++                css_rules.read_with(&guard).0.get(index).cloned()
++            },
++            RulesSource::Keyframes(_) => None,
++        };
+         let mut guard = self.parent_stylesheet.shared_lock().write();
+ 
+         match *self.rules.borrow() {
+@@ -217,12 +236,18 @@ impl CSSRuleList {
+                     .write_with(&mut guard)
+                     .remove_rule(index)
+                     .map_err(Convert::convert)?;
++                drop(guard);
+                 let mut dom_rules = self.dom_rules.safe_borrow_mut(cx.no_gc());
+                 if let Some(r) = dom_rules[index].get() {
+                     r.detach()
+                 }
+                 dom_rules.remove(index);
+-                self.parent_stylesheet.notify_invalidations(cx.no_gc());
++                match removed_rule {
++                    Some(rule) => {
++                        self.notify_rule_changed(cx.no_gc(), &rule, RuleChangeKind::Removal)
++                    },
++                    None => self.parent_stylesheet.notify_invalidations(cx.no_gc()),
++                }
+                 Ok(())
+             },
+             RulesSource::Keyframes(ref kf) => {
+diff --git a/dom/css/cssstylesheet.rs b/dom/css/cssstylesheet.rs
+index 0a90178..dbff4ad 100644
+--- a/dom/css/cssstylesheet.rs
++++ b/dom/css/cssstylesheet.rs
+@@ -16,8 +16,9 @@ use script_bindings::root::Dom;
+ use servo_arc::Arc;
+ use servo_url::ServoUrl;
+ use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
++use style::invalidation::stylesheets::RuleChangeKind;
+ use style::stylesheets::{
+-    AllowImportRules, Origin, Stylesheet as StyleStyleSheet, StylesheetContents,
++    AllowImportRules, CssRule, Origin, Stylesheet as StyleStyleSheet, StylesheetContents,
+     StylesheetInDocument, UrlExtraData,
+ };
+ 
+@@ -289,6 +290,30 @@ impl CSSStyleSheet {
+         }
+     }
+ 
++    /// zro: as `notify_invalidations`, for a change to one rule at the top
++    /// level of this sheet.
++    pub(crate) fn notify_rule_changed(
++        &self,
++        no_gc: &NoGC,
++        rule: &CssRule,
++        change_kind: RuleChangeKind,
++    ) {
++        let owner = self
++            .owner_node()
++            .map(|owner| owner.stylesheet_list_owner());
++        for owner in owner.iter().chain(self.adopters.borrow().iter()) {
++            match owner {
++                StyleSheetListOwner::Document(document) => document.stylesheet_rule_changed(
++                    no_gc,
++                    self.style_stylesheet().clone(),
++                    rule,
++                    change_kind,
++                ),
++                StyleSheetListOwner::ShadowRoot(_) => owner.invalidate_stylesheets(no_gc),
++            }
++        }
++    }
++
+     /// Invalidate all stylesheet set this stylesheet is a part on.
+     pub(crate) fn notify_invalidations(&self, no_gc: &NoGC) {
+         if let Some(owner) = self.owner_node() {
+diff --git a/dom/css/fontface.rs b/dom/css/fontface.rs
+index af1d884..d3c7678 100644
+--- a/dom/css/fontface.rs
++++ b/dom/css/fontface.rs
+@@ -7,7 +7,8 @@ use std::cell::{Cell, Ref, RefCell};
+ use cssparser::Parser;
+ use dom_struct::dom_struct;
+ use fonts::{
+-    FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontTemplate, LowercaseFontFamilyName,
++    FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontFaceState, FontTemplate,
++    LowercaseFontFamilyName,
+ };
+ use js::context::JSContext;
+ use js::rust::HandleObject;
+@@ -342,7 +343,7 @@ impl FontFace {
+     ) -> Self {
+         Self {
+             reflector: Reflector::new(),
+-            status: Cell::new(FontFaceLoadStatus::Loading),
++            status: Cell::new(FontFaceLoadStatus::Unloaded),
+             descriptors: DomRefCell::new(descriptors),
+             font_face_set: MutNullableDom::default(),
+             family_name: DomRefCell::new(family_name.traced()),
+@@ -376,6 +377,7 @@ impl FontFace {
+         let descriptors = serialize_parsed_descriptors(&font_face_rule.descriptors);
+ 
+         let font_status_promise = Promise::new(cx, global);
++        font_status_promise.set_promise_is_handled(cx);
+         Some(reflect_dom_object_with_proto(
+             cx,
+             Box::new(Self::new_inherited_for_web_font(
+@@ -395,6 +397,10 @@ impl FontFace {
+     /// [css-connected]: https://drafts.csswg.org/css-font-loading/#css-connected
+     pub(crate) fn disconnect_from_css(&self) {
+         *self.css_font_face_rule.borrow_mut() = None;
++        // zro: its font will not load any more, so do not keep `load()` waiting.
++        if self.status.get() != FontFaceLoadStatus::Loaded {
++            self.status.set(FontFaceLoadStatus::Error);
++        }
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#css-connected>
+@@ -406,6 +412,38 @@ impl FontFace {
+         self.css_font_face_rule.borrow()
+     }
+ 
++    /// zro: bring the status of a [css-connected] face in line with its font, and settle
++    /// its promise when the font has loaded or failed. Returns true if it changed.
++    ///
++    /// [css-connected]: https://drafts.csswg.org/css-font-loading/#css-connected
++    pub(crate) fn update_css_connected_status(&self, cx: &mut JSContext) -> bool {
++        let state = match self.css_font_face_rule().as_ref() {
++            Some(rule) => self.global().font_context().font_face_state(rule),
++            None => return false,
++        };
++        let status = match state {
++            None | Some(FontFaceState::Unloaded | FontFaceState::Requested) => {
++                FontFaceLoadStatus::Unloaded
++            },
++            Some(FontFaceState::Loading) => FontFaceLoadStatus::Loading,
++            Some(FontFaceState::Loaded) => FontFaceLoadStatus::Loaded,
++            Some(FontFaceState::Failed) => FontFaceLoadStatus::Error,
++        };
++        if status == self.status.get() {
++            return false;
++        }
++        self.status.set(status);
++        match status {
++            FontFaceLoadStatus::Loaded => self.font_status_promise.resolve_native(cx, self),
++            FontFaceLoadStatus::Error => self.font_status_promise.reject_error(
++                cx,
++                Error::Network(Some("Failed to load font data".into())),
++            ),
++            _ => {},
++        }
++        true
++    }
++
+     /// Return true if the `FontFace` is [css-connected] *and* was created by the provided
+     /// `@font-face` rule.
+     ///
+@@ -659,6 +697,12 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     /// loaded, it does nothing.
+     /// <https://drafts.csswg.org/css-font-loading/#font-face-load>
+     fn Load(&self, cx: &mut JSContext) -> RootedPromise {
++        // zro: the font of an `@font-face` rule is loaded by the font context.
++        if let Some(rule) = self.css_font_face_rule().as_ref() {
++            self.global().font_context().request_font_face(rule);
++            return self.font_status_promise.root(cx);
++        }
++
+         // Step 2. If font face’s [[Urls]] slot is null, or its status attribute is anything
+         // other than "unloaded", return font face’s [[FontStatusPromise]] and abort these
+         // steps.
+diff --git a/dom/css/fontfaceset.rs b/dom/css/fontfaceset.rs
+index b961092..38a74de 100644
+--- a/dom/css/fontfaceset.rs
++++ b/dom/css/fontfaceset.rs
+@@ -8,9 +8,6 @@ use cssparser::{Parser, UnicodeRange};
+ use dom_struct::dom_struct;
+ use fonts::FontFaceRuleInfo;
+ use js::context::JSContext;
+-use js::gc::Handle;
+-use js::jsapi::Value;
+-use js::realm::CurrentRealm;
+ use js::rust::HandleObject;
+ use layout_api::{QueryMsg, ReflowGoal};
+ use script_bindings::cell::DomRefCell;
+@@ -24,6 +21,8 @@ use style::font_face::FamilyName;
+ use style::properties::shorthands::font;
+ use style::stylesheets::{CssRuleType, UrlExtraData};
+ use style::values::computed::font::{FontFamilyList, SingleFontFamily};
++use style::values::computed::{FontStyle, FontWeight};
++use style::values::generics::font::FontStyle as GenericFontStyle;
+ use style::values::specified::font as specified_font;
+ use style_traits::ParsingMode;
+ use stylo_atoms::Atom;
+@@ -45,11 +44,8 @@ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::fontface::FontFace;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+-use crate::dom::promisenativehandler::Callback;
+-use crate::dom::types::PromiseNativeHandler;
+ use crate::dom::window::Window;
+ use crate::dom::workerglobalscope::WorkerGlobalScope;
+-use crate::realms::enter_auto_realm;
+ 
+ /// <https://drafts.csswg.org/css-font-loading/#FontFaceSet-interface>
+ #[dom_struct]
+@@ -72,6 +68,17 @@ pub(crate) struct FontFaceSet {
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-failedfonts-slot>
+     failed_fonts: DomRefCell<Vec<Dom<FontFace>>>,
++
++    /// zro: calls of `load()` whose fonts have not all loaded or failed.
++    pending_loads: DomRefCell<Vec<PendingLoad>>,
++}
++
++/// A call of [`FontFaceSetMethods::Load`]: the fonts it waits for, and its promise.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct PendingLoad {
++    font_faces: Vec<Dom<FontFace>>,
++    promise: TracedPromise,
+ }
+ 
+ impl FontFaceSet {
+@@ -87,6 +94,7 @@ impl FontFaceSet {
+             loading_fonts: Default::default(),
+             loaded_fonts: Default::default(),
+             failed_fonts: Default::default(),
++            pending_loads: Default::default(),
+         }
+     }
+ 
+@@ -104,7 +112,74 @@ impl FontFaceSet {
+         )
+     }
+ 
++    /// zro: update the faces of `@font-face` rules after fonts started or finished loading.
++    pub(crate) fn update_css_connected_faces(&self, cx: &mut JSContext) {
++        let font_faces: Vec<DomRoot<FontFace>> = self
++            .set_entries
++            .borrow()
++            .iter()
++            .filter(|font_face| font_face.is_css_connected())
++            .map(|font_face| font_face.as_rooted())
++            .collect();
++        for font_face in font_faces {
++            if !font_face.update_css_connected_status(cx) {
++                continue;
++            }
++            let finished = match font_face.Status() {
++                FontFaceLoadStatus::Loaded => &self.loaded_fonts,
++                FontFaceLoadStatus::Error => &self.failed_fonts,
++                _ => continue,
++            };
++            finished
++                .safe_borrow_mut(cx.no_gc())
++                .push(Dom::from_ref(&*font_face));
++        }
++        self.settle_pending_loads(cx);
++    }
++
++    /// Settle the promises of calls of `load()` whose fonts have all loaded or failed.
++    fn settle_pending_loads(&self, cx: &mut JSContext) {
++        loop {
++            let (font_faces, promise) = {
++                let mut pending_loads = self.pending_loads.safe_borrow_mut(cx.no_gc());
++                let Some(index) = pending_loads.iter().position(|load| {
++                    load.font_faces.iter().all(|font_face| {
++                        matches!(
++                            font_face.Status(),
++                            FontFaceLoadStatus::Loaded | FontFaceLoadStatus::Error
++                        )
++                    })
++                }) else {
++                    return;
++                };
++                let load = pending_loads.remove(index);
++                let font_faces: Vec<DomRoot<FontFace>> = load
++                    .font_faces
++                    .iter()
++                    .map(|font_face| font_face.as_rooted())
++                    .collect();
++                (font_faces, load.promise.root(cx))
++            };
++            if font_faces
++                .iter()
++                .any(|font_face| font_face.Status() == FontFaceLoadStatus::Error)
++            {
++                promise.reject_error(
++                    cx,
++                    Error::Network(Some("Failed to load font data".into())),
++                );
++            } else {
++                promise.resolve_native(cx, &font_faces);
++            }
++        }
++    }
++
+     pub(super) fn handle_font_face_status_changed(&self, cx: &mut JSContext, font_face: &FontFace) {
++        self.update_for_font_face_status(cx, font_face);
++        self.settle_pending_loads(cx);
++    }
++
++    fn update_for_font_face_status(&self, cx: &mut JSContext, font_face: &FontFace) {
+         match font_face.Status() {
+             FontFaceLoadStatus::Loading => {
+                 // If the FontFaceSet’s [[LoadingFonts]] list is empty, switch the FontFaceSet to loading.
+@@ -353,12 +428,29 @@ impl FontFaceSet {
+     ///
+     /// This is used to implement Step 6 of
+     /// <https://drafts.csswg.org/css-font-loading/#find-the-matching-font-faces>.
+-    fn query_fonts(&self, target_family: &FamilyName, sample_text: &str) -> Vec<DomRoot<FontFace>> {
++    fn query_fonts(
++        &self,
++        target_family: &FamilyName,
++        parameters: &FontQueryParameters,
++        sample_text: &str,
++    ) -> Vec<DomRoot<FontFace>> {
+         let mut matching_fonts = Vec::default();
++        let best_rules = self.global().font_context().best_font_face_rules(
++            &target_family.name,
++            parameters.weight,
++            parameters.style,
++        );
+         for font in self.set_entries.borrow().iter() {
+             let font_face_rule = font.css_font_face_rule();
+             let Some(font_face_rule) = font_face_rule.as_ref() else {
+-                // FIXME: Don't ignore font faces that are not css-connected here.
++                // FIXME: Check the unicode range, weight and style here too.
++                let family = font.Family().to_string();
++                if family
++                    .trim_matches(['"', '\''])
++                    .eq_ignore_ascii_case(&target_family.name)
++                {
++                    matching_fonts.push(font.as_rooted());
++                }
+                 continue;
+             };
+ 
+@@ -380,9 +472,13 @@ impl FontFaceSet {
+                 continue;
+             }
+ 
+-            // FIXME: Check other fields (weight, style, ...) here too. We need to investigate what other
+-            // browsers are doing, because at this point the font isn't actually loaded yet,
+-            // so the full descriptor is not available.
++            if !best_rules
++                .iter()
++                .any(|rule| ServoArc::ptr_eq(rule, font_face_rule))
++            {
++                continue;
++            }
++
+             matching_fonts.push(font.as_rooted());
+         }
+ 
+@@ -422,7 +518,7 @@ impl FontFaceSet {
+                 continue; // Skip generic font faces
+             };
+ 
+-            matched_faces.extend_from_slice(&self.query_fonts(target_family, sample_text));
++            matched_faces.extend_from_slice(&self.query_fonts(target_family, &parameters, sample_text));
+         }
+ 
+         // Step 9. Return matched font faces and the found faces flag.
+@@ -541,28 +637,6 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
+         // promise be a newly-created promise object.
+         let load_promise = Promise::new(cx, &self.global());
+ 
+-        // Step 2. Return promise. Complete the rest of these steps asynchronously.
+-        #[derive(MallocSizeOf, JSTraceable)]
+-        #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+-        struct LoadPromiseFulfillmentHandler {
+-            /// The font faces that this should wait on.
+-            ///
+-            /// (Our current implementation waits for `document.fonts.ready` instead)
+-            font_face_objects: Vec<Dom<FontFace>>,
+-
+-            load_promise: TracedPromise,
+-        }
+-        impl Callback for LoadPromiseFulfillmentHandler {
+-            fn callback(&self, cx: &mut CurrentRealm, _: Handle<Value>) {
+-                let font_face_objects: Vec<DomRoot<FontFace>> = self
+-                    .font_face_objects
+-                    .iter()
+-                    .map(|font_face| font_face.as_rooted())
+-                    .collect();
+-                self.load_promise.resolve_native(cx, &font_face_objects);
+-            }
+-        }
+-
+         // Step 4. Queue a task to run the following steps synchronously:
+         let trusted_this = Trusted::new(self);
+         let trusted_load_promise = TrustedPromise::from(&load_promise);
+@@ -575,6 +649,8 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
+                 let load_promise = trusted_load_promise.root(cx);
+                 let this = trusted_this.root();
+ 
++                this.flush_author_font_set(cx);
++
+                 // Step 3. Find the matching font faces from font face set using the font and text
+                 // arguments passed to the function, and let font face list be the return value (ignoring
+                 // the found faces flag). If a syntax error was returned, reject promise with a SyntaxError
+@@ -588,33 +664,36 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
+                 // method.
+                 // Step 4.2. Resolve promise with the result of waiting for all of the
+                 // [[FontStatusPromise]]s of each font face in the font face list, in order.
+-                //
+-                // TODO: These steps are not implemented. Instead we wait until all fonts
+-                // are loaded by resolving the returned promise when
+-                // `document.fonts.ready` is resolved. The return list of fonts will not
+-                // be correct, but any code that waits on the promise will have
+-                // conservatively consistent behavior. This is important for preventing
+-                // intermittent results in WPT tests.
+-                let global = this.global();
+-                let handler = PromiseNativeHandler::new(
+-                    cx,
+-                    &global,
+-                    Some(Box::new(LoadPromiseFulfillmentHandler {
+-                        font_face_objects: font_face_objects.into_iter().map(|font_face| font_face.as_traced()).collect(),
+-                        load_promise: load_promise.to_traced(),
+-                    })),
+-                    None,
+-                );
+-
+-                let ready_promise = this.Ready(cx);
+-                let mut realm = enter_auto_realm(cx, &*global);
+-                ready_promise.append_native_handler(&mut realm.current_realm(), &handler);
++                for font_face in &font_face_objects {
++                    font_face.Load(cx);
++                }
++                this.pending_loads.safe_borrow_mut(cx.no_gc()).push(PendingLoad {
++                    font_faces: font_face_objects.iter().map(|font_face| font_face.as_traced()).collect(),
++                    promise: load_promise.to_traced(),
++                });
++                this.settle_pending_loads(cx);
+             }));
+ 
+         // Step 2. Return promise. Complete the rest of these steps asynchronously.
+         load_promise
+     }
+ 
++    /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-check>
++    fn Check(&self, cx: &mut JSContext, font: DOMString, text: DOMString) -> Fallible<bool> {
++        self.flush_author_font_set(cx);
++        // Step 1. Find the matching font faces. If a syntax error was returned, throw a
++        // SyntaxError exception.
++        let Ok(font_faces) =
++            self.find_the_matching_font_faces(&self.global(), &font.to_string(), &text.to_string())
++        else {
++            return Err(Error::Syntax(Some("Failed to parse font query".into())));
++        };
++        // Step 2. Return true if the list is empty or all of its fonts are loaded.
++        Ok(font_faces
++            .iter()
++            .all(|font_face| font_face.Status() == FontFaceLoadStatus::Loaded))
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#customstateset>
+     fn Size(&self, cx: &mut JSContext) -> u32 {
+         self.size(cx)
+@@ -671,7 +750,8 @@ impl Setlike for FontFaceSet {
+ /// [`FontFaceSet::check`]: https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-check
+ struct FontQueryParameters {
+     families: FontFamilyList,
+-    // TODO: Store a font descriptor here once we actually use that for matching.
++    weight: FontWeight,
++    style: FontStyle,
+ }
+ 
+ /// Returned from <https://drafts.csswg.org/css-font-loading/#find-the-matching-font-faces> to indicate failure.
+@@ -718,8 +798,25 @@ impl FontQueryParameters {
+             specified_font::FontFamily::System(_) => return Err(FontQuerySyntaxError),
+         }
+ 
++        let weight = match font_shorthand.font_weight {
++            specified_font::FontWeight::Absolute(weight) => weight.compute(),
++            specified_font::FontWeight::Bolder => Some(FontWeight::BOLD),
++            _ => None,
++        };
++        let style = match font_shorthand.font_style {
++            specified_font::FontStyle::Specified(GenericFontStyle::Italic) => FontStyle::ITALIC,
++            specified_font::FontStyle::Specified(GenericFontStyle::Oblique(angle))
++                if angle.degrees() != Some(0.) =>
++            {
++                FontStyle::OBLIQUE
++            },
++            _ => FontStyle::NORMAL,
++        };
++
+         Ok(Self {
+             families: font_family,
++            weight: weight.unwrap_or(FontWeight::NORMAL),
++            style,
+         })
+     }
+ }
+diff --git a/dom/css/mod.rs b/dom/css/mod.rs
+index 4044bda..78fd3e6 100644
+--- a/dom/css/mod.rs
++++ b/dom/css/mod.rs
+@@ -25,6 +25,7 @@ pub(crate) mod cssstyledeclaration;
+ pub(crate) mod cssstylerule;
+ pub(crate) mod cssstylesheet;
+ pub(crate) mod cssstylevalue;
++pub(crate) mod csscontainerrule;
+ pub(crate) mod csssupportsrule;
+ pub(crate) mod fontface;
+ pub(crate) mod fontfaceset;
 diff --git a/dom/document/animation_manager.rs b/dom/document/animation_manager.rs
 index 3def9ec..b47e40e 100644
 --- a/dom/document/animation_manager.rs
@@ -1924,10 +2708,39 @@ index 3def9ec..b47e40e 100644
          if events.is_empty() {
              return;
 diff --git a/dom/document/document.rs b/dom/document/document.rs
-index d8df9ba..558710e 100644
+index d8df9ba..7500afe 100644
 --- a/dom/document/document.rs
 +++ b/dom/document/document.rs
-@@ -176,6 +176,7 @@ use crate::dom::focusevent::FocusEvent;
+@@ -40,7 +40,7 @@ use js::realm::CurrentRealm;
+ use js::rust::{HandleObject, HandleValue};
+ use layout_api::{
+     ContainerTimingRecord, LCPCandidate, PendingRestyle, ReflowGoal, ReflowPhasesRun,
+-    ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, TrustedNodeAddress,
++    ReflowStatistics, RelativeSelectorChange, RestyleReason, ScrollContainerQueryFlags, TrustedNodeAddress,
+ };
+ use malloc_size_of::MallocSizeOfOps;
+ use metrics::{InteractiveFlag, InteractiveWindow, ProgressiveWebMetrics};
+@@ -80,15 +80,18 @@ use servo_constellation_traits::{
+ };
+ use servo_media::{ClientContextId, ServoMedia};
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
++use selectors::matching::ElementSelectorFlags;
+ use style::attr::AttrValue;
+ use style::context::QuirksMode;
+ use style::dom::OpaqueNode;
++use style::invalidation::element::invalidation_map::relative_selectors_used;
+ use style::invalidation::element::restyle_hints::RestyleHint;
++use style::invalidation::stylesheets::RuleChangeKind;
+ use style::selector_parser::Snapshot;
+ use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
+ use style::str::{split_html_space_chars, str_join};
+ use style::stylesheet_set::DocumentStylesheetSet;
+-use style::stylesheets::{Origin, OriginSet, Stylesheet};
++use style::stylesheets::{CssRule, Origin, OriginSet, Stylesheet};
+ use style::stylist::Stylist;
+ use stylo_atoms::Atom;
+ use time::Duration as TimeDuration;
+@@ -176,6 +179,7 @@ use crate::dom::focusevent::FocusEvent;
  use crate::dom::globalscope::GlobalScope;
  use crate::dom::hashchangeevent::HashChangeEvent;
  use crate::dom::history::History;
@@ -1935,7 +2748,7 @@ index d8df9ba..558710e 100644
  use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
  use crate::dom::html::htmlareaelement::HTMLAreaElement;
  use crate::dom::html::htmlbaseelement::HTMLBaseElement;
-@@ -188,7 +189,9 @@ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
+@@ -188,7 +192,9 @@ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
  use crate::dom::html::htmliframeelement::HTMLIFrameElement;
  use crate::dom::html::htmlimageelement::HTMLImageElement;
  use crate::dom::html::htmlmediaelement::HTMLMediaElement;
@@ -1946,7 +2759,15 @@ index d8df9ba..558710e 100644
  use crate::dom::html::htmltitleelement::HTMLTitleElement;
  use crate::dom::htmldetailselement::DetailsNameGroups;
  use crate::dom::intersectionobserver::IntersectionObserver;
-@@ -491,6 +494,8 @@ pub(crate) struct Document {
+@@ -236,6 +242,7 @@ use crate::fetch::fetch::DeferredFetchRecordInvokeState;
+ use crate::fetch::network_listener::FetchResponseListener;
+ use crate::mime::{APPLICATION, CHARSET};
+ use crate::navigation::navigate;
++use crate::scripting::bytecode_cache::CollectingScripts;
+ use crate::runtime::script_runtime::compute_size;
+ use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
+ use crate::tasks::task_manager::TaskManager;
+@@ -491,6 +498,8 @@ pub(crate) struct Document {
      scripts: MutNullableDom<HTMLCollection>,
      anchors: MutNullableDom<HTMLCollection>,
      applets: MutNullableDom<HTMLCollection>,
@@ -1955,7 +2776,7 @@ index d8df9ba..558710e 100644
      /// Information about the `<iframes>` in this [`Document`].
      iframes: IFrameCollection,
      /// Shared locks used for style attributes, author-origin stylesheets, and user and
-@@ -503,6 +508,11 @@ pub(crate) struct Document {
+@@ -503,6 +512,15 @@ pub(crate) struct Document {
      stylesheets: DomRefCell<DocumentStylesheetSet<ServoStylesheetInDocument>>,
      stylesheet_list: MutNullableDom<StyleSheetList>,
      ready_state: Cell<DocumentReadyState>,
@@ -1964,10 +2785,14 @@ index d8df9ba..558710e 100644
 +    #[no_trace]
 +    #[ignore_malloc_size_of = "zro: stencils, dropped as the page loads"]
 +    speculative_scripts: SpeculativeScripts,
++    /// zro: the scripts to keep compiled for the next visit (see
++    /// [`CollectingScripts`]).
++    #[ignore_malloc_size_of = "zro: stencils, dropped soon after the page loads"]
++    collecting_scripts: CollectingScripts,
      /// The script element that is currently executing.
      current_script: MutNullableDom<HTMLScriptElement>,
      #[no_trace]
-@@ -588,6 +598,12 @@ pub(crate) struct Document {
+@@ -588,6 +606,12 @@ pub(crate) struct Document {
      tti_window: DomRefCell<InteractiveWindow>,
      /// <https://html.spec.whatwg.org/multipage/#throw-on-dynamic-markup-insertion-counter>
      throw_on_dynamic_markup_insertion_counter: Cell<u64>,
@@ -1980,7 +2805,100 @@ index d8df9ba..558710e 100644
      /// <https://html.spec.whatwg.org/multipage/#page-showing>
      page_showing: Cell<bool>,
      /// Whether the document is salvageable.
-@@ -1393,6 +1409,11 @@ impl Document {
+@@ -1070,6 +1094,92 @@ impl Document {
+         self.set_dirty_root(no_gc, Some(&*new_dirty_root));
+     }
+ 
++    /// zro: restyle from the root element down, keeping what was already
++    /// dirty. The way to everything that is not below the current dirty root
++    /// has to be marked by the caller.
++    fn move_dirty_root_to_document_element(&self, no_gc: &NoGC) {
++        let Some(document_element) = self.GetDocumentElement() else {
++            return;
++        };
++        if let Some(old_dirty_root) = self.dirty_root.get() {
++            for ancestor in old_dirty_root
++                .upcast::<Node>()
++                .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
++                .take_while(|ancestor| ancestor.is::<Element>())
++            {
++                ancestor.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
++            }
++        }
++        document_element
++            .upcast::<Node>()
++            .set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
++        self.set_dirty_root(no_gc, Some(&document_element));
++    }
++
++    /// zro: the element `child` was inserted, or is about to be removed. If
++    /// `:has()` looked at that part of the document, restyle what depends on
++    /// it.
++    pub(crate) fn note_child_change_for_relative_selectors(
++        &self,
++        no_gc: &NoGC,
++        parent: &Node,
++        child: &Node,
++        inserted: bool,
++    ) {
++        if !relative_selectors_used() || !child.is::<Element>() || !parent.is_connected() {
++            return;
++        }
++        let searched = |node: &Node| {
++            node.downcast::<Element>().is_some_and(|element| {
++                element.get_selector_flags().intersects(
++                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
++                )
++            })
++        };
++        let sibling_searched = |mut sibling: Option<DomRoot<Node>>, forward: bool| {
++            while let Some(node) = sibling {
++                if node.is::<Element>() {
++                    return searched(&node);
++                }
++                sibling = if forward {
++                    node.GetNextSibling()
++                } else {
++                    node.GetPreviousSibling()
++                };
++            }
++            false
++        };
++        if !searched(parent) &&
++            !sibling_searched(child.GetPreviousSibling(), false) &&
++            !sibling_searched(child.GetNextSibling(), true)
++        {
++            return;
++        }
++
++        let change = if inserted {
++            RelativeSelectorChange::Inserted
++        } else if self
++            .pending_restyles
++            .borrow()
++            .iter()
++            .any(|(element, restyle)| {
++                restyle.0.snapshot.is_some() &&
++                    child.is_inclusive_ancestor_of(element.upcast::<Node>())
++            })
++        {
++            RelativeSelectorChange::RemovedWithPendingChanges
++        } else {
++            RelativeSelectorChange::Removed
++        };
++        if self
++            .window
++            .layout()
++            .mark_relative_selector_anchors(child.to_trusted_node_address(), change)
++        {
++            self.move_dirty_root_to_document_element(no_gc);
++        }
++    }
++
+     fn set_dirty_root(&self, no_gc: &NoGC, new_dirty_root: Option<&Element>) {
+         // Assertion: No nodes above the dirty root should be marked with the HAS_DIRTY_DESCENDANTS flag.
+         debug_assert!(new_dirty_root.as_ref().is_none_or(|new_dirty_root| {
+@@ -1393,6 +1503,15 @@ impl Document {
          }
      }
  
@@ -1989,21 +2907,71 @@ index d8df9ba..558710e 100644
 +        &self.speculative_scripts
 +    }
 +
++    pub(crate) fn collecting_scripts(&self) -> &CollectingScripts {
++        &self.collecting_scripts
++    }
++
      pub(crate) fn encoding(&self) -> &'static Encoding {
          self.encoding.get()
      }
-@@ -1646,6 +1667,10 @@ impl Document {
+@@ -1646,6 +1765,11 @@ impl Document {
          match state {
              DocumentReadyState::Loading => {},
              DocumentReadyState::Complete => {
 +                // zro: any script compiled ahead that the parser did not take
 +                // will not be used now.
 +                self.speculative_scripts.clear();
++                self.collecting_scripts.save_later(self);
 +
                  // This isn't part of the specification, but it's useful to have it here to
                  // avoid code duplication.
                  self.notify_embedder_of_load_completion();
-@@ -3320,6 +3345,25 @@ impl Document {
+@@ -2006,7 +2130,34 @@ impl Document {
+         // TODO
+     }
+ 
++    /// Something about the stylesheets changed that layout has not been told
++    /// of otherwise: it goes through all of their rules again.
+     pub(crate) fn invalidate_stylesheets(&self, no_gc: &NoGC) {
++        if self.has_browsing_context() {
++            self.window.layout_mut().invalidate_stylesheets();
++        }
++        self.stylesheets_changed(no_gc);
++    }
++
++    /// zro: a rule at the top level of `stylesheet` was added or removed, or
++    /// its declarations changed.
++    pub(crate) fn stylesheet_rule_changed(
++        &self,
++        no_gc: &NoGC,
++        stylesheet: Arc<Stylesheet>,
++        rule: &CssRule,
++        change_kind: RuleChangeKind,
++    ) {
++        if self.has_browsing_context() {
++            self.window
++                .layout_mut()
++                .stylesheet_rule_changed(stylesheet, rule, change_kind);
++        }
++        self.stylesheets_changed(no_gc);
++    }
++
++    /// zro: reflow for a change to the stylesheets that layout knows of.
++    pub(crate) fn stylesheets_changed(&self, no_gc: &NoGC) {
+         self.stylesheets.borrow_mut().force_dirty(OriginSet::all());
+ 
+         // Mark the document element dirty so a reflow will be performed.
+@@ -2463,6 +2614,9 @@ impl Document {
+             return;
+         }
+ 
++        // zro: what the page compiled so far is worth keeping.
++        self.collecting_scripts.save(cx);
++
+         // TODO: Step 1, increase the event loop's termination nesting level by 1.
+         // Step 2
+         self.incr_ignore_opens_during_unload_counter();
+@@ -3320,6 +3474,25 @@ impl Document {
          }
      }
  
@@ -2029,7 +2997,7 @@ index d8df9ba..558710e 100644
      pub(crate) fn increment_throw_on_dynamic_markup_insertion_counter(&self) {
          let counter = self.throw_on_dynamic_markup_insertion_counter.get();
          self.throw_on_dynamic_markup_insertion_counter
-@@ -4430,6 +4474,7 @@ impl Document {
+@@ -4430,6 +4603,7 @@ impl Document {
              scripts: Default::default(),
              anchors: Default::default(),
              applets: Default::default(),
@@ -2037,15 +3005,16 @@ index d8df9ba..558710e 100644
              iframes: IFrameCollection::new(),
              shared_style_locks,
              stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
-@@ -4437,6 +4482,7 @@ impl Document {
+@@ -4437,6 +4611,8 @@ impl Document {
              // https://html.spec.whatwg.org/multipage/#current-document-readiness
              // > Each Document has a current document readiness, a string, initially "complete".
              ready_state: Cell::new(DocumentReadyState::Complete),
 +            speculative_scripts: Default::default(),
++            collecting_scripts: Default::default(),
              current_script: Default::default(),
              current_the_end_loading_phase: Default::default(),
              pending_parsing_blocking_script: Default::default(),
-@@ -4469,6 +4515,8 @@ impl Document {
+@@ -4469,6 +4645,8 @@ impl Document {
              interactive_time: DomRefCell::new(interactive_time),
              tti_window: DomRefCell::new(InteractiveWindow::default()),
              throw_on_dynamic_markup_insertion_counter: Cell::new(0),
@@ -2054,7 +3023,7 @@ index d8df9ba..558710e 100644
              page_showing: Cell::new(false),
              salvageable: Cell::new(true),
              active_parser_was_aborted: Cell::new(false),
-@@ -5360,6 +5408,8 @@ impl Document {
+@@ -5360,6 +5538,8 @@ impl Document {
          //
          // We still want to update the animations, because our timeline
          // value might have been advanced previously via the TestBinding.
@@ -2063,7 +3032,7 @@ index d8df9ba..558710e 100644
          let current_timeline_value = self.current_animation_timeline_value();
          self.animation_manager
              .update_for_new_timeline_value(&self.window, current_timeline_value);
-@@ -6858,6 +6908,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+@@ -6858,6 +7038,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
          })
      }
  
@@ -2076,7 +3045,7 @@ index d8df9ba..558710e 100644
      /// <https://html.spec.whatwg.org/multipage/#dom-document-applets>
      fn Applets(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
          self.applets
-@@ -7658,6 +7714,20 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+@@ -7658,6 +7844,20 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
      fn Timeline(&self) -> DomRoot<DocumentTimeline> {
          self.timeline.as_rooted()
      }
@@ -2148,7 +3117,7 @@ index c734abe..530dcd4 100644
      // Step 4. If definition is non-null...
      if let Some(definition) = definition {
 diff --git a/dom/element/element.rs b/dom/element/element.rs
-index 7b5d850..2173b0b 100644
+index 7b5d850..7779f6e 100644
 --- a/dom/element/element.rs
 +++ b/dom/element/element.rs
 @@ -111,6 +111,7 @@ use crate::dom::bindings::codegen::UnionTypes::{
@@ -2168,7 +3137,73 @@ index 7b5d850..2173b0b 100644
  };
  use crate::dom::document::Document;
  use crate::dom::document::focus::FocusableArea;
-@@ -1882,6 +1883,48 @@ impl Element {
+@@ -1430,33 +1431,6 @@ impl<'dom> LayoutDom<'dom, Element> {
+         // Textual input, specifically text entry and domain specific input has
+         // a default preferred size.
+         //
+-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
+-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
+-        let size = self
+-            .downcast::<HTMLInputElement>()
+-            .and_then(|input_element| {
+-                // FIXME(pcwalton): More use of atoms, please!
+-                match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
+-                    Some("hidden") | Some("range") | Some("color") | Some("checkbox") |
+-                    Some("radio") | Some("file") | Some("submit") | Some("image") |
+-                    Some("reset") | Some("button") => None,
+-                    // Others
+-                    _ => match input_element.size_for_layout() {
+-                        0 => None,
+-                        s => Some(s as i32),
+-                    },
+-                }
+-            });
+-
+-        if let Some(size) = size {
+-            let value = specified::NoCalcLength::from_servo_character_width(size);
+-            push(PropertyDeclaration::Width(
+-                specified::Size::LengthPercentage(NonNegative(
+-                    specified::LengthPercentage::Length(value),
+-                )),
+-            ));
+-        }
+-
+         let width = if let Some(this) = self.downcast::<HTMLEmbedElement>() {
+             this.width()
+         } else if let Some(this) = self.downcast::<HTMLIFrameElement>() {
+@@ -1691,11 +1665,27 @@ impl<'dom> LayoutDom<'dom, Element> {
+     }
+ 
+     pub(crate) fn get_textarea_size(self) -> Option<TextAreaSize> {
+-        self.downcast::<HTMLTextAreaElement>()
+-            .map(|element| TextAreaSize {
+-                rows: element.get_rows(),
++        if let Some(element) = self.downcast::<HTMLTextAreaElement>() {
++            return Some(TextAreaSize {
++                rows: Some(element.get_rows()),
+                 columns: element.get_cols(),
+-            })
++            });
++        }
++        // zro: the `size` of an `<input>` is its intrinsic width, not a value for
++        // `width`. It then has room for its padding whatever `box-sizing` is, and
++        // stretches as a flex or grid item.
++        let input_element = self.downcast::<HTMLInputElement>()?;
++        match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
++            Some("hidden") | Some("range") | Some("color") | Some("checkbox") | Some("radio") |
++            Some("file") | Some("submit") | Some("image") | Some("reset") | Some("button") => None,
++            _ => match input_element.size_for_layout() {
++                0 => None,
++                columns => Some(TextAreaSize {
++                    rows: None,
++                    columns,
++                }),
++            },
++        }
+     }
+ 
+     #[inline]
+@@ -1882,6 +1872,48 @@ impl Element {
          self.is_html_element() && self.upcast::<Node>().is_in_html_doc()
      }
  
@@ -2217,7 +3252,7 @@ index 7b5d850..2173b0b 100644
      pub(crate) fn local_name(&self) -> &LocalName {
          &self.local_name
      }
-@@ -1910,6 +1953,11 @@ impl Element {
+@@ -1910,6 +1942,11 @@ impl Element {
          registry: Option<&CustomElementRegistry>,
          no_gc: &NoGC,
      ) {
@@ -2229,7 +3264,7 @@ index 7b5d850..2173b0b 100644
          self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
      }
  
-@@ -2280,6 +2328,44 @@ impl Element {
+@@ -2280,6 +2317,44 @@ impl Element {
          self.handle_attribute_changes(cx, attr_ref, None, Some(&*attr_ref.value()));
      }
  
@@ -2274,7 +3309,7 @@ index 7b5d850..2173b0b 100644
      /// <https://dom.spec.whatwg.org/#handle-attribute-changes>
      fn handle_attribute_changes(
          &self,
-@@ -2974,9 +3060,6 @@ impl Element {
+@@ -2974,9 +3049,6 @@ impl Element {
          markup: DOMString,
          cx: &mut JSContext,
      ) -> Fallible<DomRoot<DocumentFragment>> {
@@ -2284,7 +3319,7 @@ index 7b5d850..2173b0b 100644
          // Step 3.
          // See https://github.com/w3c/DOM-Parsing/issues/61.
          let context_document = {
-@@ -2986,6 +3069,33 @@ impl Element {
+@@ -2986,6 +3058,33 @@ impl Element {
                  self.owner_document()
              }
          };
@@ -2318,7 +3353,16 @@ index 7b5d850..2173b0b 100644
          let fragment = DocumentFragment::new(cx, &context_document);
          // Step 4.
          for child in new_children {
-@@ -5230,14 +5340,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+@@ -3124,7 +3223,7 @@ impl Element {
+     }
+ 
+     #[inline]
+-    fn get_selector_flags(&self) -> ElementSelectorFlags {
++    pub(crate) fn get_selector_flags(&self) -> ElementSelectorFlags {
+         ElementSelectorFlags::from_bits_retain(self.selector_flags.load(Ordering::Relaxed))
+     }
+ 
+@@ -5230,14 +5329,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
          //
          // If the above procedure causes an exception to be thrown, propagate the exception and
          // abort this procedure.
@@ -2337,7 +3381,7 @@ index 7b5d850..2173b0b 100644
              },
          };
          let effect =
-@@ -5254,14 +5365,39 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+@@ -5254,14 +5354,39 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
              Some(Some(&timeline)),
          );
  
@@ -2379,7 +3423,7 @@ index 7b5d850..2173b0b 100644
  }
  
  impl VirtualMethods for Element {
-@@ -5836,7 +5972,14 @@ impl Element {
+@@ -5836,7 +5961,14 @@ impl Element {
  
          // Add a pending restyle for this node which captures a snapshot of the state
          // before the change.
@@ -2479,6 +3523,148 @@ index bf71cb6..ece6c31 100644
              .upcast::<Node>()
              .ancestors_unrooted(cx.no_gc())
              .find_map(UnrootedDom::downcast::<HTMLFieldSetElement>)
+diff --git a/dom/globalscope/globalscope.rs b/dom/globalscope/globalscope.rs
+index c0678eb..f9f4c9b 100644
+--- a/dom/globalscope/globalscope.rs
++++ b/dom/globalscope/globalscope.rs
+@@ -131,6 +131,7 @@ use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
+ use crate::dom::serviceworker::ServiceWorker;
+ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
++use crate::dom::sharedworker::SharedWorker;
+ use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
+ use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
+ use crate::dom::stream::writablestream::CrossRealmTransformWritable;
+@@ -740,6 +741,10 @@ impl GlobalScope {
+             .borrow_mut()
+             .drain(0..)
+             .for_each(drop);
++
++        if self.is::<Window>() {
++            SharedWorker::remove_owner(self.pipeline_id());
++        }
+     }
+ 
+     /// Update our state to un-managed,
+diff --git a/dom/html/document_metadata/htmllinkelement.rs b/dom/html/document_metadata/htmllinkelement.rs
+index 749ead2..578e2c5 100644
+--- a/dom/html/document_metadata/htmllinkelement.rs
++++ b/dom/html/document_metadata/htmllinkelement.rs
+@@ -36,6 +36,7 @@ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::{DOMString, USVString};
++use crate::dom::css::stylesheetlist::StyleSheetListOwner;
+ use crate::dom::css::cssstylesheet::CSSStyleSheet;
+ use crate::dom::css::stylesheet::StyleSheet as DOMStyleSheet;
+ use crate::dom::document::Document;
+@@ -49,7 +50,7 @@ use crate::dom::element::{
+     reflect_cross_origin_attribute, reflect_referrer_policy_attribute, set_cross_origin_attribute,
+ };
+ use crate::dom::html::document_metadata::processingoptions::{
+-    LinkFetchContext, LinkFetchContextType, LinkProcessingOptions,
++    LinkFetchContext, LinkFetchContextType, LinkProcessingOptions, preconnect,
+ };
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::links::relations::LinkRelations;
+@@ -171,7 +172,11 @@ impl HTMLLinkElement {
+                 &stylesheet,
+             );
+             self.clean_stylesheet_ownership();
+-            owner.invalidate_stylesheets(no_gc);
++            // zro: layout knows of the removal already.
++            match &owner {
++                StyleSheetListOwner::Document(document) => document.stylesheets_changed(no_gc),
++                StyleSheetListOwner::ShadowRoot(_) => owner.invalidate_stylesheets(no_gc),
++            }
+         }
+     }
+ 
+@@ -332,6 +337,14 @@ impl VirtualMethods for HTMLLinkElement {
+                     self.fetch_and_process_prefetch_link(&attr.value());
+                 }
+ 
++                if self
++                    .relations
++                    .get()
++                    .intersects(LinkRelations::PRECONNECT | LinkRelations::DNS_PREFETCH)
++                {
++                    preconnect(&self.owner_document().base_url(), &attr.value());
++                }
++
+                 // https://html.spec.whatwg.org/multipage/#link-type-preload
+                 // When the href attribute of the link element of an external resource link
+                 // that is already browsing-context connected is changed.
+@@ -491,6 +504,10 @@ impl VirtualMethods for HTMLLinkElement {
+                     self.fetch_and_process_prefetch_link(&href);
+                 }
+ 
++                if relations.intersects(LinkRelations::PRECONNECT | LinkRelations::DNS_PREFETCH) {
++                    preconnect(&self.owner_document().base_url(), &href);
++                }
++
+                 // https://html.spec.whatwg.org/multipage/#link-type-modulepreload
+                 if relations.contains(LinkRelations::MODULE_PRELOAD) {
+                     let link = DomRoot::from_ref(self);
+diff --git a/dom/html/document_metadata/processingoptions.rs b/dom/html/document_metadata/processingoptions.rs
+index 8cd06af..7ea0a01 100644
+--- a/dom/html/document_metadata/processingoptions.rs
++++ b/dom/html/document_metadata/processingoptions.rs
+@@ -334,6 +334,10 @@ impl LinkProcessingOptions {
+     }
+ }
+ 
++pub(crate) fn is_preconnect_keyword(keyword: &str) -> bool {
++    keyword.eq_ignore_ascii_case("preconnect") || keyword.eq_ignore_ascii_case("dns-prefetch")
++}
++
+ pub(crate) fn determine_cors_settings_for_token(token: &str) -> Option<CorsSettings> {
+     match_ignore_ascii_case! { token,
+         "anonymous" => Some(CorsSettings::Anonymous),
+@@ -372,6 +376,32 @@ pub(crate) fn extract_links_from_headers(headers: &Option<Serde<HeaderMap>>) ->
+     links
+ }
+ 
++/// zro: opens a connection to the server of a URL, without a request.
++pub type PreconnectHandler = fn(&ServoUrl);
++
++static PRECONNECT_HANDLER: std::sync::OnceLock<PreconnectHandler> = std::sync::OnceLock::new();
++
++/// zro: installs what `<link rel=preconnect>` does. The network code runs in
++/// this process, but this crate does not depend on it, so the embedder, which
++/// has both, connects them.
++pub fn set_preconnect_handler(handler: PreconnectHandler) {
++    let _ = PRECONNECT_HANDLER.set(handler);
++}
++
++/// <https://html.spec.whatwg.org/multipage/#link-type-preconnect>
++///
++/// Also for `dns-prefetch`: the connection includes the name lookup, and pages
++/// that ask for one mostly ask for the other as a fallback.
++pub(crate) fn preconnect(base: &ServoUrl, href: &str) {
++    if let Some(handler) = PRECONNECT_HANDLER.get() &&
++        !href.is_empty() &&
++        let Ok(url) = ServoUrl::parse_with_base(Some(base), href) &&
++        matches!(url.scheme(), "http" | "https")
++    {
++        handler(&url);
++    }
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#process-link-headers>
+ pub(crate) fn process_link_headers(
+     link_headers: &[LinkHeader],
+@@ -411,6 +441,10 @@ pub(crate) fn process_link_headers(
+         {
+             continue;
+         }
++        // zro: these need none of the options below.
++        if rel.split_ascii_whitespace().any(is_preconnect_keyword) {
++            preconnect(&document.base_url(), &link_object.url);
++        }
+         // Step 2.6. Let options be a new link processing options with
+         let mut options = LinkProcessingOptions {
+             href: link_object.url.clone(),
 diff --git a/dom/html/embedded_content/htmliframeelement.rs b/dom/html/embedded_content/htmliframeelement.rs
 index 1c305cb..5228691 100644
 --- a/dom/html/embedded_content/htmliframeelement.rs
@@ -2950,6 +4136,272 @@ index bc2b306..8ff8757 100644
  
          if let Some(form) = self.form_owner() {
              form.invalidate_default_button(cx.no_gc());
+diff --git a/dom/html/form_controls/htmlinputelement.rs b/dom/html/form_controls/htmlinputelement.rs
+index fb89f11..2eb5b3d 100644
+--- a/dom/html/form_controls/htmlinputelement.rs
++++ b/dom/html/form_controls/htmlinputelement.rs
+@@ -2584,6 +2584,7 @@ impl VirtualMethods for HTMLInputElement {
+             local_name!("size") => {
+                 let size = mutation.new_value(attr).map(|value| value.as_uint());
+                 self.size.set(size.unwrap_or(DEFAULT_INPUT_SIZE));
++                self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+             },
+             local_name!("type") => {
+                 let element = self.upcast::<Element>();
+diff --git a/dom/html/form_controls/htmlmeterelement.rs b/dom/html/form_controls/htmlmeterelement.rs
+index da667c4..c0db474 100644
+--- a/dom/html/form_controls/htmlmeterelement.rs
++++ b/dom/html/form_controls/htmlmeterelement.rs
+@@ -148,7 +148,15 @@ impl HTMLMeterElement {
+         // Update the visual width of the meter
+         let shadow_tree = self.shadow_tree(cx);
+         let position = (value - min) / (max - min) * 100.0;
+-        let style = format!("width: {position}%");
++        // zro: rules of a style sheet for `meter div` do not reach into this tree.
++        let color = match element_state {
++            ElementState::OPTIMUM => "#107c10",
++            ElementState::SUB_OPTIMUM => "#ffb900",
++            _ => "#d83b01",
++        };
++        let style = format!(
++            "width: {position}%; height: 100%; background: {color}; border-radius: inherit"
++        );
+         shadow_tree
+             .meter_value
+             .set_string_attribute(cx, &local_name!("style"), style.into());
+diff --git a/dom/html/form_controls/htmloptionelement.rs b/dom/html/form_controls/htmloptionelement.rs
+index 57f6536..1ca538e 100644
+--- a/dom/html/form_controls/htmloptionelement.rs
++++ b/dom/html/form_controls/htmloptionelement.rs
+@@ -592,6 +592,7 @@ impl VirtualMethods for HTMLOptionElement {
+                 // when it changes
+                 if let Some(select_element) = self.cached_nearest_ancestor_select() {
+                     select_element.update_shadow_tree(cx);
++                    select_element.option_label_changed(cx, self);
+                 }
+             },
+             _ => {},
+@@ -613,6 +614,9 @@ impl VirtualMethods for HTMLOptionElement {
+ 
+         self.update_nearest_ancestor_selection(cx);
+         self.update_select_validity(cx);
++        if let Some(select) = self.cached_nearest_ancestor_select() {
++            select.option_label_changed(cx, self);
++        }
+     }
+ 
+     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
+@@ -620,7 +624,11 @@ impl VirtualMethods for HTMLOptionElement {
+ 
+         // Step 1. Let selects be the result of update an option's nearest ancestor select given
+         // removedNode.
++        let old_select = self.cached_nearest_ancestor_select();
+         let selects = self.update_nearest_ancestor_selection(cx);
++        if let Some(old_select) = old_select {
++            old_select.option_removed(cx, self);
++        }
+ 
+         // Step 2. For each select of selects: queue a microtask to update a select's descendant
+         // selectedcontent elements given select.
+@@ -639,6 +647,10 @@ impl VirtualMethods for HTMLOptionElement {
+             super_type.children_changed(cx, mutation);
+         }
+ 
++        if let Some(select) = self.cached_nearest_ancestor_select() {
++            select.option_label_changed(cx, self);
++        }
++
+         // Changing the descendants of a selected option can change it's displayed label
+         // if it does not have a label attribute
+         if !self
+diff --git a/dom/html/form_controls/htmlselectelement.rs b/dom/html/form_controls/htmlselectelement.rs
+index c19f21f..b4e62e1 100644
+--- a/dom/html/form_controls/htmlselectelement.rs
++++ b/dom/html/form_controls/htmlselectelement.rs
+@@ -68,22 +68,27 @@ const SELECT_BOX_STYLE: &str = "
+     display: flex;
+     align-items: center;
+     height: 100%;
+-    gap: 4px;
++    appearance: inherit;
+ ";
+ 
+-const TEXT_CONTAINER_STYLE: &str = "flex: 1;";
++const TEXT_CONTAINER_STYLE: &str = "flex: 1; min-width: 0; overflow: hidden;";
++
++/// zro: keeps the control as wide as its longest option.
++const WIDEST_OPTION_STYLE: &str = "height: 0; overflow: hidden; visibility: hidden;";
++
++/// zro: space before the text, only with the native look.
++const TEXT_MARGIN_STYLE: &str = "appearance: inherit; flex: none; width: 4px;";
+ 
+ const CHEVRON_CONTAINER_STYLE: &str = "
+-    background-image: url('data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"180\" height=\"180\" viewBox=\"0 0 180 180\"> <path d=\"M10 50h160L90 130z\" style=\"fill:currentcolor\"/> </svg>');
+-    background-size: 100%;
++    background-image: url('data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><path d=\"M1 3l4 4 4-4\" fill=\"none\" stroke=\"rgb(60,60,60)\" stroke-width=\"1.6\"/></svg>');
++    background-size: 10px;
++    appearance: inherit;
++    flex: none;
+     background-repeat: no-repeat;
+     background-position: center;
+ 
+-    vertical-align: middle;
+-    line-height: 1;
+-    display: inline-block;
+-    width: 0.75em;
+-    height: 0.75em;
++    width: 16px;
++    height: 10px;
+ ";
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+@@ -140,6 +145,7 @@ pub(crate) struct HTMLSelectElement {
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ struct ShadowTree {
+     selected_option: Dom<Text>,
++    widest_option: Dom<Text>,
+ }
+ 
+ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
+@@ -153,6 +159,13 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
+             .AppendChild(cx, select_box.upcast::<Node>())
+             .unwrap();
+ 
++        let text_margin = self.create_element_in_ua_shadowroot(cx, local_name!("span"));
++        text_margin.set_string_attribute(cx, &local_name!("style"), TEXT_MARGIN_STYLE.into());
++        select_box
++            .upcast::<Node>()
++            .AppendChild(cx, text_margin.upcast::<Node>())
++            .unwrap();
++
+         let text_container = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
+         text_container.set_string_attribute(cx, &local_name!("style"), TEXT_CONTAINER_STYLE.into());
+         select_box
+@@ -166,7 +179,23 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
+             .AppendChild(cx, text.upcast::<Node>())
+             .unwrap();
+ 
+-        let chevron_container = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
++        let widest_option_container = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
++        widest_option_container.set_string_attribute(
++            cx,
++            &local_name!("style"),
++            WIDEST_OPTION_STYLE.into(),
++        );
++        text_container
++            .upcast::<Node>()
++            .AppendChild(cx, widest_option_container.upcast::<Node>())
++            .unwrap();
++        let widest_option = Text::new(cx, DOMString::new(), &document);
++        widest_option_container
++            .upcast::<Node>()
++            .AppendChild(cx, widest_option.upcast::<Node>())
++            .unwrap();
++
++        let chevron_container = self.create_element_in_ua_shadowroot(cx, local_name!("span"));
+         chevron_container.set_string_attribute(
+             cx,
+             &local_name!("style"),
+@@ -182,6 +211,7 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
+             .safe_borrow_mut(cx.no_gc())
+             .insert(ShadowTree {
+                 selected_option: text.as_traced(),
++                widest_option: widest_option.as_traced(),
+             });
+     }
+ 
+@@ -462,10 +492,59 @@ impl HTMLSelectElement {
+             format!("{selected_options_count} selected")
+         };
+ 
+-        shadow_tree
+-            .selected_option
+-            .upcast::<CharacterData>()
+-            .SetData(cx, displayed_text.trim().into());
++        let text = shadow_tree.selected_option.upcast::<CharacterData>();
++        let displayed_text = displayed_text.trim();
++        let is_new = &*text.data() != displayed_text;
++        if is_new {
++            text.SetData(cx, displayed_text.into());
++        }
++    }
++
++    /// zro: the control is as wide as its longest option. Measuring all of them
++    /// would need them all in the shadow tree, but the one with the most
++    /// characters is a good guess. Called when `option` is added or its label
++    /// changes, which happens once for each, so this only looks at that one.
++    pub(crate) fn option_label_changed(&self, cx: &mut JSContext, option: &HTMLOptionElement) {
++        let label = option.displayed_label();
++        let label = itertools::join(label.str().split_whitespace(), " ");
++        self.widen_for_option_label(cx, &label);
++    }
++
++    fn widen_for_option_label(&self, cx: &mut JSContext, label: &str) {
++        if label.is_empty() {
++            return;
++        }
++        let shadow_tree = self.shadow_tree(cx);
++        let text = shadow_tree.widest_option.upcast::<CharacterData>();
++        let is_longer = label.chars().count() > text.data().chars().count();
++        if is_longer {
++            text.SetData(cx, label.into());
++        }
++    }
++
++    /// zro: called when `option` is removed. If it was the longest, look for
++    /// the one that is now.
++    pub(crate) fn option_removed(&self, cx: &mut JSContext, option: &HTMLOptionElement) {
++        let label = option.displayed_label();
++        let label = itertools::join(label.str().split_whitespace(), " ");
++        let shadow_tree = self.shadow_tree(cx);
++        let text = shadow_tree.widest_option.upcast::<CharacterData>();
++        let was_longest = !label.is_empty() && *text.data() == label;
++        if !was_longest {
++            return;
++        }
++        let mut longest = String::new();
++        let mut length = 0;
++        for option in self.list_of_options(cx.no_gc()) {
++            let label = option.displayed_label();
++            let label = itertools::join(label.str().split_whitespace(), " ");
++            let label_length = label.chars().count();
++            if label_length > length {
++                length = label_length;
++                longest = label;
++            }
++        }
++        text.SetData(cx, longest.into());
+     }
+ 
+     pub(crate) fn selected_option<'b>(
+diff --git a/dom/html/form_controls/htmltextareaelement.rs b/dom/html/form_controls/htmltextareaelement.rs
+index 7e35ed7..776ae92 100644
+--- a/dom/html/form_controls/htmltextareaelement.rs
++++ b/dom/html/form_controls/htmltextareaelement.rs
+@@ -733,8 +733,8 @@ impl VirtualMethods for HTMLTextAreaElement {
+                 // > - textarea elements that do not have a required attribute
+                 element.set_state(cx.no_gc(), ElementState::OPTIONAL_, !required);
+             },
+-            local_name!("rows") => {
+-                // So we can recalculate the effective height based on rows.
++            local_name!("rows") | local_name!("cols") => {
++                // So we can recalculate the effective size based on rows and columns.
+                 self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+             },
+             _ => {},
+diff --git a/dom/html/form_controls/input_type/text_input_widget.rs b/dom/html/form_controls/input_type/text_input_widget.rs
+index 01fed61..18d8614 100644
+--- a/dom/html/form_controls/input_type/text_input_widget.rs
++++ b/dom/html/form_controls/input_type/text_input_widget.rs
+@@ -26,7 +26,7 @@ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::shadowroot::shadowroot::ShadowRoot;
+ use crate::dom::shadowroot::ua_shadowroot::{SpecificShadowTree, UAShadowRoot};
+ 
+-const PASSWORD_REPLACEMENT_CHAR: char = '●';
++const PASSWORD_REPLACEMENT_CHAR: char = '•';
+ 
+ #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 diff --git a/dom/html/htmlallcollection.rs b/dom/html/htmlallcollection.rs
 new file mode 100644
 index 0000000..3aad02d
@@ -3134,10 +4586,10 @@ index 1dd75b4..14fd39c 100644
  pub(crate) mod htmlelement;
  pub(crate) mod htmlslotelement;
 diff --git a/dom/html/scripting/htmlscriptelement.rs b/dom/html/scripting/htmlscriptelement.rs
-index fc061f8..899fa1b 100644
+index fc061f8..a3ba2c7 100644
 --- a/dom/html/scripting/htmlscriptelement.rs
 +++ b/dom/html/scripting/htmlscriptelement.rs
-@@ -3,26 +3,30 @@
+@@ -3,26 +3,29 @@
   * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
  
  use std::borrow::Cow;
@@ -3156,7 +4608,6 @@ index fc061f8..899fa1b 100644
  use html5ever::{LocalName, Prefix, local_name};
  use js::context::JSContext;
 -use js::offthread::compile_to_stencil_offthread;
-+use js::offthread::{CompilationResult, compile_to_stencil_offthread};
  use js::rust::HandleObject;
  use net_traits::blob_url_store::UrlWithBlobClaim;
  use net_traits::request::{
@@ -3172,7 +4623,25 @@ index fc061f8..899fa1b 100644
  use script_bindings::cell::DomRefCell;
  use script_bindings::domstring::{DOMString, TracedDOMString};
  use script_bindings::trace::RootedTraceableBox;
-@@ -423,24 +427,33 @@ impl FetchResponseListener for ClassicContext {
+@@ -67,6 +70,9 @@ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
+ use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
+ use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+ use crate::runtime::script_runtime::IntroductionType;
++use crate::scripting::bytecode_cache::{
++    CompiledScript, ScriptCache, ScriptKind, compile_offthread,
++};
+ use crate::scripting::fetching_options::ScriptFetchOptions;
+ use crate::scripting::import_map::{ImportMap, parse_an_import_map_string, register_import_map};
+ use crate::scripting::script_execution::{
+@@ -393,6 +399,7 @@ impl FetchResponseListener for ClassicContext {
+         };
+ 
+         let metadata = self.metadata.take().unwrap();
++        let cache = ScriptCache::for_response(global, &metadata);
+         let final_url = metadata.final_url;
+ 
+         // Step 5.3. Let potentialMIMETypeForEncoding be the result of extracting a MIME type given response's header list.
+@@ -423,29 +430,39 @@ impl FetchResponseListener for ClassicContext {
          let fetch_options = self.fetch_options.clone();
  
          if pref!(dom_script_asynch) {
@@ -3213,11 +4682,17 @@ index fc061f8..899fa1b 100644
 +            });
  
 -            let _offthread_token = compile_to_stencil_offthread(options.ptr, src, move |result| {
-+            let instantiate = move |result: CompilationResult| {
++            let instantiate = move |result: CompiledScript| {
                  task_source.queue(task!(instantiate_stencil: move |cx| {
                      let script_element = trusted.root();
  
-@@ -454,11 +467,22 @@ impl FetchResponseListener for ClassicContext {
+                     let script = ClassicScript::from_stencil(
+                         cx,
++                        &script_element.global(),
+                         result,
+                         final_url,
+                         script_options,
+@@ -454,11 +471,18 @@ impl FetchResponseListener for ClassicContext {
  
                      let load = Script::Classic(script);
                      *script_element.result.borrow_mut() = Some(Ok(load.into()));
@@ -3232,18 +4707,14 @@ index fc061f8..899fa1b 100644
 +                (Some(compilation), _) => compilation.when_done(Box::new(instantiate)),
 +                (None, Some(options)) => {
 +                    let src = Arc::new(source_text.to_string());
-+                    let _offthread_token =
-+                        compile_to_stencil_offthread(options.ptr, src, move |result| {
-+                            instantiate(result);
-+                            None
-+                        });
++                    compile_offthread(ScriptKind::Classic, options.ptr, src, cache, instantiate);
 +                },
 +                (None, None) => unreachable!(),
 +            }
  
              return;
          }
-@@ -1484,3 +1508,211 @@ enum ExternalScriptKind {
+@@ -1484,3 +1508,215 @@ enum ExternalScriptKind {
      AsapInOrder,
      Asap,
  }
@@ -3283,13 +4754,13 @@ index fc061f8..899fa1b 100644
 +enum SpeculativeCompilationState {
 +    #[default]
 +    Compiling,
-+    Waited(Box<dyn FnOnce(CompilationResult) + Send>),
-+    Done(CompilationResult),
++    Waited(Box<dyn FnOnce(CompiledScript) + Send>),
++    Done(CompiledScript),
 +}
 +
 +impl SpeculativeCompilation {
 +    /// Called on the compile thread.
-+    fn finish(&self, result: CompilationResult) {
++    fn finish(&self, result: CompiledScript) {
 +        let mut state = self.0.lock().unwrap();
 +        match std::mem::take(&mut *state) {
 +            SpeculativeCompilationState::Waited(then) => {
@@ -3302,7 +4773,7 @@ index fc061f8..899fa1b 100644
 +
 +    /// Runs `then` with the result, now if it is there, or on the compile
 +    /// thread when it is.
-+    fn when_done(&self, then: Box<dyn FnOnce(CompilationResult) + Send>) {
++    fn when_done(&self, then: Box<dyn FnOnce(CompiledScript) + Send>) {
 +        let mut state = self.0.lock().unwrap();
 +        match std::mem::take(&mut *state) {
 +            SpeculativeCompilationState::Done(result) => {
@@ -3420,6 +4891,7 @@ index fc061f8..899fa1b 100644
 +            self.0.borrow_mut().remove(&url);
 +            return;
 +        }
++        let cache = ScriptCache::for_response(&document.owner_global(), &metadata);
 +        // As the parser will decode it, unless the element names another
 +        // charset; then the sources differ and this compilation is not used.
 +        let encoding = metadata
@@ -3449,10 +4921,13 @@ index fc061f8..899fa1b 100644
 +                compilation: compilation.clone(),
 +            },
 +        );
-+        let _offthread_token = compile_to_stencil_offthread(options.ptr, source, move |result| {
-+            compilation.finish(result);
-+            None
-+        });
++        compile_offthread(
++            ScriptKind::Classic,
++            options.ptr,
++            source,
++            cache,
++            move |result| compilation.finish(result),
++        );
 +    }
 +}
 diff --git a/dom/intersectionobserver/intersectionobserver.rs b/dom/intersectionobserver/intersectionobserver.rs
@@ -3565,10 +5040,37 @@ index ad7f63e..b211003 100644
      // definition given element's custom element registry, element's namespace,
      // element's local name, and element's is value.
 diff --git a/dom/node/node.rs b/dom/node/node.rs
-index bf1ecf2..8aa2b0b 100644
+index bf1ecf2..3503269 100644
 --- a/dom/node/node.rs
 +++ b/dom/node/node.rs
-@@ -3197,7 +3197,10 @@ impl Node {
+@@ -1526,6 +1526,8 @@ impl Node {
+         // Step 12. Let oldNextSibling be node’s next sibling.
+         let old_next_sibling = node.next_sibling.get();
+ 
++        document.note_child_change_for_relative_selectors(cx.no_gc(), &old_parent, node, false);
++
+         let prev_sibling = node.GetPreviousSibling();
+         match prev_sibling {
+             None => {
+@@ -1607,6 +1609,9 @@ impl Node {
+         // Step 20. If child is null, then append node to newParent’s children.
+         // Step 21. Otherwise, insert node into newParent’s children before child’s index.
+         new_parent.add_child(cx, MoveOrInsert::Move, node, child);
++        new_parent
++            .owner_document()
++            .note_child_change_for_relative_selectors(cx.no_gc(), new_parent, node, true);
+ 
+         // Step 22. If newParent is a shadow host whose shadow root’s slot assignment is "named" and
+         // node is a slottable, then assign a slot for node.
+@@ -3012,6 +3017,7 @@ impl Node {
+             // Step 7.2. If child is null, then append node to parent’s children.
+             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
+             parent.add_child(cx, MoveOrInsert::Insert, kid, child);
++            parent_document.note_child_change_for_relative_selectors(cx.no_gc(), parent, kid, true);
+ 
+             // Step 7.4 If parent is a shadow host whose shadow root’s slot assignment is "named"
+             // and node is a slottable, then assign a slot for node.
+@@ -3197,7 +3203,10 @@ impl Node {
          rooted_vec!(let mut added_nodes);
          let added_nodes = if let Some(node) = node.as_ref() {
              if let NodeTypeId::DocumentFragment(_) = node.type_id() {
@@ -3580,7 +5082,16 @@ index bf1ecf2..8aa2b0b 100644
                  added_nodes.as_ref_slice()
              } else {
                  from_ref(node)
-@@ -3326,9 +3329,12 @@ impl Node {
+@@ -3307,6 +3316,8 @@ impl Node {
+         // Step 6.
+         let old_next_sibling = node.GetNextSibling();
+ 
++        document.note_child_change_for_relative_selectors(cx.no_gc(), parent, node, false);
++
+         // Step 7. Remove node from its parent's children.
+         // Step 11-14. Run removing steps and enqueue disconnected custom element reactions for the subtree.
+         parent.remove_child(cx, node);
+@@ -3326,9 +3337,12 @@ impl Node {
          }
  
          // Step 10. If node has an inclusive descendant that is a slot:
@@ -3596,7 +5107,7 @@ index bf1ecf2..8aa2b0b 100644
          if has_slot_descendant {
              // Step 10.1 Run assign slottables for a tree with parent’s root.
              parent
-@@ -3371,6 +3377,68 @@ impl Node {
+@@ -3371,6 +3385,68 @@ impl Node {
          maybe_doc: Option<&Document>,
          clone_children: CloneChildrenFlag,
          registry: Option<DomRoot<CustomElementRegistry>>,
@@ -3665,7 +5176,7 @@ index bf1ecf2..8aa2b0b 100644
      ) -> DomRoot<Node> {
          // Step 1. If document is not given, let document be node’s node document.
          let document = match maybe_doc {
-@@ -3521,15 +3589,11 @@ impl Node {
+@@ -3521,15 +3597,11 @@ impl Node {
          // node, document, and the clone children flag if set, as parameters.
          vtable_for(node).cloning_steps(cx, &copy, maybe_doc, clone_children);
  
@@ -3685,7 +5196,7 @@ index bf1ecf2..8aa2b0b 100644
          // Step 7. If node is a shadow host whose shadow root’s clonable is true:
          // NOTE: Only elements can be shadow hosts
          if matches!(node.type_id(), NodeTypeId::Element(_)) {
-@@ -3564,7 +3628,7 @@ impl Node {
+@@ -3564,7 +3636,7 @@ impl Node {
                      let child_copy = Node::clone(
                          cx,
                          &child,
@@ -3694,7 +5205,7 @@ index bf1ecf2..8aa2b0b 100644
                          CloneChildrenFlag::CloneChildren,
                          None,
                      );
-@@ -3575,9 +3639,6 @@ impl Node {
+@@ -3575,9 +3647,6 @@ impl Node {
                  }
              }
          }
@@ -3704,6 +5215,165 @@ index bf1ecf2..8aa2b0b 100644
      }
  
      /// <https://html.spec.whatwg.org/multipage/#child-text-content>
+diff --git a/dom/performance/performancetiming.rs b/dom/performance/performancetiming.rs
+index 9aad9b4..ec5f903 100644
+--- a/dom/performance/performancetiming.rs
++++ b/dom/performance/performancetiming.rs
+@@ -2,11 +2,11 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::Cell;
+ use std::rc::Rc;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use net_traits::ResourceFetchTiming;
+ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::inheritance::Castable;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+@@ -22,45 +22,12 @@ use crate::dom::window::Window;
+ #[dom_struct]
+ pub(crate) struct PerformanceTiming {
+     reflector_: Reflector,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-redirectstart>
+-    redirect_start: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-redirectend>
+-    redirect_end: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-fetchstart>
+-    fetch_start: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-domainlookupstart>
+-    domain_lookup_start: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-domainlookupend>
+-    domain_lookup_end: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-connectstart>
+-    connect_start: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-connectend>
+-    connect_end: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-secureconnectstart>
+-    secure_connection_start: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-requeststart>
+-    request_start: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-responsestart>
+-    response_start: Cell<u64>,
+-    /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-responseend>
+-    response_end: Cell<u64>,
+ }
+ 
+ impl PerformanceTiming {
+     pub(crate) fn new_inherited() -> PerformanceTiming {
+         PerformanceTiming {
+             reflector_: Reflector::new(),
+-            redirect_start: Default::default(),
+-            redirect_end: Default::default(),
+-            fetch_start: Default::default(),
+-            domain_lookup_start: Default::default(),
+-            domain_lookup_end: Default::default(),
+-            connect_start: Default::default(),
+-            connect_end: Default::default(),
+-            secure_connection_start: Default::default(),
+-            request_start: Default::default(),
+-            response_start: Default::default(),
+-            response_end: Default::default(),
+         }
+     }
+ 
+@@ -81,6 +48,26 @@ impl PerformanceTiming {
+             .downcast::<Window>()
+             .map(|window| window.Document().navigation_timing())
+     }
++
++    /// zro: a time from the fetch of the document, 0 when it did not happen
++    /// or is not known. Upstream keeps these in cells that are never set, so
++    /// scripts that compute, say, `responseStart - navigationStart` got a
++    /// large negative number.
++    fn fetch_timing(
++        &self,
++        get: impl FnOnce(&ResourceFetchTiming) -> Option<CrossProcessInstant>,
++    ) -> u64 {
++        self.global()
++            .downcast::<Window>()
++            .and_then(|window| {
++                window
++                    .Document()
++                    .resource_fetch_timing()
++                    .as_ref()
++                    .and_then(get)
++            })
++            .map_or(0, |instant| Self::instant_to_millis(Some(instant)))
++    }
+ }
+ 
+ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
+@@ -110,57 +97,57 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-redirectstart>
+     fn RedirectStart(&self) -> u64 {
+-        self.redirect_start.get()
++        self.fetch_timing(|timing| timing.redirect_start)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-redirectend>
+     fn RedirectEnd(&self) -> u64 {
+-        self.redirect_end.get()
++        self.fetch_timing(|timing| timing.redirect_end)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-fetchstart>
+     fn FetchStart(&self) -> u64 {
+-        self.fetch_start.get()
++        self.fetch_timing(|timing| timing.fetch_start)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-domainlookupstart>
+     fn DomainLookupStart(&self) -> u64 {
+-        self.domain_lookup_start.get()
++        self.fetch_timing(|timing| timing.domain_lookup_start)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-domainlookupend>
+     fn DomainLookupEnd(&self) -> u64 {
+-        self.domain_lookup_end.get()
++        self.fetch_timing(|timing| timing.connect_start.or(timing.domain_lookup_start))
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-connectstart>
+     fn ConnectStart(&self) -> u64 {
+-        self.connect_start.get()
++        self.fetch_timing(|timing| timing.connect_start)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-connectend>
+     fn ConnectEnd(&self) -> u64 {
+-        self.connect_end.get()
++        self.fetch_timing(|timing| timing.connect_end)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing#dom-performancetiming-secureconnectionstart>
+     fn SecureConnectionStart(&self) -> u64 {
+-        self.secure_connection_start.get()
++        self.fetch_timing(|timing| timing.secure_connection_start)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-requeststart>
+     fn RequestStart(&self) -> u64 {
+-        self.request_start.get()
++        self.fetch_timing(|timing| timing.request_start)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-responsestart>
+     fn ResponseStart(&self) -> u64 {
+-        self.response_start.get()
++        self.fetch_timing(|timing| timing.response_start)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-responseend>
+     fn ResponseEnd(&self) -> u64 {
+-        self.response_end.get()
++        self.fetch_timing(|timing| timing.response_end)
+     }
+ 
+     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-domloading>
 diff --git a/dom/servoparser/html.rs b/dom/servoparser/html.rs
 index 89690b9..bf21190 100644
 --- a/dom/servoparser/html.rs
@@ -4016,10 +5686,10 @@ index a78f946..fade89d 100644
      }
  
 diff --git a/dom/servoparser/prefetch.rs b/dom/servoparser/prefetch.rs
-index de050c3..09c7144 100644
+index de050c3..4ff956c 100644
 --- a/dom/servoparser/prefetch.rs
 +++ b/dom/servoparser/prefetch.rs
-@@ -20,12 +20,15 @@ use net_traits::request::{
+@@ -20,13 +20,18 @@ use net_traits::request::{
  use net_traits::{CoreResourceMsg, FetchChannels, ReferrerPolicy, ResourceThreads};
  use servo_base::generic_channel::GenericSend;
  use servo_base::id::{PipelineId, WebViewId};
@@ -4031,12 +5701,16 @@ index de050c3..09c7144 100644
  use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
  use crate::dom::document::Document;
 -use crate::dom::html::htmlscriptelement::script_fetch_request;
+-use crate::dom::processingoptions::determine_cors_settings_for_token;
 +use crate::dom::bindings::root::Dom;
 +use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, script_fetch_request};
- use crate::dom::processingoptions::determine_cors_settings_for_token;
++use crate::dom::processingoptions::{
++    determine_cors_settings_for_token, is_preconnect_keyword, preconnect,
++};
  use crate::fetch::fetch::create_a_potential_cors_request;
  use crate::scripting::fetching_options::ScriptFetchOptions;
-@@ -63,7 +66,14 @@ unsafe impl CustomTraceable for PrefetchSink {
+ 
+@@ -63,7 +68,14 @@ unsafe impl CustomTraceable for PrefetchSink {
  impl Tokenizer {
      pub(crate) fn new(document: &Document) -> Self {
          let global = document.global();
@@ -4051,7 +5725,7 @@ index de050c3..09c7144 100644
              pipeline_id: global.pipeline_id(),
              webview_id: document.webview_id(),
              base_url: RefCell::new(None),
-@@ -89,6 +99,8 @@ impl Tokenizer {
+@@ -89,6 +101,8 @@ impl Tokenizer {
  
  #[derive(JSTraceable)]
  struct PrefetchSink {
@@ -4060,7 +5734,7 @@ index de050c3..09c7144 100644
      #[no_trace]
      pipeline_id: PipelineId,
      #[no_trace]
-@@ -134,7 +146,7 @@ impl TokenSink for PrefetchSink {
+@@ -134,7 +148,7 @@ impl TokenSink for PrefetchSink {
                          .unwrap_or_default();
                      let request = script_fetch_request(
                          self.webview_id,
@@ -4069,7 +5743,7 @@ index de050c3..09c7144 100644
                          cors_setting,
                          ScriptFetchOptions {
                              referrer_policy: self.referrer_policy,
-@@ -149,13 +161,28 @@ impl TokenSink for PrefetchSink {
+@@ -149,13 +163,28 @@ impl TokenSink for PrefetchSink {
                      )
                      .client(self.request_client.clone())
                      .pipeline_id(Some(self.pipeline_id));
@@ -4101,7 +5775,28 @@ index de050c3..09c7144 100644
                  if let Some(url) = self.get_url(tag, local_name!("src")) {
                      debug!("Prefetch {} {}", tag.name, url);
                      let request = create_a_potential_cors_request(
-@@ -233,6 +260,28 @@ impl TokenSink for PrefetchSink {
+@@ -176,6 +205,20 @@ impl TokenSink for PrefetchSink {
+                 }
+                 TokenSinkResult::Continue
+             },
++            (TagKind::StartTag, &local_name!("link"))
++                if self.get_attr(tag, local_name!("rel")).is_some_and(|rel| {
++                    rel.value
++                        .split_ascii_whitespace()
++                        .any(is_preconnect_keyword)
++                }) =>
++            {
++                // zro: the main parser will ask for it again, to no effect.
++                if let Some(href) = self.get_attr(tag, local_name!("href")) {
++                    let base_url = self.base_url.borrow();
++                    preconnect(base_url.as_ref().unwrap_or(&self.document_url), &href.value);
++                }
++                TokenSinkResult::Continue
++            },
+             (TagKind::StartTag, &local_name!("link")) if self.prefetching.get() => {
+                 if let Some(rel) = self.get_attr(tag, local_name!("rel")) &&
+                     rel.value.eq_ignore_ascii_case("stylesheet") &&
+@@ -233,6 +276,28 @@ impl TokenSink for PrefetchSink {
  }
  
  impl PrefetchSink {
@@ -4411,10 +6106,22 @@ index e6fe4a9..b94ab00 100644
  
          self.window.send_to_embedder(EmbedderMsg::GetScreenMetrics(
 diff --git a/dom/window/window.rs b/dom/window/window.rs
-index 8627df2..7340f00 100644
+index 8627df2..d9669f3 100644
 --- a/dom/window/window.rs
 +++ b/dom/window/window.rs
-@@ -243,6 +243,24 @@ enum WindowState {
+@@ -30,7 +30,10 @@ use embedder_traits::{
+     SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails,
+ };
+ use euclid::{Point2D, Rect, Scale, Size2D, Vector2D};
+-use fonts::{CspViolationHandler, FontContext, NetworkTimingHandler, WebFontSetDifference};
++use fonts::{
++    CspViolationHandler, FontContext, FontContextWebFontMethods, NetworkTimingHandler,
++    WebFontSetDifference,
++};
+ use html5ever::LocalName;
+ use js::context::{JSContext, NoGC};
+ use js::conversions::ToJSValConvertible;
+@@ -243,6 +246,24 @@ enum WindowState {
  /// assuming that `<body>` take this long to parse.
  const INITIAL_REFLOW_DELAY: Duration = Duration::from_millis(200);
  
@@ -4439,7 +6146,7 @@ index 8627df2..7340f00 100644
  /// During loading and parsing, layouts are suppressed to avoid flashing incomplete page
  /// contents.
  ///
-@@ -2746,6 +2764,12 @@ impl Window {
+@@ -2746,6 +2767,12 @@ impl Window {
      }
  
      fn client_window(&self) -> DeviceIndependentIntRect {
@@ -4452,7 +6159,7 @@ index 8627df2..7340f00 100644
          let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
  
          self.send_to_embedder(EmbedderMsg::GetWindowRect(self.webview_id(), sender));
-@@ -2906,9 +2930,19 @@ impl Window {
+@@ -2906,9 +2933,19 @@ impl Window {
              new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
          };
  
@@ -4472,7 +6179,15 @@ index 8627df2..7340f00 100644
  
          self.handle_accessibility_actions(reflow_result.pending_accessibility_actions, cx);
  
-@@ -3041,6 +3075,21 @@ impl Window {
+@@ -2919,6 +2956,7 @@ impl Window {
+         }
+ 
+         self.handle_new_or_removed_web_fonts_post_reflow(cx, reflow_result.changed_web_fonts);
++        self.load_requested_fonts(cx);
+ 
+         self.handle_pending_images_post_reflow(
+             cx,
+@@ -3041,6 +3079,21 @@ impl Window {
  
          self.layout_blocker
              .set(LayoutBlocker::Parsing(Instant::now()));
@@ -4494,8 +6209,255 @@ index 8627df2..7340f00 100644
      }
  
      /// Inform the [`Window`] that layout is allowed either because `load` has happened
+@@ -3289,6 +3342,9 @@ impl Window {
+         self.layout
+             .borrow()
+             .scroll_offset(external_scroll_id)
++            // zro: offsets were converted to device pixels and back, which at
++            // some display scales gives 99.99998 for 100.
++            .map(|offset| offset.map(|value| (value * 1024.0).round() / 1024.0))
+             .unwrap_or_default()
+     }
+ 
+@@ -3939,8 +3995,11 @@ impl Window {
+             fonts.notify_font_face_rules_removed(&changed_web_fonts.removed_font_faces);
+         }
+ 
++        let has_new_faces_in_used_families =
++            self.font_context().take_has_new_faces_in_used_families();
+         if !changed_web_fonts.removed_font_faces.is_empty() ||
+-            changed_web_fonts.cascade_index_of_any_rule_changed
++            changed_web_fonts.cascade_index_of_any_rule_changed ||
++            has_new_faces_in_used_families
+         {
+             // TODO: This should only dirty nodes that are rendered using any of the removed
+             // web fonts!
+@@ -3948,8 +4007,6 @@ impl Window {
+         }
+ 
+         if !changed_web_fonts.added_font_faces.is_empty() {
+-            fonts.switch_to_loading(cx);
+-
+             for new_web_font in changed_web_fonts.added_font_faces {
+                 if let Some(font_face) = FontFace::new_for_web_font(cx, self.upcast(), new_web_font)
+                 {
+@@ -3959,6 +4016,20 @@ impl Window {
+         }
+     }
+ 
++    /// zro: start loading the web fonts that text needed since this was last called.
++    pub(crate) fn load_requested_fonts(&self, cx: &mut JSContext) {
++        let font_context = self.font_context();
++        if !font_context.has_requested_font_faces() {
++            return;
++        }
++        let document_context = self.as_global_scope().web_font_context(cx.no_gc());
++        font_context.load_requested_font_faces(&document_context);
++
++        let fonts = self.Document().Fonts(cx);
++        fonts.switch_to_loading(cx);
++        fonts.update_css_connected_faces(cx);
++    }
++
+     /// Resolve the LCP candidate OpaqueNode to a DOM Element and store it on the document.
+     #[expect(unsafe_code)]
+     fn process_lcp_candidate_post_reflow(&self, candidate: LCPCandidate, document: &Document) {
+diff --git a/dom/workers/sharedworker.rs b/dom/workers/sharedworker.rs
+index 22ba9c7..0fcdca3 100644
+--- a/dom/workers/sharedworker.rs
++++ b/dom/workers/sharedworker.rs
+@@ -6,20 +6,21 @@
+ 
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Condvar, LazyLock, Mutex};
++use std::thread::JoinHandle;
+ 
+ use crossbeam_channel::{Sender, unbounded};
+ #[cfg(feature = "devtools")]
+ use devtools_traits::{DevtoolsPageInfo, ScriptToDevtoolsControlMsg};
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+-use js::rust::HandleObject;
++use js::rust::{HandleObject, ThreadSafeJSContext};
+ use malloc_size_of_derive::MallocSizeOf;
+ use net_traits::pub_domains::reg_suffix;
+ use net_traits::request::{CredentialsMode, Referrer};
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ #[cfg(feature = "devtools")]
+ use servo_base::generic_channel;
+-use servo_base::id::WorkerId;
++use servo_base::id::{PipelineId, WorkerId};
+ use servo_constellation_traits::{MessagePortImpl, WorkerScriptLoadOrigin};
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ use uuid::Uuid;
+@@ -156,6 +157,44 @@ struct SharedWorkerRegistration {
+     closing: Arc<AtomicBool>,
+     sender: Sender<SharedWorkerScriptMsg>,
+     _control_sender: Sender<SharedWorkerControlMsg>,
++    /// zro: the documents that use the worker, which is terminated when the last
++    /// of them goes away. Otherwise its thread would never end, and keep the
++    /// browser from exiting.
++    owners: Arc<Mutex<Vec<PipelineId>>>,
++    thread: Arc<Mutex<Option<JoinHandle<()>>>>,
++    context: ThreadSafeJSContext,
++}
++
++impl SharedWorkerRegistration {
++    fn add_owner(&self, owner: PipelineId) {
++        let mut owners = self.owners.lock().expect("SharedWorker owners poisoned");
++        if !owners.contains(&owner) {
++            owners.push(owner);
++        }
++    }
++
++    /// Returns true if `owner` was the last owner.
++    fn remove_owner(&self, owner: PipelineId) -> bool {
++        let mut owners = self.owners.lock().expect("SharedWorker owners poisoned");
++        let old_len = owners.len();
++        owners.retain(|other| *other != owner);
++        owners.is_empty() && old_len > 0
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#terminate-a-worker>
++    fn terminate(&self) {
++        self.closing.store(true, Ordering::SeqCst);
++        let _ = self.sender.send(SharedWorkerScriptMsg::WakeUp);
++        self.context.request_interrupt_callback();
++        let thread = self
++            .thread
++            .lock()
++            .expect("SharedWorker thread handle poisoned")
++            .take();
++        if thread.is_some_and(|thread| thread.join().is_err()) {
++            error!("Failed to join on shared worker thread.");
++        }
++    }
+ }
+ 
+ // A user agent has an associated shared worker manager which is the result of starting a new parallel queue.
+@@ -319,12 +358,39 @@ fn send_connect_to_created_worker(
+ }
+ 
+ impl SharedWorker {
++    /// zro: called when a document goes away, to end the workers only it used.
++    pub(crate) fn remove_owner(owner: PipelineId) {
++        let unused: Vec<SharedWorkerRegistration> = {
++            let (workers, _ready) = &*SHARED_WORKERS;
++            let mut workers = workers.lock().expect("SharedWorker registry poisoned");
++            workers
++                .extract_if(.., |entry| {
++                    matches!(&entry.state, SharedWorkerRegistryState::Created(worker)
++                        if worker.remove_owner(owner))
++                })
++                .filter_map(|entry| match entry.state {
++                    SharedWorkerRegistryState::Created(worker) => Some(worker),
++                    _ => None,
++                })
++                .collect()
++        };
++        for worker in unused {
++            worker.terminate();
++        }
++    }
++
+     pub(crate) fn unregister_shared_worker(id: Uuid) {
+         let (workers, ready) = &*SHARED_WORKERS;
+         let mut workers = workers.lock().expect("SharedWorker registry poisoned");
+         let old_len = workers.len();
+-        workers.retain(|entry| {
+-            !matches!(&entry.state, SharedWorkerRegistryState::Created(worker) if worker.id == id)
++        workers.retain(|entry| match &entry.state {
++            SharedWorkerRegistryState::Created(worker) if worker.id == id => {
++                // zro: nothing can reach the worker any more, so let its thread end.
++                worker.closing.store(true, Ordering::SeqCst);
++                let _ = worker.sender.send(SharedWorkerScriptMsg::WakeUp);
++                false
++            },
++            _ => true,
+         });
+         if workers.len() != old_len {
+             ready.notify_all();
+@@ -545,7 +611,8 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
+                 if send_connect_to_created_worker(&registration, inside_port_impl) {
+                     SharedWorker::queue_simple_error(global, worker_addr);
+                 }
+-                // TODO Step 11.5.8. Append the relevant owner to add given outsideSettings to workerGlobalScope's owner set.
++                // Step 11.5.8. Append the relevant owner to add given outsideSettings to workerGlobalScope's owner set.
++                registration.add_owner(global.pipeline_id());
+                 return Ok(worker);
+             },
+             SharedWorkerClaimResult::Failed => {
+@@ -627,7 +694,7 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
+         let (registered_sender, registered_receiver) = unbounded();
+ 
+         // Step 11.6. Otherwise, in parallel, run a worker given worker, urlRecord, outsideSettings, outsidePort, and options.
+-        let _join_handle = match SharedWorkerGlobalScope::run_shared_worker_scope(
++        let join_handle = match SharedWorkerGlobalScope::run_shared_worker_scope(
+             init,
+             window.webview_id(),
+             Some(window.window_proxy().browsing_context_id()),
+@@ -668,7 +735,7 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
+         };
+ 
+         // Step 11.5.2. Let workerIsSecureContext be true if insideSettings is a secure context; otherwise, false.
+-        let Ok(worker_is_secure_context) = setup_receiver.recv() else {
++        let Ok((worker_is_secure_context, context)) = setup_receiver.recv() else {
+             remove_creating_shared_worker(&shared_worker_key);
+             SharedWorker::queue_simple_error(global, worker_addr);
+             return Ok(worker);
+@@ -683,6 +750,9 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
+             closing,
+             sender,
+             _control_sender: control_sender,
++            owners: Arc::new(Mutex::new(vec![global.pipeline_id()])),
++            thread: Arc::new(Mutex::new(Some(join_handle))),
++            context,
+         };
+ 
+         if !transition_creating_to_created(&shared_worker_key, registration.clone()) {
+diff --git a/dom/workers/sharedworkerglobalscope.rs b/dom/workers/sharedworkerglobalscope.rs
+index 21ac3bd..e7e4ad6 100644
+--- a/dom/workers/sharedworkerglobalscope.rs
++++ b/dom/workers/sharedworkerglobalscope.rs
+@@ -19,6 +19,7 @@ use fonts::FontContext;
+ use js::context::JSContext;
+ use js::conversions::ToJSValConvertible;
+ use js::jsval::UndefinedValue;
++use js::rust::ThreadSafeJSContext;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::image_cache::ImageCache;
+ use net_traits::policy_container::PolicyContainer;
+@@ -377,7 +378,7 @@ impl SharedWorkerGlobalScope {
+         image_cache: Arc<dyn ImageCache>,
+         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
+         control_receiver: Receiver<SharedWorkerControlMsg>,
+-        setup_sender: Sender<bool>,
++        setup_sender: Sender<(bool, ThreadSafeJSContext)>,
+         registration_receiver: Receiver<()>,
+         registration_id: Uuid,
+         credentials: CredentialsMode,
+@@ -435,6 +436,7 @@ impl SharedWorkerGlobalScope {
+                 // still create their own JS runtime in that thread; this avoids child
+                 // runtime lifetime coupling with the embedding script thread.
+                 let runtime = Runtime::new(Some(event_loop_sender.clone()));
++                let context_for_interrupt = runtime.thread_safe_js_context();
+                 // SAFETY: We are in a new thread, so this first cx.
+                 // It is OK to have it separated of runtime here,
+                 // because it will never outlive it (runtime destruction happens at the end of this function)
+@@ -534,7 +536,10 @@ impl SharedWorkerGlobalScope {
+                     );
+                 }
+ 
+-                if setup_sender.send(worker_is_secure_context).is_err() {
++                if setup_sender
++                    .send((worker_is_secure_context, context_for_interrupt))
++                    .is_err()
++                {
+                     return;
+                 }
+ 
 diff --git a/event_loop/script_thread.rs b/event_loop/script_thread.rs
-index be62025..3e9509f 100644
+index be62025..3d637cf 100644
 --- a/event_loop/script_thread.rs
 +++ b/event_loop/script_thread.rs
 @@ -124,7 +124,9 @@ use url::Position;
@@ -4567,7 +6529,16 @@ index be62025..3e9509f 100644
                      incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
                      senders,
                      receivers,
-@@ -1389,6 +1414,22 @@ impl ScriptThread {
+@@ -1362,6 +1387,8 @@ impl ScriptThread {
+     fn maybe_fulfill_font_ready_promises(&self, cx: &mut JSContext) {
+         let mut sent_message = false;
+         for (_, document) in self.documents.borrow().iter() {
++            // Fonts can also be asked for outside of layout, by a canvas or a script.
++            document.window().load_requested_fonts(cx);
+             sent_message = document.maybe_fulfill_font_ready_promise(cx) || sent_message;
+         }
+ 
+@@ -1389,6 +1416,22 @@ impl ScriptThread {
          // Notify the background-hang-monitor we are waiting for an event.
          self.background_hang_monitor.notify_wait();
  
@@ -4590,7 +6561,16 @@ index be62025..3e9509f 100644
          // Receive at least one message so we don't spinloop.
          debug!("Waiting for event.");
          let fully_active = self.get_fully_active_document_ids();
-@@ -3325,6 +3366,12 @@ impl ScriptThread {
+@@ -1883,7 +1926,7 @@ impl ScriptThread {
+                 // so it attempts to resolve the document.fonts.ready promise. This happens as a result
+                 // of processing this message, so there's nothing more to do.
+                 if event == WebFontLoadEvent::LoadedSuccessfully {
+-                    self.handle_web_font_loaded(cx.no_gc(), pipeline_id)
++                    self.handle_web_font_loaded(cx, pipeline_id)
+                 }
+             },
+             ScriptThreadMessage::IFrameLoadFinished {
+@@ -3325,6 +3368,12 @@ impl ScriptThread {
          self.task_queue
              .remove_tasks_for_exiting_pipeline(&pipeline_id);
  
@@ -4603,6 +6583,29 @@ index be62025..3e9509f 100644
          debug!("{pipeline_id}: Sending PipelineExited message to constellation");
          self.senders
              .pipeline_to_constellation_sender
+@@ -3397,19 +3446,20 @@ impl ScriptThread {
+     }
+ 
+     /// Handles a Web font being loaded. Does nothing if the page no longer exists.
+-    fn handle_web_font_loaded(&self, no_gc: &NoGC, pipeline_id: PipelineId) {
++    fn handle_web_font_loaded(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+             warn!("Web font loaded in closed pipeline {}.", pipeline_id);
+             return;
+         };
+ 
+         // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
+-        document.dirty_all_nodes(no_gc);
++        document.dirty_all_nodes(cx.no_gc());
+ 
+         document
+             .window()
+             .font_context()
+             .decrement_count_of_loading_fonts_by_one();
++        document.Fonts(cx).update_css_connected_faces(cx);
+     }
+ 
+     /// Handles a worklet being loaded by triggering a relayout of the page. Does nothing if the
 diff --git a/event_loop/svg_font.rs b/event_loop/svg_font.rs
 index 08d0cb8..767f2b1 100644
 --- a/event_loop/svg_font.rs
@@ -4763,62 +6766,935 @@ index 08d0cb8..767f2b1 100644
              }
          }
          None
+diff --git a/layout_dom/servo_dangerous_style_element.rs b/layout_dom/servo_dangerous_style_element.rs
+index 1ec06c0..c8585c4 100644
+--- a/layout_dom/servo_dangerous_style_element.rs
++++ b/layout_dom/servo_dangerous_style_element.rs
+@@ -463,8 +463,15 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+         self.element.namespace()
+     }
+ 
+-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
+-        todo!();
++    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
++        // zro: recorded after each layout (see `container_queries` in the
++        // layout crate).
++        if display.is_contents() {
++            return Size2D::new(None, None);
++        }
++        self.element
++            .style_data()
++            .map_or(Size2D::new(None, None), |data| data.container_size.get())
+     }
+ 
+     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
+@@ -578,6 +585,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+                 let old_column = old.get_column();
+                 let new_column = new.get_column();
+                 if old_box.overflow_x.is_scrollable() != new_box.overflow_x.is_scrollable() ||
++                    old_box.container_type.is_size_container_type() !=
++                        new_box.container_type.is_size_container_type() ||
+                     old_column.is_multicol() != new_column.is_multicol() ||
+                     old_column.column_span != new_column.column_span ||
+                     alignment_establishes_new_block_formatting_context(old) !=
+@@ -924,7 +933,9 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+         // Handle flags that apply to the element.
+         let self_flags = flags.for_self();
+         if !self_flags.is_empty() {
+-            self.element.insert_selector_flags(flags);
++            // zro: only those. The others would have changes near this element
++            // restyle more than they have to.
++            self.element.insert_selector_flags(self_flags);
+         }
+ 
+         // Handle flags that apply to the parent.
+@@ -932,7 +943,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+         if !parent_flags.is_empty() &&
+             let Some(p) = self.as_node().parent_element()
+         {
+-            p.element.insert_selector_flags(flags);
++            p.element.insert_selector_flags(parent_flags);
+         }
+     }
+ 
 diff --git a/lib.rs b/lib.rs
-index d590371..18595a6 100644
+index d590371..9a12552 100644
 --- a/lib.rs
 +++ b/lib.rs
-@@ -63,3 +63,4 @@ pub use crate::dom::html::form_controls::input_type::submit_input_type::DEFAULT_
+@@ -63,3 +63,5 @@ pub use crate::dom::html::form_controls::input_type::submit_input_type::DEFAULT_
  pub use crate::dom::serviceworker::serviceworker_manager::ServiceWorkerManager;
  pub use crate::engine::handle::JSEngineSetup;
  pub use crate::engine::init::init;
++pub use crate::dom::html::document_metadata::processingoptions::set_preconnect_handler;
 +pub use crate::dom::window::window::set_embedder_screen_geometry;
+diff --git a/runtime/script_runtime.rs b/runtime/script_runtime.rs
+index df0f992..a957464 100644
+--- a/runtime/script_runtime.rs
++++ b/runtime/script_runtime.rs
+@@ -740,12 +740,13 @@ impl Runtime {
+             AsmJSOption::DisabledByAsmJSPref
+         };
+         let wasm_enabled = pref!(js_wasm_enabled);
++        // If WASM is enabled without setting the buildIdOp,
++        // initializing a module will report an out of memory error.
++        // https://dxr.mozilla.org/mozilla-central/source/js/src/wasm/WasmTypes.cpp#458
++        // zro: the script cache needs it as well (see `bytecode_cache`).
++        unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
+         cx_opts.set_wasm_(wasm_enabled);
+         if wasm_enabled {
+-            // If WASM is enabled without setting the buildIdOp,
+-            // initializing a module will report an out of memory error.
+-            // https://dxr.mozilla.org/mozilla-central/source/js/src/wasm/WasmTypes.cpp#458
+-            unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
+         }
+         cx_opts.set_wasmBaseline_(pref!(js_wasm_baseline_enabled));
+         cx_opts.set_wasmIon_(pref!(js_wasm_ion_enabled));
+@@ -1032,8 +1033,10 @@ unsafe extern "C" fn trace_rust_roots(tr: *mut JSTracer, data: *mut os::raw::c_v
+ 
+ #[expect(unsafe_code)]
+ unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
+-    let servo_id = b"Servo\0";
+-    unsafe { SetBuildId(build_id, servo_id[0] as *const c_char, servo_id.len()) }
++    // zro: this passed the first byte of a name as if it were the pointer to
++    // it. Cached code depends on the exact build, so identify that.
++    let id = crate::scripting::bytecode_cache::build_id();
++    unsafe { SetBuildId(build_id, id.as_ptr() as *const c_char, id.len()) }
+ }
+ 
+ #[expect(unsafe_code)]
+diff --git a/scripting/bytecode_cache.rs b/scripting/bytecode_cache.rs
+new file mode 100644
+index 0000000..31d63de
+--- /dev/null
++++ b/scripting/bytecode_cache.rs
+@@ -0,0 +1,727 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: compiled scripts kept between visits.
++//!
++//! Parsing a script gives a stencil in which most functions are only
++//! outlined; each is compiled in full on the script thread the first time it
++//! runs. On a script-heavy page that is the largest single part of the work.
++//! So, for the external scripts of a page:
++//!
++//! - when a script is first run, the engine is asked to add the functions it
++//!   compiles along the way to the script's stencil;
++//! - a few seconds after the page has loaded (or when it goes away), the
++//!   stencil is encoded and written to `jscache` in the profile, on a thread
++//!   of its own at low priority;
++//! - the next time the same page loads the same script, the stencil is
++//!   decoded, off the script thread, with those functions already compiled.
++//!
++//! An entry is found by the hash of the source text itself together with the
++//! page's origin, the script's URL and the options it is compiled with. A
++//! script that changed is therefore never run from an old entry, and one site
++//! cannot tell by timing whether another has used the same script. For the
++//! same reason frames inside a page do not use the cache.
++//!
++//! The entry contains the script's text, so nothing is kept for a response
++//! marked `no-store`, nor in a session without a profile (`--private`). The
++//! engine refuses an entry another build of the browser wrote (see
++//! `build_id`), and one that was damaged.
++
++use std::cell::Cell;
++use std::fs;
++use std::io::{Read, Write};
++use std::mem::MaybeUninit;
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::mpsc::{Sender, channel};
++use std::sync::{Arc, LazyLock, OnceLock};
++use std::time::{Duration, SystemTime};
++
++use headers::{CacheControl, HeaderMapExt};
++use http::HeaderMap;
++use js::context::JSContext;
++use js::gc::Handle;
++use js::glue::CompileGlobalScriptToStencil_C;
++use js::jsapi::JS::{
++    CollectDelazificationsResult, DecodeStencil1, FrontendContext as RawFrontendContext,
++    IsStencilCacheable, PrepareForInstantiate, ReadOnlyDecodeOptions, TranscodeRange,
++    TranscodeResult,
++};
++use js::jsapi::js::frontend::InitialStencilAndDelazifications;
++use js::jsapi::mozilla::{RangedPtr, Utf8Unit};
++use js::jsapi::{
++    Heap, JSObject, JSScript, ReadOnlyCompileOptions, SourceText, already_AddRefed,
++};
++use js::offthread::{CompilationResult, FrontendContext, InstantiationStorage};
++use js::rust::wrappers2::{
++    FinishCollectingDelazifications, FinishCollectingDelazifications1, JS_ClearPendingException,
++    StartCollectingDelazifications, StartCollectingDelazifications1,
++};
++use js::rust::{OwningCompileOptionsWrapper, Stencil, transform_str_to_source_text};
++use net_traits::Metadata;
++use script_bindings::cell::DomRefCell;
++use servo_config::opts;
++use sha2::{Digest, Sha256};
++use timers::TimerEventRequest;
++
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
++    DocumentMethods, DocumentReadyState,
++};
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::document::Document;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::node::NodeTraits;
++use crate::dom::window::Window;
++use crate::event_loop::script_thread::with_script_thread;
++
++/// The stack size `js::offthread` gives its compile threads.
++const COMPILE_STACK_SIZE: usize = 2048 * 1024 - 2 * 4096;
++
++/// The directory in the profile. `servo-net` empties it with the HTTP cache.
++const DIRECTORY: &str = "jscache";
++
++/// Scripts shorter than this compile faster than a file opens.
++const MIN_SOURCE_LENGTH: usize = 1024;
++
++/// How long after the page has loaded the functions it ran are written.
++const SAVE_DELAY: Duration = Duration::from_secs(3);
++
++/// How many visits add to an entry. The first may end early or not reach
++/// code that runs on every later one.
++const MAX_PASSES: u32 = 2;
++
++/// Beyond this many bytes the entries unused for longest are deleted.
++const MAX_CACHE_SIZE: u64 = 256 * 1024 * 1024;
++
++/// What the entries may grow by before their total is counted again.
++const TRIM_INTERVAL: u64 = 32 * 1024 * 1024;
++
++/// An entry in use has its file time renewed when it is older than this.
++const TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
++
++const MAGIC: [u8; 8] = *b"zroJSBC1";
++
++/// `MAGIC`, the entry's hash, and the number of passes. The engine needs the
++/// stencil that follows to be aligned to four bytes.
++const HEADER_LENGTH: usize = 8 + 32 + 4;
++
++#[derive(Clone, Copy, PartialEq)]
++pub(crate) enum ScriptKind {
++    Classic,
++    Module,
++}
++
++/// Where the scripts of one page are cached.
++#[derive(Clone)]
++pub(crate) struct ScriptCache {
++    directory: Arc<PathBuf>,
++    origin: String,
++}
++
++impl ScriptCache {
++    /// The cache for a script `global` fetched, if it may be kept.
++    pub(crate) fn for_response(global: &GlobalScope, metadata: &Metadata) -> Option<Self> {
++        static DIRECTORY_PATH: LazyLock<Option<Arc<PathBuf>>> = LazyLock::new(|| {
++            if std::env::var_os("ZRO_NO_JSCACHE").is_some() {
++                return None;
++            }
++            let directory = opts::get().config_dir.as_ref()?.join(DIRECTORY);
++            fs::create_dir_all(&directory).ok()?;
++            Some(Arc::new(directory))
++        });
++
++        let directory = DIRECTORY_PATH.as_ref()?;
++        if !global.downcast::<Window>()?.is_top_level() ||
++            !matches!(metadata.final_url.scheme(), "http" | "https") ||
++            forbids_storing(metadata.headers.as_ref().map(|headers| &**headers))
++        {
++            return None;
++        }
++        let origin = global.origin().immutable().clone();
++        origin.is_tuple().then(|| Self {
++            directory: directory.clone(),
++            origin: origin.ascii_serialization().into_owned(),
++        })
++    }
++
++    #[expect(unsafe_code)]
++    fn key(&self, kind: ScriptKind, options: &ReadOnlyCompileOptions, source: &str) -> ScriptKey {
++        let mut hasher = Sha256::new();
++        let mut add = |bytes: &[u8]| {
++            hasher.update((bytes.len() as u64).to_le_bytes());
++            hasher.update(bytes);
++        };
++        add(self.origin.as_bytes());
++        // SAFETY: both are null or C strings that live as long as `options`.
++        unsafe {
++            add(c_string_bytes(options._base.filename_.data_ as *const _));
++            add(c_string_bytes(options._base.introductionType));
++        }
++        add(&[
++            (kind == ScriptKind::Module) as u8,
++            options._base.mutedErrors_ as u8,
++        ]);
++        add(source.as_bytes());
++        let hash: [u8; 32] = hasher.finalize().into();
++        let name: String = hash[..20].iter().map(|b| format!("{b:02x}")).collect();
++        ScriptKey {
++            path: self.directory.join(name),
++            hash,
++        }
++    }
++}
++
++fn forbids_storing(headers: Option<&HeaderMap>) -> bool {
++    headers
++        .and_then(|headers| headers.typed_get::<CacheControl>())
++        .is_some_and(|cache_control| cache_control.no_store())
++}
++
++/// # Safety
++/// `string` must be null or a C string that outlives the result.
++#[expect(unsafe_code)]
++unsafe fn c_string_bytes<'a>(string: *const std::ffi::c_char) -> &'a [u8] {
++    if string.is_null() {
++        return &[];
++    }
++    unsafe { std::ffi::CStr::from_ptr(string) }.to_bytes()
++}
++
++/// The entry of one script.
++struct ScriptKey {
++    path: PathBuf,
++    hash: [u8; 32],
++}
++
++/// What to write once the page has run the script.
++pub(crate) struct ScriptEntry {
++    key: ScriptKey,
++    /// How many visits have added to the entry on disk.
++    passes: u32,
++    /// The length of the stencil on disk.
++    length: usize,
++}
++
++/// A script compiled, or read from the cache, off the script thread.
++pub(crate) struct CompiledScript {
++    pub(crate) result: CompilationResult,
++    /// Set if the functions the page runs should be added to the cache.
++    pub(crate) entry: Option<ScriptEntry>,
++}
++
++/// Compiles `source` on a thread of its own, or reads it from `cache`, and
++/// hands the result to `callback` there.
++#[expect(unsafe_code)]
++pub(crate) fn compile_offthread<F>(
++    kind: ScriptKind,
++    options: *const ReadOnlyCompileOptions,
++    source: Arc<String>,
++    cache: Option<ScriptCache>,
++    callback: F,
++) where
++    F: FnOnce(CompiledScript) + Send + 'static,
++{
++    let fc = FrontendContext::new(None);
++    let options = OwningCompileOptionsWrapper::new_for_fc(&fc, options);
++    let spawned = std::thread::Builder::new()
++        .name("OffThread Compile".to_owned())
++        .stack_size(COMPILE_STACK_SIZE)
++        .spawn(move || {
++            fc.set_stack_quota(COMPILE_STACK_SIZE);
++
++            let mut entry = cache
++                .filter(|_| source.len() >= MIN_SOURCE_LENGTH)
++                .map(|cache| ScriptEntry {
++                    key: cache.key(kind, options.read_only(), &source),
++                    passes: 0,
++                    length: 0,
++                });
++            let cached = entry
++                .as_mut()
++                .and_then(|entry| read_entry(entry, *fc, options.read_only()));
++            debug!(
++                "{} {:?} ({} bytes)",
++                if cached.is_some() { "Cached" } else { "Compiled" },
++                entry.as_ref().map(|entry| &entry.key.path),
++                source.len(),
++            );
++            let stencil = cached
++                .unwrap_or_else(|| unsafe { compile(kind, *fc, options.read_only(), &source) });
++
++            let mut storage = InstantiationStorage::default();
++            let ok = !stencil.is_null() &&
++                unsafe { PrepareForInstantiate(*fc, *stencil, storage.as_mut_ptr()) };
++            let entry = entry.filter(|entry| {
++                ok && entry.passes < MAX_PASSES && unsafe { IsStencilCacheable(*stencil) }
++            });
++            callback(CompiledScript {
++                result: CompilationResult {
++                    stencil: ok.then_some(stencil),
++                    storage,
++                    fc,
++                    compile_options: options,
++                },
++                entry,
++            });
++        });
++    if let Err(error) = spawned {
++        error!("Could not start a compile thread: {error}");
++    }
++}
++
++/// # Safety
++/// `fc` must be valid and used by this thread only.
++#[expect(unsafe_code)]
++unsafe fn compile(
++    kind: ScriptKind,
++    fc: *mut RawFrontendContext,
++    options: &ReadOnlyCompileOptions,
++    source: &str,
++) -> Stencil {
++    let mut source_text = transform_str_to_source_text(source);
++    let mut raw = MaybeUninit::<already_AddRefed<InitialStencilAndDelazifications>>::zeroed();
++    unsafe {
++        match kind {
++            ScriptKind::Classic => CompileGlobalScriptToStencil_C(
++                fc,
++                options,
++                &mut source_text,
++                raw.as_mut_ptr(),
++            ),
++            ScriptKind::Module => {
++                CompileModuleScriptToStencilWithFrontendContext(
++                    raw.as_mut_ptr(),
++                    fc,
++                    options,
++                    &mut source_text,
++                );
++            },
++        }
++        Stencil::from_raw(raw.assume_init())
++    }
++}
++
++/// Reads the stencil of `entry`, if there is one this build can use.
++#[expect(unsafe_code)]
++fn read_entry(
++    entry: &mut ScriptEntry,
++    fc: *mut RawFrontendContext,
++    options: &ReadOnlyCompileOptions,
++) -> Option<Stencil> {
++    let mut file = fs::File::open(&entry.key.path).ok()?;
++    let file_metadata = file.metadata().ok()?;
++    let mut data = Vec::with_capacity(file_metadata.len() as usize + 1);
++    file.read_to_end(&mut data).ok()?;
++    if data.len() <= HEADER_LENGTH || data[..8] != MAGIC || data[8..40] != entry.key.hash {
++        return None;
++    }
++    let passes = u32::from_le_bytes(data[40..44].try_into().unwrap());
++    let encoded = &data[HEADER_LENGTH..];
++    if encoded.as_ptr() as usize % 4 != 0 {
++        return None;
++    }
++
++    let decode_options = ReadOnlyDecodeOptions {
++        borrowBuffer: false,
++        usePinnedBytecode: false,
++        introducerFilename_: options._base.introducerFilename_,
++        introductionType: options._base.introductionType,
++        introductionLineno: options._base.introductionLineno,
++        introductionOffset: options._base.introductionOffset,
++    };
++    let ends = encoded.as_ptr_range();
++    let range = TranscodeRange {
++        _phantom_0: Default::default(),
++        mStart: RangedPtr {
++            _phantom_0: Default::default(),
++            mPtr: ends.start as *mut u8,
++        },
++        mEnd: RangedPtr {
++            _phantom_0: Default::default(),
++            mPtr: ends.end as *mut u8,
++        },
++    };
++    let mut raw = std::ptr::null_mut();
++    // SAFETY: the engine copies what it keeps (`borrowBuffer` is false), and
++    // checks the build that wrote the data and the data's hash first.
++    let result = unsafe { DecodeStencil1(fc, &decode_options, &range, &mut raw) };
++    if result != TranscodeResult::Ok || raw.is_null() {
++        debug!("Not using {:?}: {result:?}", entry.key.path);
++        return None;
++    }
++
++    entry.passes = passes;
++    entry.length = encoded.len();
++    // The entries used least recently go first when there are too many.
++    if file_metadata
++        .modified()
++        .ok()
++        .and_then(|modified| modified.elapsed().ok())
++        .is_some_and(|age| age > TOUCH_INTERVAL)
++    {
++        drop(file);
++        if let Ok(file) = fs::File::options().write(true).open(&entry.key.path) {
++            let _ = file.set_modified(SystemTime::now());
++        }
++    }
++    Some(stencil_from_raw(raw))
++}
++
++/// A script whose functions are being added to its stencil.
++#[derive(JSTraceable)]
++struct CollectingScript {
++    /// The script, or the module's object.
++    classic: Option<Box<Heap<*mut JSScript>>>,
++    module: Option<Box<Heap<*mut JSObject>>>,
++    #[no_trace]
++    entry: ScriptEntry,
++}
++
++/// The scripts of a document that will be written to the cache.
++#[derive(Default, JSTraceable)]
++pub(crate) struct CollectingScripts {
++    scripts: DomRefCell<Vec<CollectingScript>>,
++    scheduled: Cell<bool>,
++}
++
++impl CollectingScripts {
++    /// Has the engine add the functions `script` compiles to `stencil`. To be
++    /// called before the script runs.
++    #[expect(unsafe_code)]
++    pub(crate) fn add_classic(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        script: Handle<*mut JSScript>,
++        stencil: &Stencil,
++        entry: ScriptEntry,
++    ) {
++        let mut result = CollectDelazificationsResult::NotSupported;
++        let ok = unsafe { StartCollectingDelazifications(cx, script, **stencil, &mut result) };
++        if !ok {
++            unsafe { JS_ClearPendingException(cx) };
++        } else if result == CollectDelazificationsResult::NewlyStarted {
++            Self::add(
++                cx,
++                global,
++                CollectingScript {
++                    classic: Some(Heap::boxed(script.get())),
++                    module: None,
++                    entry,
++                },
++            );
++        }
++    }
++
++    /// As `add_classic`, for a module.
++    #[expect(unsafe_code)]
++    pub(crate) fn add_module(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        module: Handle<*mut JSObject>,
++        stencil: &Stencil,
++        entry: ScriptEntry,
++    ) {
++        let mut result = CollectDelazificationsResult::NotSupported;
++        let ok = unsafe { StartCollectingDelazifications1(cx, module, **stencil, &mut result) };
++        if !ok {
++            unsafe { JS_ClearPendingException(cx) };
++        } else if result == CollectDelazificationsResult::NewlyStarted {
++            Self::add(
++                cx,
++                global,
++                CollectingScript {
++                    classic: None,
++                    module: Some(Heap::boxed(module.get())),
++                    entry,
++                },
++            );
++        }
++    }
++
++    fn add(cx: &mut JSContext, global: &GlobalScope, script: CollectingScript) {
++        let Some(window) = global.downcast::<Window>() else {
++            return;
++        };
++        let document = window.Document();
++        let collecting = document.collecting_scripts();
++        collecting.scripts.safe_borrow_mut(cx.no_gc()).push(script);
++        if document.ReadyState() == DocumentReadyState::Complete {
++            collecting.save_later(&document);
++        }
++    }
++
++    /// Writes the scripts in a while. Called when the document has loaded,
++    /// and for each script after that.
++    pub(crate) fn save_later(&self, document: &Document) {
++        if self.scheduled.get() || self.scripts.borrow().is_empty() {
++            return;
++        }
++        self.scheduled.set(true);
++        let trusted_document = Trusted::new(document);
++        with_script_thread(|script_thread| {
++            script_thread.schedule_timer(TimerEventRequest {
++                callback: Box::new(move || {
++                    let document = trusted_document.root();
++                    let trusted_document = trusted_document.clone();
++                    document
++                        .owner_global()
++                        .task_manager()
++                        .dom_manipulation_task_source()
++                        .queue(task!(save_compiled_scripts: move |cx| {
++                            trusted_document.root().collecting_scripts().save(cx);
++                        }));
++                }),
++                duration: SAVE_DELAY,
++            });
++        });
++    }
++
++    /// Writes the scripts now, with the functions compiled so far. Only the
++    /// handing over happens here; the rest is done on the writer's thread.
++    #[expect(unsafe_code)]
++    pub(crate) fn save(&self, cx: &mut JSContext) {
++        self.scheduled.set(false);
++        let scripts = std::mem::take(&mut *self.scripts.safe_borrow_mut(cx.no_gc()));
++        for script in scripts {
++            let mut raw = std::ptr::null_mut();
++            // SAFETY: these scripts were traced until now, and are rooted
++            // before anything else can run.
++            let ok = if let Some(classic) = script.classic {
++                rooted!(&in(cx) let classic = classic.get());
++                unsafe { FinishCollectingDelazifications(cx, classic.handle(), &mut raw) }
++            } else if let Some(module) = script.module {
++                rooted!(&in(cx) let module = module.get());
++                unsafe { FinishCollectingDelazifications1(cx, module.handle(), &mut raw) }
++            } else {
++                continue;
++            };
++            if !ok || raw.is_null() {
++                unsafe { JS_ClearPendingException(cx) };
++                continue;
++            }
++            write_later(stencil_from_raw(raw), script.entry);
++        }
++    }
++}
++
++/// Takes over a reference to a stencil.
++#[expect(unsafe_code)]
++fn stencil_from_raw(raw: *mut InitialStencilAndDelazifications) -> Stencil {
++    unsafe {
++        Stencil::from_raw(already_AddRefed {
++            _phantom_0: Default::default(),
++            mRawPtr: raw,
++        })
++    }
++}
++
++fn write_later(stencil: Stencil, entry: ScriptEntry) {
++    static WRITER: OnceLock<Option<Sender<(Stencil, ScriptEntry)>>> = OnceLock::new();
++    let writer = WRITER.get_or_init(|| {
++        let (sender, receiver) = channel::<(Stencil, ScriptEntry)>();
++        std::thread::Builder::new()
++            .name("Script Cache".to_owned())
++            .stack_size(COMPILE_STACK_SIZE)
++            .spawn(move || {
++                lower_thread_priority();
++                for (stencil, entry) in receiver {
++                    write_entry(stencil, entry);
++                }
++            })
++            .ok()?;
++        Some(sender)
++    });
++    if let Some(writer) = writer {
++        let _ = writer.send((stencil, entry));
++    }
++}
++
++#[expect(unsafe_code)]
++fn lower_thread_priority() {
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn GetCurrentThread() -> *mut std::ffi::c_void;
++        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
++    }
++    const THREAD_PRIORITY_LOWEST: i32 = -2;
++    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
++}
++
++fn write_entry(stencil: Stencil, entry: ScriptEntry) {
++    let Some(encoded) = encode(&stencil) else {
++        return;
++    };
++    drop(stencil);
++
++    let passes = entry.passes + 1;
++    let path = &entry.key.path;
++    if entry.passes > 0 && encoded.len() <= entry.length + entry.length / 50 {
++        // Hardly anything new: only count the visit.
++        if let Ok(mut file) = fs::File::options().write(true).open(path) {
++            use std::io::{Seek, SeekFrom};
++            let _ = file
++                .seek(SeekFrom::Start(HEADER_LENGTH as u64 - 4))
++                .and_then(|_| file.write_all(&passes.to_le_bytes()));
++        }
++        return;
++    }
++
++    // Written under another name first, so that no half-written entry is
++    // ever found under this one.
++    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
++    let written = fs::File::create(&temporary).and_then(|mut file| {
++        file.write_all(&MAGIC)?;
++        file.write_all(&entry.key.hash)?;
++        file.write_all(&passes.to_le_bytes())?;
++        file.write_all(&encoded)
++    });
++    if let Err(error) = written.and_then(|()| fs::rename(&temporary, path)) {
++        debug!("Could not write {path:?}: {error}");
++        let _ = fs::remove_file(&temporary);
++        return;
++    }
++    debug!("Wrote {path:?}: {} bytes, pass {passes}", encoded.len());
++    if let Some(directory) = path.parent() {
++        trim(directory, encoded.len() as u64);
++    }
++}
++
++/// Deletes the entries unused for longest if there are too many, looking
++/// once at the first write and then after every `TRIM_INTERVAL` bytes.
++fn trim(directory: &Path, written: u64) {
++    static UNCOUNTED: AtomicU64 = AtomicU64::new(TRIM_INTERVAL);
++    if UNCOUNTED.fetch_add(written, Ordering::Relaxed) < TRIM_INTERVAL {
++        return;
++    }
++    UNCOUNTED.store(0, Ordering::Relaxed);
++
++    let Ok(files) = fs::read_dir(directory) else {
++        return;
++    };
++    let mut files: Vec<(SystemTime, u64, PathBuf)> = files
++        .filter_map(|file| {
++            let file = file.ok()?;
++            let metadata = file.metadata().ok()?;
++            Some((metadata.modified().ok()?, metadata.len(), file.path()))
++        })
++        .collect();
++    let mut total: u64 = files.iter().map(|(_, length, _)| length).sum();
++    if total <= MAX_CACHE_SIZE {
++        return;
++    }
++    files.sort_unstable();
++    for (_, length, path) in files {
++        if total <= MAX_CACHE_SIZE / 4 * 3 {
++            break;
++        }
++        if fs::remove_file(path).is_ok() {
++            total -= length;
++        }
++    }
++}
++
++/// `mozilla::Vector<uint8_t>` in a release build of the engine, where it has
++/// no inline storage and its (empty) allocation policy takes no room.
++#[repr(C)]
++struct TranscodeBuffer {
++    begin: *mut u8,
++    length: usize,
++    capacity: usize,
++}
++
++impl TranscodeBuffer {
++    fn new() -> Self {
++        Self {
++            // What the vector itself uses for "no storage yet".
++            begin: std::ptr::without_provenance_mut(1),
++            length: 0,
++            capacity: 0,
++        }
++    }
++}
++
++impl std::ops::Deref for TranscodeBuffer {
++    type Target = [u8];
++
++    #[expect(unsafe_code)]
++    fn deref(&self) -> &[u8] {
++        unsafe { std::slice::from_raw_parts(self.begin, self.length) }
++    }
++}
++
++impl Drop for TranscodeBuffer {
++    #[expect(unsafe_code)]
++    fn drop(&mut self) {
++        if self.capacity != 0 {
++            // `MallocAllocPolicy` is plain malloc and free.
++            unsafe { libc::free(self.begin.cast()) };
++        }
++    }
++}
++
++#[expect(unsafe_code)]
++fn encode(stencil: &Stencil) -> Option<TranscodeBuffer> {
++    let fc = FrontendContext::new(None);
++    fc.set_stack_quota(COMPILE_STACK_SIZE);
++    let mut buffer = TranscodeBuffer::new();
++    let result = unsafe { EncodeStencilWithFrontendContext(*fc, **stencil, &mut buffer) };
++    if result != TranscodeResult::Ok {
++        debug!("Could not encode a script: {result:?}");
++        return None;
++    }
++    Some(buffer)
++}
++
++/// Identifies this build of the browser, for data that only it can read: the
++/// time and size the linker recorded in the executable, and its length.
++pub(crate) fn build_id() -> &'static [u8] {
++    static BUILD_ID: LazyLock<Vec<u8>> = LazyLock::new(|| {
++        let mut id = b"zro".to_vec();
++        let mut start = Vec::new();
++        if let Ok(path) = std::env::current_exe() &&
++            let Ok(file) = fs::File::open(path)
++        {
++            if let Ok(metadata) = file.metadata() {
++                id.extend(metadata.len().to_le_bytes());
++                if let Ok(modified) = metadata.modified() &&
++                    let Ok(modified) = modified.duration_since(SystemTime::UNIX_EPOCH)
++                {
++                    id.extend(modified.as_nanos().to_le_bytes());
++                }
++            }
++            let _ = file.take(4096).read_to_end(&mut start);
++        }
++        id.extend(Sha256::digest(&start));
++        id
++    });
++    &BUILD_ID
++}
++
++#[allow(unsafe_code)]
++unsafe extern "C" {
++    /// `JS::CompileModuleScriptToStencil(JS::FrontendContext*, const
++    /// JS::ReadOnlyCompileOptions&, JS::SourceText<mozilla::Utf8Unit>&)`.
++    /// It returns `already_AddRefed<JS::Stencil>`, a class with a destructor,
++    /// which the MSVC x64 ABI returns through a hidden pointer passed first
++    /// (and given back in RAX); the generated binding misses that, which is
++    /// why mozjs wraps the classic-script variant in C++ glue.
++    #[link_name = "\u{1}?CompileModuleScriptToStencil@JS@@YA?AU?$already_AddRefed@UInitialStencilAndDelazifications@frontend@js@@@@PEAVFrontendContext@js@@AEBVReadOnlyCompileOptions@1@AEAV?$SourceText@TUtf8Unit@mozilla@@@1@@Z"]
++    fn CompileModuleScriptToStencilWithFrontendContext(
++        result: *mut already_AddRefed<InitialStencilAndDelazifications>,
++        fc: *mut RawFrontendContext,
++        options: *const ReadOnlyCompileOptions,
++        source: *mut SourceText<Utf8Unit>,
++    ) -> *mut already_AddRefed<InitialStencilAndDelazifications>;
++
++    /// `JS::EncodeStencil(JS::FrontendContext*, JS::Stencil*,
++    /// JS::TranscodeBuffer&)`, which the generated bindings leave out.
++    #[link_name = "\u{1}?EncodeStencil@JS@@YA?AW4TranscodeResult@1@PEAVFrontendContext@js@@PEAUInitialStencilAndDelazifications@frontend@4@AEAV?$Vector@E$0A@VMallocAllocPolicy@mozilla@@@mozilla@@@Z"]
++    fn EncodeStencilWithFrontendContext(
++        fc: *mut RawFrontendContext,
++        stencil: *mut InitialStencilAndDelazifications,
++        buffer: *mut TranscodeBuffer,
++    ) -> TranscodeResult;
++}
+diff --git a/scripting/mod.rs b/scripting/mod.rs
+index 40e1805..79dcafe 100644
+--- a/scripting/mod.rs
++++ b/scripting/mod.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++pub(crate) mod bytecode_cache;
+ pub(crate) mod fetching_options;
+ pub(crate) mod import_map;
+ mod module_loading;
+diff --git a/scripting/script_execution.rs b/scripting/script_execution.rs
+index 5e6f849..ab65f23 100644
+--- a/scripting/script_execution.rs
++++ b/scripting/script_execution.rs
+@@ -38,6 +38,7 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::window::Window;
+ use crate::realms::enter_auto_realm;
++use crate::scripting::bytecode_cache::{CollectingScripts, CompiledScript};
+ use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
+ use crate::scripting::script_module::{ModuleTree, RethrowError};
+ use crate::unminify::{ScriptSource, unminify_js};
+@@ -94,7 +95,8 @@ impl ClassicScript {
+     #[expect(unsafe_code)]
+     pub(crate) fn from_stencil(
+         cx: &mut JSContext,
+-        compilation_result: CompilationResult,
++        global: &GlobalScope,
++        compiled_script: CompiledScript,
+         url: ServoUrl,
+         script_options: ScriptOptions,
+         fetch_options: ScriptFetchOptions,
+@@ -110,7 +112,7 @@ impl ClassicScript {
+             mut storage,
+             fc,
+             compile_options,
+-        } = compilation_result;
++        } = compiled_script.result;
+ 
+         match stencil {
+             Some(stencil) => {
+@@ -125,6 +127,12 @@ impl ClassicScript {
+                 )});
+                 maybe_associate_with_script(cx, script.handle(), url, fetch_options);
+ 
++                if let Some(entry) = compiled_script.entry &&
++                    !script.is_null()
++                {
++                    CollectingScripts::add_classic(cx, global, script.handle(), &stencil, entry);
++                }
++
+                 classic_script.record = Some(Heap::default());
+                 classic_script.record.as_ref().unwrap().set(script.get());
+             },
 diff --git a/scripting/script_module.rs b/scripting/script_module.rs
-index ece0dc9..9886b28 100644
+index ece0dc9..c3d6c49 100644
 --- a/scripting/script_module.rs
 +++ b/scripting/script_module.rs
-@@ -29,6 +29,20 @@ use js::jsapi::{
+@@ -29,6 +29,8 @@ use js::jsapi::{
  };
  use js::jsval::{JSVal, ObjectValue, PrivateValue, UndefinedValue};
  use js::realm::CurrentRealm;
-+#[cfg(all(windows, target_arch = "x86_64"))]
-+use js::jsapi::JS::{FrontendContext as RawFrontendContext, PrepareForInstantiate};
-+#[cfg(all(windows, target_arch = "x86_64"))]
-+use js::jsapi::js::frontend::InitialStencilAndDelazifications;
-+#[cfg(all(windows, target_arch = "x86_64"))]
-+use js::jsapi::mozilla::Utf8Unit;
-+#[cfg(all(windows, target_arch = "x86_64"))]
-+use js::jsapi::{ReadOnlyCompileOptions, SourceText, already_AddRefed};
-+#[cfg(all(windows, target_arch = "x86_64"))]
-+use js::offthread::{CompilationResult, FrontendContext, InstantiationStorage};
-+#[cfg(all(windows, target_arch = "x86_64"))]
++use js::offthread::CompilationResult;
 +use js::rust::wrappers2::{ConvertFrontendErrorsToRuntimeErrors, InstantiateModuleStencil};
-+#[cfg(all(windows, target_arch = "x86_64"))]
-+use js::rust::{OwningCompileOptionsWrapper, Stencil};
  use js::rust::wrappers2::{
      CompileJsonModule1, CompileModule1, CreateDefaultExportSyntheticModule,
      DefineFunctionWithReserved, GetModuleRequestSpecifier, JS_ClearPendingException,
-@@ -55,6 +69,8 @@ use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
+@@ -55,6 +57,7 @@ use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
  use crate::dom::bindings::codegen::UnionTypes::MediaListOrString;
  use crate::dom::bindings::error::{ErrorToJsval, throw_dom_exception};
  use crate::dom::bindings::inheritance::Castable;
-+#[cfg(all(windows, target_arch = "x86_64"))]
 +use crate::dom::bindings::refcounted::Trusted;
  use crate::dom::bindings::root::DomRoot;
  use crate::dom::bindings::str::{DOMString, USVString};
  use crate::dom::bindings::trace::RootedTraceableBox;
-@@ -261,6 +277,73 @@ impl ModuleTree {
+@@ -71,6 +74,9 @@ use crate::dom::window::Window;
+ use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+ use crate::realms::enter_auto_realm;
+ use crate::runtime::script_runtime::IntroductionType;
++use crate::scripting::bytecode_cache::{
++    CollectingScripts, CompiledScript, ScriptCache, ScriptKind, compile_offthread,
++};
+ use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
+ use crate::scripting::import_map::{ImportMap, ReferringScript};
+ use crate::scripting::module_loading::{
+@@ -261,6 +267,77 @@ impl ModuleTree {
          module
      }
  
 +    /// zro: steps 3 to 10 of
 +    /// <https://html.spec.whatwg.org/multipage/#creating-a-javascript-module-script>
-+    /// for a module parsed on another thread (`compile_module_offthread`):
++    /// for a module parsed on another thread (`compile_offthread`):
 +    /// the stencil becomes the module record here, on the script thread.
-+    #[cfg(all(windows, target_arch = "x86_64"))]
 +    #[expect(unsafe_code)]
 +    fn javascript_module_script_from_stencil(
 +        cx: &mut CurrentRealm,
-+        compilation_result: CompilationResult,
++        global: &GlobalScope,
++        compiled_script: CompiledScript,
 +        url: &ServoUrl,
 +        options: ScriptFetchOptions,
 +    ) -> Rc<ModuleTree> {
@@ -4828,16 +7704,16 @@ index ece0dc9..9886b28 100644
 +            mut storage,
 +            fc,
 +            compile_options,
-+        } = compilation_result;
++        } = compiled_script.result;
 +
-+        let module_script = match stencil {
++        let module_script = match &stencil {
 +            Some(stencil) => {
 +                let instantiate_options = (&compile_options).into();
 +                unsafe {
 +                    InstantiateModuleStencil(
 +                        cx,
 +                        &instantiate_options,
-+                        *stencil,
++                        **stencil,
 +                        storage.as_mut_ptr(),
 +                    )
 +                }
@@ -4861,6 +7737,10 @@ index ece0dc9..9886b28 100644
 +            return module;
 +        }
 +
++        if let (Some(entry), Some(stencil)) = (compiled_script.entry, &stencil) {
++            CollectingScripts::add_module(cx, global, module_script.handle(), stencil, entry);
++        }
++
 +        // Steps 3 to 5, as in `create_a_javascript_module_script`.
 +        let module_script_data = Rc::new(BaseScript::new(url.clone(), options));
 +        unsafe {
@@ -4880,7 +7760,15 @@ index ece0dc9..9886b28 100644
      #[expect(unsafe_code)]
      /// <https://html.spec.whatwg.org/multipage/#creating-a-json-module-script>
      fn create_a_json_module_script(
-@@ -535,6 +618,47 @@ impl FetchResponseListener for ModuleContext {
+@@ -491,6 +568,7 @@ impl FetchResponseListener for ModuleContext {
+             workerscope.process_response_for_workerscope(&metadata, &policy_container);
+         }
+ 
++        let cache = ScriptCache::for_response(global, &metadata);
+         let final_url = metadata.final_url;
+ 
+         // Step 2. Let mimeType be the result of extracting a MIME type from response's header list.
+@@ -535,6 +613,54 @@ impl FetchResponseListener for ModuleContext {
                      substitute_with_local_script(script_souce, &mut source_text, &final_url);
                  }
  
@@ -4888,7 +7776,6 @@ index ece0dc9..9886b28 100644
 +                // classic scripts are (`dom_script_asynch`), and finish
 +                // here once its stencil is ready. A site's modules then parse
 +                // in parallel, and the script thread stays free meanwhile.
-+                #[cfg(all(windows, target_arch = "x86_64"))]
 +                if pref!(dom_script_asynch) &&
 +                    global.is::<Window>() &&
 +                    global.unminified_js_dir().is_none()
@@ -4908,27 +7795,35 @@ index ece0dc9..9886b28 100644
 +                    let trusted_global = Trusted::new(global);
 +                    let module_request = self.module_request.clone();
 +                    let options = self.options;
-+                    compile_module_offthread(compile_options.ptr, source, move |result| {
++                    let instantiate = move |result: CompiledScript| {
 +                        task_source.queue(task!(instantiate_module_stencil: move |cx| {
 +                            let global = trusted_global.root();
 +                            let mut realm = enter_auto_realm(cx, &*global);
 +                            let cx = &mut realm.current_realm();
 +                            let module_script = ModuleTree::javascript_module_script_from_stencil(
 +                                cx,
++                                &global,
 +                                result,
 +                                &final_url,
 +                                options,
 +                            );
 +                            module_fetch_finished(cx, &global, module_request, Some(module_script));
 +                        }));
-+                    });
++                    };
++                    compile_offthread(
++                        ScriptKind::Module,
++                        compile_options.ptr,
++                        source,
++                        cache,
++                        instantiate,
++                    );
 +                    return;
 +                }
 +
                  module_script = Some(ModuleTree::create_a_javascript_module_script(
                      cx,
                      source_text,
-@@ -570,38 +694,7 @@ impl FetchResponseListener for ModuleContext {
+@@ -570,38 +696,7 @@ impl FetchResponseListener for ModuleContext {
              _ => {},
          }
  
@@ -4968,7 +7863,7 @@ index ece0dc9..9886b28 100644
      }
  
      fn process_csp_violations(
-@@ -625,6 +718,116 @@ impl FetchResponseListener for ModuleContext {
+@@ -625,6 +720,47 @@ impl FetchResponseListener for ModuleContext {
      }
  }
  
@@ -5010,75 +7905,6 @@ index ece0dc9..9886b28 100644
 +        }
 +    } else {
 +        error!("Processing response for a non pending module request");
-+    }
-+}
-+
-+/// zro: the stack size `js::offthread` gives its compile threads.
-+#[cfg(all(windows, target_arch = "x86_64"))]
-+const MODULE_COMPILE_STACK_SIZE: usize = 2048 * 1024 - 2 * 4096;
-+
-+#[cfg(all(windows, target_arch = "x86_64"))]
-+#[allow(unsafe_code)]
-+unsafe extern "C" {
-+    /// `JS::CompileModuleScriptToStencil(JS::FrontendContext*, const
-+    /// JS::ReadOnlyCompileOptions&, JS::SourceText<mozilla::Utf8Unit>&)`.
-+    /// It returns `already_AddRefed<JS::Stencil>`, a class with a destructor,
-+    /// which the MSVC x64 ABI returns through a hidden pointer passed first
-+    /// (and given back in RAX); the generated binding misses that, which is
-+    /// why mozjs wraps the classic-script variant in C++ glue.
-+    #[link_name = "\u{1}?CompileModuleScriptToStencil@JS@@YA?AU?$already_AddRefed@UInitialStencilAndDelazifications@frontend@js@@@@PEAVFrontendContext@js@@AEBVReadOnlyCompileOptions@1@AEAV?$SourceText@TUtf8Unit@mozilla@@@1@@Z"]
-+    fn CompileModuleScriptToStencilWithFrontendContext(
-+        result: *mut already_AddRefed<InitialStencilAndDelazifications>,
-+        fc: *mut RawFrontendContext,
-+        options: *const ReadOnlyCompileOptions,
-+        source: *mut SourceText<Utf8Unit>,
-+    ) -> *mut already_AddRefed<InitialStencilAndDelazifications>;
-+}
-+
-+/// zro: parses a module to a stencil on its own thread, as
-+/// `js::offthread::compile_to_stencil_offthread` does for classic scripts,
-+/// and hands the result to `callback` there.
-+#[cfg(all(windows, target_arch = "x86_64"))]
-+#[expect(unsafe_code)]
-+fn compile_module_offthread<F>(
-+    options: *const ReadOnlyCompileOptions,
-+    source: Arc<String>,
-+    callback: F,
-+) where
-+    F: FnOnce(CompilationResult) + Send + 'static,
-+{
-+    let fc = FrontendContext::new(None);
-+    let options = OwningCompileOptionsWrapper::new_for_fc(&fc, options);
-+    let spawned = std::thread::Builder::new()
-+        .name("Module Compile".to_owned())
-+        .stack_size(MODULE_COMPILE_STACK_SIZE)
-+        .spawn(move || {
-+            fc.set_stack_quota(MODULE_COMPILE_STACK_SIZE);
-+            let mut source_text = transform_str_to_source_text(&source);
-+            let mut raw = std::mem::MaybeUninit::<
-+                already_AddRefed<InitialStencilAndDelazifications>,
-+            >::zeroed();
-+            let stencil = unsafe {
-+                CompileModuleScriptToStencilWithFrontendContext(
-+                    raw.as_mut_ptr(),
-+                    *fc,
-+                    options.read_only(),
-+                    &mut source_text,
-+                );
-+                Stencil::from_raw(raw.assume_init())
-+            };
-+            let mut storage = InstantiationStorage::default();
-+            let ok = !stencil.is_null() &&
-+                unsafe { PrepareForInstantiate(*fc, *stencil, storage.as_mut_ptr()) };
-+            callback(CompilationResult {
-+                stencil: ok.then_some(stencil),
-+                storage,
-+                fc,
-+                compile_options: options,
-+            });
-+        });
-+    if let Err(error) = spawned {
-+        error!("Could not start a module compile thread: {error}");
 +    }
 +}
 +

@@ -126,6 +126,7 @@ fn decide_parts(
 
 /// Installs `hook` as Servo's network-thread request hook.
 pub fn install() {
+    script::set_preconnect_handler(net::connector::preconnect);
     set_intercept_hook(Box::new(|view, r| {
         route(view, r.url.as_url(), |view| decide(view, r, false))
     }));

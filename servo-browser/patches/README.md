@@ -242,6 +242,28 @@ modules on sites with strict policies such as YouTube. Search for
   that is not installed falls back to the default font, as in browsers,
   instead of drawing nothing.
 
+Compiled scripts are kept on disk. After a script from the HTTP cache has run
+once, its bytecode goes to `jscache` in the profile, keyed by the engine
+build, the URL and a SHA-256 of the source, and the next load decodes that in
+place of parsing. Private sessions have no such cache, and clearing the HTTP
+cache empties it. Search for `bytecode_cache`; `ZRO_NO_JSCACHE=1` turns it
+off. Warm loads, off against on: YouTube 3,008 against 2,019 ms, Twitch 2,359
+against 1,862, Roblox 2,595 against 2,255.
+
+Shared workers follow their owner documents (a worker ends when the last one
+goes away), and fonts of `@font-face` rules load when text first needs them,
+with `document.fonts` reporting them as in other browsers.
+
+`:has()` is supported (with `relative_selectors.rs` in servo-layout), as are
+the CSSOM side of container queries (`CSSContainerRule`), `scrollTop` with
+fractions no finer than 1/1024, and `content: none` for the computed style of
+a pseudo-element that does not exist.
+
+The `size` of an `<input>` is its intrinsic width and no longer a value for
+`width`, so it stretches in flex and grid containers and has room for its
+padding with `box-sizing: border-box`. A `<select>` is as wide as its longest
+option, and shows its arrow only while it has its native look.
+
 ## servo-script-bindings (`servo-script-bindings.diff`)
 
 The `loading` IDL attribute on `HTMLImageElement`, part of servo/servo#50809,
@@ -324,6 +346,16 @@ root's `viewBox` and `preserveAspectRatio` (`svg_fit`) and scale uniformly,
 aligned as asked, `meet` or `slice` (`svg_raster_transform`); `none`, or no
 `viewBox`, keeps the stretch, as the SVG rules say.
 
+Connections are opened ahead for `<link rel=preconnect>` and links the pointer
+rests on (`preconnect`), and closed again if nothing uses them. Requests that
+go to the same server at the same time wait for one connection and share it if
+it turns out to be HTTP/2; each used to make its own TLS handshake first.
+Nagle's algorithm is off. Windows takes 35-50 ms for the first certificate
+chain it builds in a process, so one is built at startup, of a public root
+(`isrg-root-x1.pem`) that needs no network. How the certificates of servers
+are checked has not changed. `responseStart` is set, which upstream leaves at
+0.
+
 ## servo-storage (`servo-storage.diff`)
 
 Private sessions (`--private`, no profile) leaked IndexedDB data into the
@@ -380,6 +412,12 @@ until the page drew, the canvas covered what is behind it with a black box
 (Stripe's page-sized hero canvas). `webrender_external_images.rs` locks such
 a canvas to a 1x1 transparent texture instead, made once, keeping
 WebRender's texture and unpack-buffer bindings.
+
+The scale of the display and the pinch zoom are two reference frames now.
+WebRender takes a transform that can be animated as identity when it snaps
+to device pixels, so with one frame for both everything was snapped to CSS
+pixels: at 150% scale thin borders went missing or came out uneven. Only the
+pinch zoom can be animated.
 
 ## servo-layout (`servo-layout.diff`)
 
@@ -475,6 +513,37 @@ Wikipedia article it ran 16 times while loading instead of 104, and not
 once for animation frames. A test page of twelve cases matches Chrome, as
 does a list that gets an item inserted later.
 
+Container queries (`container_queries.rs`), `-webkit-line-clamp`,
+`background-clip: text` (`display_list/text_clip.rs`) and precise
+invalidation of style when a stylesheet is added or removed: only elements
+that its selectors can match are styled again.
+
+Text is laid out on the pixels of the display. The ascent, descent and line
+gap of a font are each rounded to whole device pixels, and so is the leading
+above a line, which is how Chrome computes `line-height: normal`. Lines were
+up to half a pixel taller, which added up over a page.
+
+Form controls have the sizes, borders, fonts and spacing of Chrome's style
+sheet, and `appearance` is supported. The box and tick of a checkbox or radio
+button are pseudo-elements that go away with `appearance: none`. The borders
+of buttons and text fields count as 2px but are painted as a thin rounded
+line for as long as a page does not style them (`native_control`).
+
+Buttons and inputs sit on the line by the baseline of their text, whatever
+their `overflow`. `vertical-align: super` and `sub` move by a third and a
+fifth of the font size of the parent, and `text-top` and `text-bottom` align
+with its text, as in Chrome.
+
+`text-wrap: balance` looks for the narrowest lines that do not add another
+one, for two to six lines. It is not applied next to floats.
+
+The `<legend>` of a `<fieldset>` sits in its border (`fieldset.rs`), which
+the outlined text fields of Material UI are made with.
+
+A box that is hidden or clipped but was never scrolled has no compositor
+layer. Half-pixel edges all round the same way. A table cell keeps its
+vertical alignment when its content changes.
+
 ## servo-fonts (`servo-fonts.diff`)
 
 `src: local()` in `@font-face` matched the font family alone and took its
@@ -486,6 +555,18 @@ and others) and picks the family's face closest in width, style and weight
 (`local_face_distance`).
 
 `ShapedTextSlice::truncated_to_advance`, for `text-overflow`.
+
+`Helvetica`, `Times` and `Courier` stand for Arial, Times New Roman and
+Courier New where Windows has no font of that name.
+
+Metrics depend on the device pixel ratio (`for_device_pixel_ratio`); a change
+of it drops the fonts of the page. The generic `monospace` is Consolas, as in
+Chrome.
+
+## servo-layout-api (`servo-layout-api.diff`)
+
+The parts of the changes above that script and layout share: container sizes,
+which stylesheets changed, relative selectors and the size of text controls.
 
 ## stylo (`stylo.diff`)
 

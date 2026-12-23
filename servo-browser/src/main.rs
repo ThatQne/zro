@@ -256,6 +256,14 @@ impl WebViewDelegate for Delegate {
             self.popups.borrow_mut().push((parent.id(), request));
         }
     }
+    /// The link under the pointer changed: connect to its server while the user
+    /// decides, so a click does not wait for the connection. No request is
+    /// sent, and an unused connection closes after a few seconds.
+    fn notify_status_text_changed(&self, _: WebView, status: Option<String>) {
+        if let Some(url) = status.and_then(|s| Url::parse(&s).ok()) {
+            net::connector::preconnect_url(&url);
+        }
+    }
     fn request_navigation(&self, v: WebView, r: servo::NavigationRequest) {
         let scheme = r.url.scheme();
         if matches!(scheme, "https" | "http" | "about" | "data" | "blob") {
@@ -1355,6 +1363,10 @@ fn main() {
     // servo-config has no setting for. Layout draws them (zro patch, see
     // servo-layout `display_list/mask.rs`); icon sets use them for glyphs.
     stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+    // `text-wrap: balance`, which headings use.
+    stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+    // Pages turn the native look of controls off to draw their own.
+    stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
     // `text-overflow` (ellipsis on clipped lines): also parsed only with its
     // pref. Layout truncates lines for it (zro patch, servo-layout
     // `flow/inline/line.rs`, `apply_text_overflow`).
@@ -1363,6 +1375,16 @@ fn main() {
     // their pref. Layout works out the values (zro patch, servo-layout
     // `counters.rs`).
     stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
+    // `:has()`. Changes to the document restyle what depends on them through
+    // it (zro patch, servo-layout `relative_selectors.rs`).
+    stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+    // `display: -webkit-box`, which `-webkit-line-clamp` needs (zro patches,
+    // stylo `style_adjuster.rs` and servo-layout `flow/inline`).
+    stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
+    // `background-clip: text` and the property often used with it (zro patch,
+    // servo-layout `display_list/text_clip.rs`).
+    stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.webkit-text-fill-color.enabled", true);
     let el = EventLoop::with_user_event().build().unwrap();
     let mut app = App {
         browser: None,

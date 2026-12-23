@@ -61,6 +61,7 @@ servo-net = { path = "patches/servo-net" }
 servo-storage = { path = "patches/servo-storage" }
 servo-paint = { path = "patches/servo-paint" }
 servo-layout = { path = "patches/servo-layout" }
+servo-layout-api = { path = "patches/servo-layout-api" }
 servo-fonts = { path = "patches/servo-fonts" }
 # Web Animations: animations whose timing script drives (Element.animate()).
 stylo = { path = "patches/stylo" }

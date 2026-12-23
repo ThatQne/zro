@@ -1,0 +1,134 @@
+diff --git a/lib.rs b/lib.rs
+index 5df8560..a2a8f7e 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -21,7 +21,7 @@ mod writing_mode_ext;
+ use std::any::Any;
+ use std::rc::Rc;
+ use std::sync::Arc;
+-use std::sync::atomic::AtomicIsize;
++use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+ use std::thread::JoinHandle;
+ use std::time::Duration;
+ 
+@@ -78,7 +78,8 @@ use style::logical_geometry::WritingMode;
+ use style::properties::style_structs::Font;
+ use style::properties::{ComputedValues, PropertyId};
+ use style::selector_parser::{PseudoElement, RestyleDamage, Snapshot};
+-use style::stylesheets::{DocumentStyleSheet, Stylesheet};
++use style::invalidation::stylesheets::RuleChangeKind;
++use style::stylesheets::{CssRule, DocumentStyleSheet, Stylesheet};
+ use style::stylist::Stylist;
+ #[cfg(debug_assertions)]
+ use style::thread_state::{self, ThreadState};
+@@ -122,6 +123,48 @@ pub struct StyleData {
+ 
+     /// Information needed during parallel traversals.
+     pub parallel: DomParallelInfo,
++
++    /// zro: the size container queries see if this element is a query
++    /// container.
++    pub container_size: ContainerSize,
++}
++
++/// zro: the size of a query container's content box as of the last layout, or
++/// nothing if it has not been laid out.
++pub struct ContainerSize {
++    width: AtomicI32,
++    height: AtomicI32,
++}
++
++impl Default for ContainerSize {
++    fn default() -> Self {
++        Self {
++            width: AtomicI32::new(-1),
++            height: AtomicI32::new(-1),
++        }
++    }
++}
++
++impl MallocSizeOfTrait for ContainerSize {
++    fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
++        0
++    }
++}
++
++impl ContainerSize {
++    pub fn get(&self) -> euclid::default::Size2D<Option<Au>> {
++        let axis = |value: &AtomicI32| {
++            let value = value.load(Ordering::Relaxed);
++            (value >= 0).then_some(Au(value))
++        };
++        euclid::default::Size2D::new(axis(&self.width), axis(&self.height))
++    }
++
++    pub fn set(&self, size: euclid::default::Size2D<Option<Au>>) {
++        let value = |axis: Option<Au>| axis.map_or(-1, |axis| axis.0.max(0));
++        self.width.store(value(size.width), Ordering::Relaxed);
++        self.height.store(value(size.height), Ordering::Relaxed);
++    }
+ }
+ 
+ /// Information that we need stored in each DOM node.
+@@ -308,6 +351,30 @@ pub trait Layout {
+         before_stylesheet: Option<ServoArc<Stylesheet>>,
+     );
+ 
++    /// zro: Something about the document's stylesheets changed that the other
++    /// methods do not describe (a media list, a rule's text, an import that
++    /// loaded): all of their rules have to be looked at again. Adding and
++    /// removing sheets does not need this.
++    fn invalidate_stylesheets(&mut self);
++
++    /// zro: `rule` was added to or removed from the top level of `stylesheet`,
++    /// or its declarations changed. Only elements it can match are restyled.
++    fn stylesheet_rule_changed(
++        &mut self,
++        stylesheet: ServoArc<Stylesheet>,
++        rule: &CssRule,
++        change_kind: RuleChangeKind,
++    );
++
++    /// zro: the element `node` was inserted or is about to be removed. Marks
++    /// the elements whose style can depend on that through `:has()`, and the
++    /// way to them from the root element. Returns whether there are any.
++    fn mark_relative_selector_anchors(
++        &self,
++        node: TrustedNodeAddress,
++        change: RelativeSelectorChange,
++    ) -> bool;
++
+     /// Inform the layout that its ScriptThread is about to exit.
+     fn exit_now(&mut self);
+ 
+@@ -819,6 +886,19 @@ pub struct PendingRestyle {
+     pub damage: RestyleDamage,
+ }
+ 
++/// zro: how a change to the document can affect `:has()`. See
++/// [`Layout::mark_relative_selector_anchors`].
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum RelativeSelectorChange {
++    /// An element was inserted.
++    Inserted,
++    /// An element is about to be removed.
++    Removed,
++    /// An element is about to be removed, and it or something inside it has
++    /// attribute or state changes that styling has not processed.
++    RemovedWithPendingChanges,
++}
++
+ /// The type of fragment that a scroll root is created for.
+ ///
+ /// This can only ever grow to maximum 4 entries. That's because we cram the value of this enum
+@@ -1086,7 +1166,9 @@ pub struct TextAreaSize {
+     /// The number of rows in this `<textarea>`, which is used to determine
+     /// its intrinsic block size.
+     /// <https://html.spec.whatwg.org/multipage/#textarea-effective-height>
+-    pub rows: u32,
++    ///
++    /// zro: `None` for an `<input>`, which is as tall as its text.
++    pub rows: Option<u32>,
+     /// The number of columns in this `<textarea>`, which is used to determine
+     /// its intrinsic inline size.
+     /// <https://html.spec.whatwg.org/multipage/#textarea-effective-width>

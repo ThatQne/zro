@@ -1,8 +1,116 @@
+diff --git a/device/servo.rs b/device/servo.rs
+index 11c4029..421880b 100644
+--- a/device/servo.rs
++++ b/device/servo.rs
+@@ -512,14 +512,14 @@ impl Device {
+                 | SystemColor::Inactiveborder
+                 | SystemColor::Threeddarkshadow
+                 | SystemColor::Threedshadow
+-                | SystemColor::Windowframe => srgb(169, 169, 169),
++                | SystemColor::Windowframe => srgb(0, 0, 0),
+                 SystemColor::Buttonface
+                 // Deprecated system colors (CSS Color 4) mapped to Buttonface.
+                 | SystemColor::Buttonhighlight
+                 | SystemColor::Buttonshadow
+                 | SystemColor::Threedface
+                 | SystemColor::Threedhighlight
+-                | SystemColor::Threedlightshadow => srgb(220, 220, 220),
++                | SystemColor::Threedlightshadow => srgb(240, 240, 240),
+                 SystemColor::Buttontext => srgb(0, 0, 0),
+                 SystemColor::Canvas
+                 // Deprecated system colors (CSS Color 4) mapped to Canvas.
+@@ -544,7 +544,7 @@ impl Device {
+                 | SystemColor::Inactivecaptiontext => srgb(109, 109, 109),
+                 SystemColor::Highlight => srgb(0, 65, 198),
+                 SystemColor::Highlighttext => srgb(0, 0, 0),
+-                SystemColor::Mark => srgb(255, 235, 59),
++                SystemColor::Mark => srgb(255, 255, 0),
+                 SystemColor::Marktext => srgb(0, 0, 0),
+                 SystemColor::Selecteditem => srgb(0, 102, 204),
+                 SystemColor::Selecteditemtext => srgb(255, 255, 255),
+diff --git a/invalidation/element/invalidation_map.rs b/invalidation/element/invalidation_map.rs
+index c2c1ea5..3df4266 100644
+--- a/invalidation/element/invalidation_map.rs
++++ b/invalidation/element/invalidation_map.rs
+@@ -23,6 +23,7 @@ use selectors::parser::{Selector, SelectorIter};
+ use selectors::visitor::{SelectorListKind, SelectorVisitor};
+ use servo_arc::ThinArc;
+ use smallvec::SmallVec;
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ /// Mapping between (partial) CompoundSelectors (and the combinator to their
+ /// right) and the states and attributes they depend on.
+@@ -384,6 +385,16 @@ pub type TSStateDependencyMap = SelectorMap<TSStateDependency>;
+ /// Dependency mapping for * selectors.
+ pub type AnyDependencyMap = SmallVec<[Dependency; 1]>;
+ 
++/// zro: whether any stylesheet so far has a relative selector. Until one does,
++/// changes to the document are not checked for effects on `:has()`.
++static RELATIVE_SELECTORS_USED: AtomicBool = AtomicBool::new(false);
++
++/// Whether any stylesheet so far has a relative selector.
++#[inline]
++pub fn relative_selectors_used() -> bool {
++    RELATIVE_SELECTORS_USED.load(Ordering::Relaxed)
++}
++
+ /// A map to store invalidation dependencies specific to relative selectors.
+ /// This keeps a lot more data than the usual map, because any change can generate
+ /// upward traversals that need to be handled separately.
+@@ -1135,6 +1146,7 @@ impl<'a, 'b, 'c> SelectorVisitor for SelectorDependencyCollector<'a, 'b, 'c> {
+         }
+ 
+         self.additional_relative_selector_invalidation_map.used = true;
++        RELATIVE_SELECTORS_USED.store(true, Ordering::Relaxed);
+         for relative_selector in list {
+             // We can't cheat here like we do with other selector lists - the rightmost
+             // compound of a relative selector is not the subject of the invalidation.
+diff --git a/invalidation/stylesheets.rs b/invalidation/stylesheets.rs
+index 4dfaa8b..a2ce26b 100644
+--- a/invalidation/stylesheets.rs
++++ b/invalidation/stylesheets.rs
+@@ -184,6 +184,11 @@ impl StylesheetInvalidationSet {
+         debug!(" > style_fully_invalid: {}", self.style_fully_invalid);
+     }
+ 
++    /// Whether the whole tree has to be restyled.
++    pub fn is_fully_invalid(&self) -> bool {
++        self.style_fully_invalid || self.cascade_data_difference.layer_order_changed
++    }
++
+     /// Returns whether there's no invalidation to process.
+     pub fn is_empty(&self) -> bool {
+         !self.style_fully_invalid
 diff --git a/matching.rs b/matching.rs
-index 6055465..21dcb65 100644
+index 6055465..cc9d3cf 100644
 --- a/matching.rs
 +++ b/matching.rs
-@@ -750,7 +750,8 @@ trait PrivateMatchMethods: TElement {
+@@ -721,12 +721,18 @@ trait PrivateMatchMethods: TElement {
+             pseudo_element,
+         );
+ 
+-        let might_need_transitions_update = self.might_need_transitions_update(
+-            context,
+-            old_values.as_deref(),
+-            new_values,
+-            pseudo_element,
+-        );
++        // zro: nothing has shown the style this replaces if it is from before
++        // the size of a query container was known.
++        let might_need_transitions_update = !context
++            .shared
++            .traversal_flags
++            .contains(TraversalFlags::ForContainerSizes)
++            && self.might_need_transitions_update(
++                context,
++                old_values.as_deref(),
++                new_values,
++                pseudo_element,
++            );
+ 
+         if !needs_animations_update && !might_need_transitions_update && !self.may_have_animations()
+         {
+@@ -750,7 +756,8 @@ trait PrivateMatchMethods: TElement {
          // Starting animations is expensive, because we have to recalculate the style
          // for all the keyframes. We only want to do this if we think that there's a
          // chance that the animations really changed.
@@ -12,7 +120,7 @@ index 6055465..21dcb65 100644
              let mut resolver = StyleResolverForElement::new(
                  *self,
                  context,
-@@ -758,7 +759,15 @@ trait PrivateMatchMethods: TElement {
+@@ -758,7 +765,15 @@ trait PrivateMatchMethods: TElement {
                  PseudoElementResolution::IfApplicable,
              );
  
@@ -29,6 +137,60 @@ index 6055465..21dcb65 100644
                  *self,
                  &shared_context,
                  &new_values,
+diff --git a/properties/longhands.toml b/properties/longhands.toml
+index 1a8b5a5..ab99c4d 100644
+--- a/properties/longhands.toml
++++ b/properties/longhands.toml
+@@ -4279,14 +4279,12 @@ aliases = ["-webkit-box-direction"]
+ type = "BoxDirection"
+ initial = "computed::BoxDirection::Normal"
+ 
+-[-moz-box-orient]
+-struct = "xul"
+-engine = "gecko"
++[-webkit-box-orient]
++struct = "box"
+ spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-orient)"
+ animation_type = "discrete"
+ affects = "layout"
+ gecko_ffi_name = "mBoxOrient"
+-aliases = ["-webkit-box-orient"]
+ type = "BoxOrient"
+ initial = "computed::BoxOrient::Horizontal"
+ 
+diff --git a/properties/shorthands.rs b/properties/shorthands.rs
+index 34d3c1d..e944e79 100644
+--- a/properties/shorthands.rs
++++ b/properties/shorthands.rs
+@@ -518,7 +518,6 @@ pub mod border {
+     }
+ }
+ 
+-#[cfg(feature = "gecko")]
+ pub mod container {
+     use super::*;
+     pub use crate::properties::generated::shorthands::container::*;
+diff --git a/properties/shorthands.toml b/properties/shorthands.toml
+index 580db55..50e3ca8 100644
+--- a/properties/shorthands.toml
++++ b/properties/shorthands.toml
+@@ -209,7 +209,7 @@ spec = "https://wicg.github.io/overscroll-behavior/#overscroll-behavior-properti
+ kind = "two_properties"
+ 
+ [container]
+-engine = "gecko"
++servo_pref = "layout.css.container-queries.enabled"
+ sub_properties = ["container-name", "container-type"]
+ spec = "https://drafts.csswg.org/css-contain-3/#container-shorthand"
+ 
+@@ -556,7 +556,6 @@ spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke"
+ derive_serialize = true
+ 
+ [-webkit-line-clamp]
+-engine = "gecko"
+ flags = "IS_LEGACY_SHORTHAND ALLOWS_DISABLED_SUBPROPERTIES"
+ sub_properties = ["line-clamp"]
+ spec = "https://drafts.csswg.org/css-overflow-4/#webkit-line-clamp"
 diff --git a/servo/animation.rs b/servo/animation.rs
 index a5bf56c..3bc0a5d 100644
 --- a/servo/animation.rs
@@ -182,3 +344,322 @@ index a5bf56c..3bc0a5d 100644
          };
  
          // If we started with a negative delay, make sure we iterate the animation if
+diff --git a/sharing/checks.rs b/sharing/checks.rs
+index f0678fb..52c1ba9 100644
+--- a/sharing/checks.rs
++++ b/sharing/checks.rs
+@@ -9,6 +9,8 @@
+ use crate::bloom::StyleBloom;
+ use crate::context::SharedStyleContext;
+ use crate::dom::{TElement, TShadowRoot};
++#[cfg(feature = "servo")]
++use crate::computed_value_flags::ComputedValueFlags;
+ use crate::properties::ComputedValues;
+ use crate::sharing::{StyleSharingCandidate, StyleSharingTarget};
+ use crate::values::specified::TreeCountingFunction;
+@@ -52,6 +54,19 @@ where
+         return false;
+     }
+ 
++    // zro: cousins may be in different query containers, whose sizes differ
++    // even if their styles do not.
++    #[cfg(feature = "servo")]
++    if parent_data
++        .styles
++        .primary()
++        .flags
++        .contains(ComputedValueFlags::SELF_OR_ANCESTOR_HAS_SIZE_CONTAINER_TYPE)
++        && crate::stylesheets::container_rule::container_sizes_used()
++    {
++        return false;
++    }
++
+     true
+ }
+ 
+diff --git a/style_adjuster.rs b/style_adjuster.rs
+index 9aa2eee..819d051 100644
+--- a/style_adjuster.rs
++++ b/style_adjuster.rs
+@@ -159,27 +159,30 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+     /// This makes the element not be a flex container, with all that it
+     /// implies, but it should be safe. It matches blink, see
+     /// https://bugzilla.mozilla.org/show_bug.cgi?id=1786147#c10
+-    #[cfg(feature = "gecko")]
++    ///
++    /// zro: every -webkit-box becomes something layout knows: flow-root when it
++    /// is vertical, whose children stack the same way, and flex when it is
++    /// horizontal. Only the clamped ones keep their line-clamp.
+     fn adjust_for_webkit_line_clamp(&mut self) {
+-        use crate::properties::longhands::_moz_box_orient::computed_value::T as BoxOrient;
++        use crate::properties::longhands::_webkit_box_orient::computed_value::T as BoxOrient;
++        use crate::values::computed::LineClamp;
+         use crate::values::specified::box_::{DisplayInside, DisplayOutside};
+         let box_style = self.style.get_box();
+-        let line_clamp = box_style.get_line_clamp();
+-        if line_clamp.is_none() {
+-            return;
+-        }
+-
++        let clamps = !box_style.get_line_clamp().is_none();
+         let disp = *box_style.get_display();
+-        if disp.inside() != DisplayInside::WebkitBox
+-            || *self.style.get_xul().get__moz_box_orient() != BoxOrient::Vertical
+-        {
++        let is_box = disp.inside() == DisplayInside::WebkitBox;
++        let is_vertical = *box_style.get__webkit_box_orient() == BoxOrient::Vertical;
++        if clamps && !(is_box && is_vertical) {
++            self.style.mutate_box().set_line_clamp(LineClamp::none());
++        }
++        if !is_box {
+             return;
+         }
+-        let new_display = if disp.outside() == DisplayOutside::Block {
+-            Display::FlowRoot
+-        } else {
+-            debug_assert_eq!(disp.outside(), DisplayOutside::Inline);
+-            Display::InlineBlock
++        let new_display = match (disp.outside() == DisplayOutside::Block, is_vertical) {
++            (true, true) => Display::FlowRoot,
++            (false, true) => Display::InlineBlock,
++            (true, false) => Display::Flex,
++            (false, false) => Display::InlineFlex,
+         };
+         self.style
+             .mutate_box()
+@@ -776,6 +779,33 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+             .set_computed_justify_items(parent_justify_items.computed);
+     }
+ 
++    /// zro: the arrow of a `<select>` and the space around its text are `<span>`s
++    /// in its shadow tree which inherit its `appearance`. They are not shown when
++    /// a page turned the native look off.
++    #[cfg(feature = "servo")]
++    fn adjust_for_native_select_part<E>(&mut self, element: Option<E>)
++    where
++        E: TElement,
++    {
++        use crate::dom::TShadowRoot;
++        use crate::values::computed::Appearance;
++
++        if *self.style.get_box().get_appearance() != Appearance::None
++            || self.style.pseudo.is_some()
++        {
++            return;
++        }
++        let is_part = element.is_some_and(|element| {
++            element.local_name() == &*local_name!("span")
++                && element.containing_shadow().is_some_and(|shadow| {
++                    shadow.host().local_name() == &*local_name!("select")
++                })
++        });
++        if is_part {
++            self.style.mutate_box().set_display(Display::None);
++        }
++    }
++
+     /// If '-webkit-appearance' is 'menulist' on a <select> element then
+     /// the computed value of 'line-height' is 'normal'.
+     ///
+@@ -1073,7 +1103,6 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+         }
+         self.adjust_for_top_layer();
+         self.blockify_if_necessary(layout_parent_style, element);
+-        #[cfg(feature = "gecko")]
+         self.adjust_for_webkit_line_clamp();
+         self.adjust_for_position();
+         self.adjust_for_overflow();
+@@ -1088,6 +1117,8 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+         #[cfg(feature = "gecko")]
+         self.adjust_for_ruby(element);
+         self.adjust_for_appearance(element);
++        #[cfg(feature = "servo")]
++        self.adjust_for_native_select_part(element);
+         #[cfg(feature = "gecko")]
+         self.adjust_for_marker_pseudo(author_or_user_specified_properties);
+         if !try_tactic.is_empty() {
+diff --git a/style_resolver.rs b/style_resolver.rs
+index 03ac08e..968e507 100644
+--- a/style_resolver.rs
++++ b/style_resolver.rs
+@@ -601,6 +601,22 @@ where
+             &mut matching_context,
+         );
+ 
++        // zro: the box, tick and dot of a checkbox or radio button are drawn by
++        // pseudo-elements from our own stylesheet. They go away when a page sets
++        // `appearance: none`, and only then can it make its own.
++        #[cfg(feature = "servo")]
++        if matches!(*pseudo_element, PseudoElement::Before | PseudoElement::After)
++            && !applicable_declarations.is_empty()
++            && self.element.is_html_element()
++            && self.element.local_name() == &*local_name!("input")
++        {
++            let is_native =
++                *originating_element_style.get_box().get_appearance() != crate::values::computed::Appearance::None;
++            applicable_declarations.retain(|declaration| {
++                (declaration.level().origin().origin() == crate::stylesheets::Origin::UserAgent) == is_native
++            });
++        }
++
+         if applicable_declarations.is_empty() {
+             return None;
+         }
+diff --git a/stylesheet_set.rs b/stylesheet_set.rs
+index 8d758f1..00d7a20 100644
+--- a/stylesheet_set.rs
++++ b/stylesheet_set.rs
+@@ -581,6 +581,12 @@ where
+             .flat_map(|(c, o)| c.iter_mut().map(move |s| (s, o)))
+     }
+ 
++    /// zro: how much of the author sheets' data the next flush can keep, for
++    /// the log.
++    pub fn author_data_validity(&self) -> DataValidity {
++        self.collections.borrow_for_origin(&Origin::Author).data_validity
++    }
++
+     /// Mark the stylesheets for the specified origin as dirty, because
+     /// something external may have invalidated it.
+     pub fn force_dirty(&mut self, origins: OriginSet) {
+diff --git a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
+index 7e5f712..5b22259 100644
+--- a/stylesheets/container_rule.rs
++++ b/stylesheets/container_rule.rs
+@@ -32,9 +32,29 @@ use selectors::kleene_value::KleeneValue;
+ use selectors::matching::ElementSelectorFlags;
+ use servo_arc::Arc;
+ use std::fmt::{self, Write};
++use std::sync::atomic::{AtomicBool, Ordering};
+ use style_traits::arc_slice::ArcSlice;
+ use style_traits::{CssStringWriter, CssWriter, ParseError, StyleParseErrorKind, ToCss};
+ 
++/// zro: whether anything parsed so far depends on the size of a container: a
++/// size query or a container unit. Until something does, layout does not look
++/// for containers whose size changed.
++static CONTAINER_SIZES_USED: AtomicBool = AtomicBool::new(false);
++
++/// Called when a size query or a container unit is parsed.
++#[inline]
++pub fn note_container_sizes_used() {
++    if !CONTAINER_SIZES_USED.load(Ordering::Relaxed) {
++        CONTAINER_SIZES_USED.store(true, Ordering::Relaxed);
++    }
++}
++
++/// Whether any style may depend on the size of a container.
++#[inline]
++pub fn container_sizes_used() -> bool {
++    CONTAINER_SIZES_USED.load(Ordering::Relaxed)
++}
++
+ /// A container rule.
+ #[derive(Debug, ToShmem)]
+ pub struct ContainerRule {
+@@ -240,6 +260,9 @@ impl ContainerCondition {
+         let flags = condition
+             .as_ref()
+             .map_or(FeatureFlags::empty(), |c| c.cumulative_flags());
++        if !flags.container_axes().is_empty() {
++            note_container_sizes_used();
++        }
+         Ok(Self {
+             name,
+             condition,
+diff --git a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
+index f662718..53a84bd 100644
+--- a/stylesheets/rule_parser.rs
++++ b/stylesheets/rule_parser.rs
+@@ -282,7 +282,7 @@ impl AtRuleType {
+             "counter-style" if cfg!(feature = "gecko") => Self::CounterStyle,
+             "media" => Self::Media,
+             "custom-media" if crate::pref!("layout.css.custom-media.enabled") => Self::CustomMedia,
+-            "container" if cfg!(feature = "gecko") => Self::Container,
++            "container" if crate::pref!("layout.css.container-queries.enabled", gecko = true) => Self::Container,
+             "supports" => Self::Supports,
+             "keyframes" => Self::Keyframes(None),
+             "-webkit-keyframes" => Self::Keyframes(Some(VendorPrefix::WebKit)),
+diff --git a/stylist.rs b/stylist.rs
+index 94952df..3033447 100644
+--- a/stylist.rs
++++ b/stylist.rs
+@@ -1097,6 +1097,8 @@ impl Stylist {
+         }
+ 
+         self.num_rebuilds += 1;
++        let start = std::time::Instant::now();
++        let author = self.stylesheets.author_data_validity();
+ 
+         let cascade_data = &self.cascade_data;
+         let (flusher, mut invalidations) = self.stylesheets.flush(&self.device, guards, |origin| {
+@@ -1116,6 +1118,14 @@ impl Stylist {
+             });
+ 
+         self.rebuild_initial_values_for_custom_properties();
++        debug!(
++            target: "zro::stylist",
++            "Flushed: author sheets {:?}, {} selectors, {} us; {}",
++            author,
++            self.num_selectors(),
++            start.elapsed().as_micros(),
++            if invalidations.is_fully_invalid() { "restyling all" } else { "restyling matches" },
++        );
+         invalidations
+     }
+ 
+diff --git a/traversal_flags.rs b/traversal_flags.rs
+index 5497204..0d35886 100644
+--- a/traversal_flags.rs
++++ b/traversal_flags.rs
+@@ -27,6 +27,12 @@ bitflags! {
+         /// when we have other non-throttled work to do. With this flag, we
+         /// unconditionally tick and process them.
+         const FlushThrottledAnimations = 1 << 8;
++        /// zro: Servo only. The document was just styled and laid out, and is
++        /// styled again because the size of a query container turned out
++        /// different. The styles this replaces were never shown, so changes
++        /// from them do not start transitions.
++        #[cfg(feature = "servo")]
++        const ForContainerSizes = 1 << 9;
+ 
+     }
+ }
+diff --git a/values/specified/length.rs b/values/specified/length.rs
+index cd5f2e8..6e3b03e 100644
+--- a/values/specified/length.rs
++++ b/values/specified/length.rs
+@@ -124,6 +124,15 @@ pub enum LengthUnit {
+     ServoCharacterWidth,
+ }
+ 
++/// Whether to accept container units, noting that they are used if so.
++fn container_units_enabled() -> bool {
++    if !crate::pref!("layout.css.container-queries.enabled", gecko = true) {
++        return false;
++    }
++    crate::stylesheets::container_rule::note_container_sizes_used();
++    true
++}
++
+ impl LengthUnit {
+     /// Returns the length unit for the given string.
+     #[inline]
+@@ -188,12 +197,12 @@ impl LengthUnit {
+             "dvi" if !in_page_rule => Self::Dvi,
+             // Container query lengths. Inherit the limitation from viewport units since
+             // we may fall back to them.
+-            "cqw" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqw,
+-            "cqh" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqh,
+-            "cqi" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqi,
+-            "cqb" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqb,
+-            "cqmin" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqmin,
+-            "cqmax" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqmax,
++            "cqw" if !in_page_rule && container_units_enabled() => Self::Cqw,
++            "cqh" if !in_page_rule && container_units_enabled() => Self::Cqh,
++            "cqi" if !in_page_rule && container_units_enabled() => Self::Cqi,
++            "cqb" if !in_page_rule && container_units_enabled() => Self::Cqb,
++            "cqmin" if !in_page_rule && container_units_enabled() => Self::Cqmin,
++            "cqmax" if !in_page_rule && container_units_enabled() => Self::Cqmax,
+             _ => return Err(()),
+         })
+     }

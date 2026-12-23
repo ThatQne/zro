@@ -1,8 +1,146 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 15a76f5..2d855b4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -212,6 +212,9 @@ version = "0.25.0"
+ [dependencies.stylo_atoms]
+ version = "0.25.0"
+ 
++[dependencies.stylo_dom]
++version = "0.25.0"
++
+ [dependencies.stylo_traits]
+ version = "0.25.0"
+ 
+diff --git a/container_queries.rs b/container_queries.rs
+new file mode 100644
+index 0000000..10f2ff1
+--- /dev/null
++++ b/container_queries.rs
+@@ -0,0 +1,99 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: container size queries and units
++//! (<https://drafts.csswg.org/css-conditional-5/#container-queries>).
++//!
++//! Styles inside a query container depend on the size layout gives it. Each
++//! container keeps the size it had in the last layout, which style resolution
++//! reads. After a layout, [`update_sizes`] compares the kept sizes with the new
++//! ones; the contents of containers that changed are then styled and laid out
++//! again before anything is shown. Size containment (see
++//! `StyleExt::has_inline_size_containment`) means the contents do not affect
++//! the axis that is queried, so one more pass is enough for each level of
++//! nesting.
++
++use euclid::default::Size2D;
++use layout_api::{DangerousStyleElement, LayoutElement, LayoutNode};
++use script::layout_dom::ServoLayoutNode;
++use style::dom::TElement;
++use style::invalidation::element::restyle_hints::RestyleHint;
++use style::values::computed::ContainerType;
++
++use crate::dom::NodeExt;
++
++/// How often a document is laid out again for the sizes of its containers.
++/// Containers nested deeper than this show the style for their size a frame
++/// late.
++pub(crate) const MAX_PASSES: usize = 6;
++
++/// Records the size of every query container below `node`. The contents of
++/// those whose size changed are marked for restyling. Returns whether there
++/// are any.
++pub(crate) fn update_sizes(node: ServoLayoutNode<'_>) -> bool {
++    let mut changed = false;
++    if let Some(element) = node.as_element() {
++        let Some(style_data) = element.style_data() else {
++            return false;
++        };
++        let container_type = {
++            let element_data = element.element_data();
++            let Some(style) = element_data.styles.get_primary() else {
++                return false;
++            };
++            if style.get_box().display.is_none() {
++                return false;
++            }
++            (*style.get_box().get_container_type(), style.writing_mode)
++        };
++        let (container_type, writing_mode) = container_type;
++        if container_type.is_size_container_type() {
++            let size = node
++                .with_fragments(|fragments| {
++                    let fragment = fragments.first()?;
++                    Some(fragment.base()?.rect().size)
++                })
++                .flatten();
++            let both = container_type.intersects(ContainerType::SIZE);
++            let new = Size2D::new(
++                size.filter(|_| both || writing_mode.is_horizontal())
++                    .map(|size| size.width),
++                size.filter(|_| both || !writing_mode.is_horizontal())
++                    .map(|size| size.height),
++            );
++            if new != style_data.container_size.get() {
++                style_data.container_size.set(new);
++                mark_contents(node);
++                changed = true;
++            }
++        }
++    }
++    for child in node.flat_tree_children() {
++        changed |= update_sizes(child);
++    }
++    changed
++}
++
++/// Marks everything inside `container` for restyling, and the way to it.
++#[expect(unsafe_code)]
++fn mark_contents(container: ServoLayoutNode<'_>) {
++    let Some(element) = container.as_element() else {
++        return;
++    };
++    element
++        .element_data_mut()
++        .hint
++        .insert(RestyleHint::restyle_subtree());
++    let mut parent = unsafe { container.dangerous_flat_tree_parent() };
++    while let Some(ancestor) = parent {
++        if let Some(element) = ancestor.as_element() {
++            let style_element = unsafe { element.dangerous_style_element() };
++            if style_element.has_dirty_descendants() {
++                break;
++            }
++            unsafe { style_element.set_dirty_descendants() };
++        }
++        parent = unsafe { ancestor.dangerous_flat_tree_parent() };
++    }
++}
+diff --git a/containing_block.rs b/containing_block.rs
+index 4560b69..8643395 100644
+--- a/containing_block.rs
++++ b/containing_block.rs
+@@ -234,6 +234,14 @@ pub(crate) struct ContainingBlock<'a> {
+ }
+ 
+ impl ContainingBlock<'_> {
++    /// zro: how many lines of content `-webkit-line-clamp` leaves here, if it
++    /// applies.
++    #[inline]
++    pub fn line_clamp(&self) -> Option<usize> {
++        let lines = *self.style.get_box().line_clamp.max_lines.lines_value()?;
++        usize::try_from(lines.0).ok()
++    }
++
+     #[inline]
+     pub fn inline_size(&self) -> Au {
+         self.size.inline_size
 diff --git a/context.rs b/context.rs
-index 4918a59..d01e747 100644
+index 4918a59..97c68d6 100644
 --- a/context.rs
 +++ b/context.rs
-@@ -63,6 +63,10 @@ pub(crate) struct LayoutContext<'a> {
+@@ -63,6 +63,14 @@ pub(crate) struct LayoutContext<'a> {
  
      /// The device dimensions on which this layout is running, in device pixels.
      pub device_size: Size2D<f32, DevicePixel>,
@@ -10,10 +148,14 @@ index 4918a59..d01e747 100644
 +    /// zro: counter values for this layout (`counters.rs`), set after styling
 +    /// and before box construction.
 +    pub counters: std::sync::OnceLock<std::sync::Arc<crate::counters::CounterMap>>,
++
++    /// zro: whether to build every box again, as the text in them was shaped
++    /// with fonts whose metrics have changed since.
++    pub rebuild_all_boxes: bool,
  }
  
  impl LayoutContext<'_> {
-@@ -140,6 +144,9 @@ pub(crate) struct ImageResolver {
+@@ -140,6 +148,9 @@ pub(crate) struct ImageResolver {
  
      /// The current animation timeline value used to properly initialize animating images.
      pub animation_timeline_value: f64,
@@ -790,7 +932,7 @@ index 0000000..30bd918
 +    }
 +}
 diff --git a/display_list/background.rs b/display_list/background.rs
-index 1cd6b26..4e0e0bc 100644
+index 1cd6b26..369cb61 100644
 --- a/display_list/background.rs
 +++ b/display_list/background.rs
 @@ -30,11 +30,11 @@ pub(super) struct BackgroundLayer {
@@ -810,7 +952,38 @@ index 1cd6b26..4e0e0bc 100644
  }
  
  pub(crate) fn get_cyclic<T>(values: &[T], layer_index: usize) -> &T {
-@@ -293,7 +293,7 @@ pub(super) fn layout_layer(
+@@ -78,6 +78,16 @@ impl<'a> BackgroundPainter<'a> {
+         }
+     }
+ 
++    /// zro: whether the background layer only shows where there is text.
++    pub(super) fn clips_to_text(&self, layer_index: usize) -> bool {
++        self.painting_area_override.is_none() &&
++            self.positioning_area_override.is_none() &&
++            get_cyclic(
++                &self.style.get_background().background_clip.0,
++                layer_index,
++            ) == &Clip::Text
++    }
++
+     fn clip(
+         &self,
+         fragment_builder: &'a super::BuilderForBoxFragment,
+@@ -104,10 +114,11 @@ impl<'a> BackgroundPainter<'a> {
+             Clip::PaddingBox => {
+                 fragment_builder.padding_edge_clip(builder, state, force_clip_creation)
+             },
+-            Clip::BorderBox => {
++            // zro: for `text`, `text_clip` clips to the text as well.
++            Clip::BorderBox | Clip::Text => {
+                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
+             },
+-            Clip::BorderArea | Clip::Text => unreachable!("Should be disabled behind a pref"),
++            Clip::BorderArea => unreachable!("Should be disabled behind a pref"),
+         }
+     }
+ 
+@@ -293,7 +304,7 @@ pub(super) fn layout_layer(
  
  /// Abstract over the horizontal or vertical dimension
  /// Coordinates (0, 0) for the purpose of this function are the positioning area’s origin.
@@ -894,6 +1067,32 @@ index ee62192..e535242 100644
  fn compute_shape_radius_for_circle(
      center: LayoutPoint,
      radius: &GenericShapeRadius<LengthPercentage>,
+diff --git a/display_list/conversions.rs b/display_list/conversions.rs
+index fe30df4..2954427 100644
+--- a/display_list/conversions.rs
++++ b/display_list/conversions.rs
+@@ -86,10 +86,20 @@ impl ToWebRender for ComputedTransformStyle {
+     }
+ }
+ 
++/// zro: WebRender rounds the edges of boxes to device pixels. At display scales
++/// like 150% many edges are right between two, and whether an edge came out just
++/// below or above that was up to the last bit of the calculation: borders went
++/// missing under the content next to them. This much, a fraction of the
++/// smallest step layout can make, has all of them round the same way, up.
++const SNAPPING_BIAS: f32 = 1.0 / 512.0;
++
+ impl ToWebRender for PhysicalPoint<Au> {
+     type Type = units::LayoutPoint;
+     fn to_webrender(&self) -> Self::Type {
+-        units::LayoutPoint::new(self.x.to_f32_px(), self.y.to_f32_px())
++        units::LayoutPoint::new(
++            self.x.to_f32_px() + SNAPPING_BIAS,
++            self.y.to_f32_px() + SNAPPING_BIAS,
++        )
+     }
+ }
+ 
 diff --git a/display_list/gradient.rs b/display_list/gradient.rs
 index 1cee3e8..f47ff2c 100644
 --- a/display_list/gradient.rs
@@ -1071,10 +1270,10 @@ index 1cee3e8..f47ff2c 100644
  fn conic_gradient_items_to_color_stops(
 diff --git a/display_list/mask.rs b/display_list/mask.rs
 new file mode 100644
-index 0000000..68a58ab
+index 0000000..765d3ae
 --- /dev/null
 +++ b/display_list/mask.rs
-@@ -0,0 +1,1083 @@
+@@ -0,0 +1,1134 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -1252,8 +1451,8 @@ index 0000000..68a58ab
 +/// One mask layer, placed in device pixels of the mask bitmap.
 +struct Layer {
 +    source: Option<RasterImage>,
-+    /// A drawn gradient tile: premultiplied RGBA8 pixels, width and height.
-+    pixels: Option<(Vec<u8>, usize, usize)>,
++    /// A gradient source: the tile's size in layout pixels, then in pixels.
++    gradient: Option<(ResolvedGradient, LayoutSize, usize, usize)>,
 +    mode: MaskMode,
 +    composite: MaskComposite,
 +    /// Top-left corner of the first tile, in bitmap pixels.
@@ -1406,7 +1605,7 @@ index 0000000..68a58ab
 +            };
 +            let empty_layer = |composite| Layer {
 +                source: None,
-+                pixels: None,
++                gradient: None,
 +                mode,
 +                composite,
 +                origin: (0.0, 0.0),
@@ -1474,21 +1673,18 @@ index 0000000..68a58ab
 +                }
 +            };
 +
-+            let mut pixels = None;
++            let mut gradient = None;
 +            let source = match &cached_image {
 +                None => {
-+                    let Image::Gradient(gradient) = image else {
++                    let Image::Gradient(image) = image else {
 +                        return None;
 +                    };
-+                    let resolved = gradient::resolve(&style, gradient, tile);
++                    let resolved = gradient::resolve(&style, image, tile);
 +                    let width = (tile.width * scale).round().clamp(1.0, 4096.0) as usize;
 +                    let height = (tile.height * scale).round().clamp(1.0, 4096.0) as usize;
 +                    hash_gradient(&resolved, &mut recipe);
-+                    pixels = Some((
-+                        draw_gradient(&resolved, tile, width, height),
-+                        width,
-+                        height,
-+                    ));
++                    // Drawn only if the mask is not there yet.
++                    gradient = Some((resolved, tile, width, height));
 +                    None
 +                },
 +                Some(CachedImage::Raster(raster)) => Some((**raster).clone()),
@@ -1518,7 +1714,7 @@ index 0000000..68a58ab
 +                ),
 +                clip: to_bitmap(&clip_rect),
 +                source,
-+                pixels,
++                gradient,
 +            };
 +            index.hash(&mut recipe);
 +            match &layer.source {
@@ -1526,7 +1722,7 @@ index 0000000..68a58ab
 +                    Some(key) => key.hash(&mut recipe),
 +                    None => (Arc::as_ptr(&source.bytes) as usize).hash(&mut recipe),
 +                },
-+                None if layer.pixels.is_some() => {},
++                None if layer.gradient.is_some() => {},
 +                None => u64::MAX.hash(&mut recipe),
 +            }
 +            (layer.mode as u8, layer.composite as u8).hash(&mut recipe);
@@ -1622,38 +1818,76 @@ index 0000000..68a58ab
 +fn draw_mask(size: DeviceIntSize, layers: &[Layer]) -> Vec<u8> {
 +    let (width, height) = (size.width as usize, size.height as usize);
 +    let mut coverage = vec![0f32; width * height];
-+    for (position, layer) in layers.iter().rev().enumerate() {
++    let gradients: Vec<_> = layers
++        .iter()
++        .map(|layer| {
++            let (gradient, tile, width, height) = layer.gradient.as_ref()?;
++            // One row or column says it all for a gradient along an axis.
++            let (width, height) = match gradient.shape {
++                GradientShape::Linear { start, end } if start.y == end.y => (*width, 1),
++                GradientShape::Linear { start, end } if start.x == end.x => (1, *height),
++                _ => (*width, *height),
++            };
++            Some((
++                draw_gradient(gradient, *tile, width, height),
++                width,
++                height,
++            ))
++        })
++        .collect();
++    let frames: Vec<Option<SourcePixels>> = layers
++        .iter()
++        .zip(&gradients)
++        .map(|(layer, gradient)| {
++            let frame = layer
++                .source
++                .as_ref()
++                .map(|source| {
++                    let frame = source.first_frame();
++                    SourcePixels {
++                        bytes: frame.bytes,
++                        width: frame.width as usize,
++                        height: frame.height as usize,
++                        format: source.format,
++                    }
++                })
++                .or_else(|| {
++                    gradient
++                        .as_ref()
++                        .map(|(bytes, width, height)| SourcePixels {
++                            bytes,
++                            width: *width,
++                            height: *height,
++                            format: PixelFormat::RGBA8,
++                        })
++                });
++            frame.filter(|frame| frame.width > 0 && frame.height > 0)
++        })
++        .collect();
++
++    // Whether each layer is the same all along the given axis.
++    // Samples are taken at the middle of pixels.
++    let fills = |from: f32, to: f32, length: usize| from <= 0.5 && to > length as f32 - 0.5;
++    let same_down = layers.iter().zip(&frames).all(|(layer, frame)| {
++        frame.as_ref().is_some_and(|frame| frame.height == 1) &&
++            fills(layer.origin.1, layer.origin.1 + layer.tile.1, height) &&
++            fills(layer.clip.1, layer.clip.3, height)
++    });
++    let same_across = layers.iter().zip(&frames).all(|(layer, frame)| {
++        frame.as_ref().is_some_and(|frame| frame.width == 1) &&
++            fills(layer.origin.0, layer.origin.0 + layer.tile.0, width) &&
++            fills(layer.clip.0, layer.clip.2, width)
++    });
++    let rows = if same_down { 1 } else { height };
++    let columns = if same_across { 1 } else { width };
++
++    for (position, (layer, frame)) in layers.iter().zip(&frames).rev().enumerate() {
 +        let bottom = position == 0;
-+        let frame = layer
-+            .source
-+            .as_ref()
-+            .map(|source| {
-+                let frame = source.first_frame();
-+                SourcePixels {
-+                    bytes: frame.bytes,
-+                    width: frame.width as usize,
-+                    height: frame.height as usize,
-+                    format: source.format,
-+                }
-+            })
-+            .or_else(|| {
-+                layer
-+                    .pixels
-+                    .as_ref()
-+                    .map(|(bytes, width, height)| SourcePixels {
-+                        bytes,
-+                        width: *width,
-+                        height: *height,
-+                        format: PixelFormat::RGBA8,
-+                    })
-+            });
-+        for y in 0..height {
-+            for x in 0..width {
-+                let source = match &frame {
-+                    Some(frame) if frame.width > 0 && frame.height > 0 => {
-+                        layer.sample(frame, x as f32 + 0.5, y as f32 + 0.5) / 255.0
-+                    },
-+                    _ => 0.0,
++        for y in 0..rows {
++            for x in 0..columns {
++                let source = match frame {
++                    Some(frame) => layer.sample(frame, x as f32 + 0.5, y as f32 + 0.5) / 255.0,
++                    None => 0.0,
 +                };
 +                let below = &mut coverage[y * width + x];
 +                *below = if bottom {
@@ -1669,6 +1903,17 @@ index 0000000..68a58ab
 +                    }
 +                };
 +            }
++        }
++    }
++    if same_across {
++        for row in coverage.chunks_exact_mut(width).take(rows) {
++            let value = row[0];
++            row.fill(value);
++        }
++    }
++    if same_down {
++        for y in 1..height {
++            coverage.copy_within(0..width, y * width);
 +        }
 +    }
 +    coverage
@@ -1697,13 +1942,11 @@ index 0000000..68a58ab
 +    }
 +}
 +
-+/// Draws one gradient tile of `tile` layout pixels at `width` by `height`
-+/// pixels, as premultiplied RGBA8.
-+fn draw_gradient(gradient: &ResolvedGradient, tile: LayoutSize, width: usize, height: usize) -> Vec<u8> {
++/// The colour of `gradient` at `p`, a point in its tile, as premultiplied RGBA.
++pub(super) fn gradient_colour(gradient: &ResolvedGradient, p: LayoutPoint) -> [f32; 4] {
 +    let stops = &gradient.stops;
-+    let mut out = vec![0u8; width * height * 4];
 +    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
-+        return out;
++        return [0.0; 4];
 +    };
 +    let (first, last) = (first.offset, last.offset);
 +    let premultiplied = |stop: &wr::GradientStop| {
@@ -1731,36 +1974,43 @@ index 0000000..68a58ab
 +        }
 +        premultiplied(&stops[stops.len() - 1])
 +    };
++    let t = match gradient.shape {
++        GradientShape::Linear { start, end } => {
++            let line = end - start;
++            let length = line.square_length();
++            if length > 0.0 {
++                (p - start).dot(line) / length
++            } else {
++                0.0
++            }
++        },
++        GradientShape::Radial { center, radii } => {
++            if radii.width > 0.0 && radii.height > 0.0 {
++                let d = p - center;
++                ((d.x / radii.width).powi(2) + (d.y / radii.height).powi(2)).sqrt()
++            } else {
++                last
++            }
++        },
++        GradientShape::Conic { center, angle } => {
++            let d = p - center;
++            // 0 points up and angles run clockwise, as for `conic-gradient()`.
++            let turn = d.x.atan2(-d.y) - angle;
++            turn.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU
++        },
++    };
++    colour_at(t)
++}
++
++/// Draws one gradient tile of `tile` layout pixels at `width` by `height`
++/// pixels, as premultiplied RGBA8.
++fn draw_gradient(gradient: &ResolvedGradient, tile: LayoutSize, width: usize, height: usize) -> Vec<u8> {
++    let mut out = vec![0u8; width * height * 4];
 +    let (sx, sy) = (tile.width / width as f32, tile.height / height as f32);
 +    for y in 0..height {
 +        for x in 0..width {
 +            let p = LayoutPoint::new((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy);
-+            let t = match gradient.shape {
-+                GradientShape::Linear { start, end } => {
-+                    let line = end - start;
-+                    let length = line.square_length();
-+                    if length > 0.0 {
-+                        (p - start).dot(line) / length
-+                    } else {
-+                        0.0
-+                    }
-+                },
-+                GradientShape::Radial { center, radii } => {
-+                    if radii.width > 0.0 && radii.height > 0.0 {
-+                        let d = p - center;
-+                        ((d.x / radii.width).powi(2) + (d.y / radii.height).powi(2)).sqrt()
-+                    } else {
-+                        last
-+                    }
-+                },
-+                GradientShape::Conic { center, angle } => {
-+                    let d = p - center;
-+                    // 0 points up and angles run clockwise, as for `conic-gradient()`.
-+                    let turn = d.x.atan2(-d.y) - angle;
-+                    turn.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU
-+                },
-+            };
-+            let colour = colour_at(t);
++            let colour = gradient_colour(gradient, p);
 +            let at = (y * width + x) * 4;
 +            for i in 0..4 {
 +                out[at + i] = (colour[i] * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -2159,10 +2409,30 @@ index 0000000..68a58ab
 +    }
 +}
 diff --git a/display_list/mod.rs b/display_list/mod.rs
-index 2a4a536..f197ebd 100644
+index 2a4a536..22f996f 100644
 --- a/display_list/mod.rs
 +++ b/display_list/mod.rs
-@@ -75,12 +75,14 @@ mod clip;
+@@ -13,7 +13,9 @@ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Ve
+ use fonts::{FontMetrics, ShapedTextSlice};
+ use gradient::WebRenderGradient;
+ use layout_api::ReflowStatistics;
+-use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
++use paint_api::display_list::{
++    PaintDisplayListInfo, ScrollType, ScrollableNodeInfo, SpatialTreeNodeInfo,
++};
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::id::{PipelineId, ScrollTreeNodeId};
+@@ -34,7 +36,7 @@ use style::properties::longhands::visibility::computed_value::T as Visibility;
+ use style::properties::style_structs::Border;
+ use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
+ use style::values::computed::{
+-    BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
++    Appearance, BorderImageSideWidth, BorderImageWidth, BorderStyle, Image, LengthPercentage,
+     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
+ };
+ use style::values::generics::NonNegative;
+@@ -75,12 +77,15 @@ mod clip;
  mod conversions;
  mod gradient;
  mod hit_test;
@@ -2171,13 +2441,14 @@ index 2a4a536..f197ebd 100644
  mod paint_traversal;
  mod painted_region;
  mod stacking_context;
++mod text_clip;
  
  pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 +pub(crate) use mask::MaskImages;
  pub(crate) use paint_timing_handler::{
      ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
  };
-@@ -154,6 +156,10 @@ pub(crate) struct DisplayListBuilder<'a> {
+@@ -154,6 +159,10 @@ pub(crate) struct DisplayListBuilder<'a> {
      /// Glyphs of the text fragment being built, reused across fragments to avoid
      /// an allocation per fragment.
      glyph_buffer: Vec<GlyphInstance>,
@@ -2188,7 +2459,7 @@ index 2a4a536..f197ebd 100644
  }
  
  struct InspectorHighlight {
-@@ -194,6 +200,51 @@ impl InspectorHighlight {
+@@ -194,6 +203,51 @@ impl InspectorHighlight {
      }
  }
  
@@ -2240,7 +2511,7 @@ index 2a4a536..f197ebd 100644
  impl DisplayListBuilder<'_> {
      #[expect(clippy::too_many_arguments)]
      pub(crate) fn build(
-@@ -206,6 +257,7 @@ impl DisplayListBuilder<'_> {
+@@ -206,6 +260,7 @@ impl DisplayListBuilder<'_> {
          paint_timing_handler: &mut PaintTimingHandler,
          reflow_statistics: &mut ReflowStatistics,
          frame_focused: bool,
@@ -2248,7 +2519,7 @@ index 2a4a536..f197ebd 100644
      ) -> BuiltDisplayList {
          // Build the rest of the display list which inclues all of the WebRender primitives.
          let paint_info = &mut stacking_context_tree.paint_info;
-@@ -235,6 +287,7 @@ impl DisplayListBuilder<'_> {
+@@ -235,6 +290,7 @@ impl DisplayListBuilder<'_> {
          };
  
          let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
@@ -2256,7 +2527,7 @@ index 2a4a536..f197ebd 100644
          let mut builder = DisplayListBuilder {
              fragment_tree,
              current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
-@@ -252,6 +305,7 @@ impl DisplayListBuilder<'_> {
+@@ -252,6 +308,7 @@ impl DisplayListBuilder<'_> {
              shell_background_color,
              frame_focused,
              glyph_buffer: Vec::new(),
@@ -2264,7 +2535,48 @@ index 2a4a536..f197ebd 100644
          };
  
          // Clear any caret color from previous display list constructions.
-@@ -499,6 +553,7 @@ impl DisplayListBuilder<'_> {
+@@ -322,7 +379,27 @@ impl DisplayListBuilder<'_> {
+         mapping.push(SpatialId::root_reference_frame(self.pipeline_id()));
+         mapping.push(SpatialId::root_scroll_node(self.pipeline_id()));
+ 
+-        for node in scroll_tree.nodes.iter().skip(2) {
++        // zro: WebRender keeps what is inside a scroll frame in a layer of its own,
++        // even when nothing can scroll it. Most boxes that clip their overflow
++        // are never scrolled, so they are only scroll frames for WebRender once
++        // they are, or when something sticks to them.
++        let mut has_sticky_content = vec![false; scroll_tree.nodes.len()];
++        for node in &scroll_tree.nodes {
++            if !matches!(node.info, SpatialTreeNodeInfo::Sticky(..)) {
++                continue;
++            }
++            let mut ancestor = node.parent;
++            while let Some(id) = ancestor {
++                let ancestor_node = &scroll_tree.nodes[id.index];
++                if matches!(ancestor_node.info, SpatialTreeNodeInfo::Scroll(..)) {
++                    has_sticky_content[id.index] = true;
++                    break;
++                }
++                ancestor = ancestor_node.parent;
++            }
++        }
++
++        for (index, node) in scroll_tree.nodes.iter().enumerate().skip(2) {
+             let parent_scroll_node_id = node
+                 .parent
+                 .expect("Should have already added root reference frame");
+@@ -342,6 +419,11 @@ impl DisplayListBuilder<'_> {
+                     self.wr().pop_reference_frame();
+                     spatial_id
+                 },
++                SpatialTreeNodeInfo::Scroll(info)
++                    if !has_sticky_content[index] && !may_be_scrolled(info) =>
++                {
++                    *parent_spatial_node_id
++                },
+                 SpatialTreeNodeInfo::Scroll(info) => {
+                     self.wr().define_scroll_frame(
+                         *parent_spatial_node_id,
+@@ -499,6 +581,7 @@ impl DisplayListBuilder<'_> {
          let mix_blend_mode;
          let mut filters: Vec<_>;
          let mut stacking_context_flags = StackingContextFlags::empty();
@@ -2272,7 +2584,7 @@ index 2a4a536..f197ebd 100644
          match &stacking_context.fragment {
              StackingContextFragments::Fragment(fragment) => {
                  let style = fragment.style();
-@@ -513,6 +568,7 @@ impl DisplayListBuilder<'_> {
+@@ -513,6 +596,7 @@ impl DisplayListBuilder<'_> {
                  // TODO: Would it be cleaner to paint the root background at the root fragment
                  // instead of the root stacking context?
                  is_blend_container &= !fragment.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
@@ -2280,7 +2592,7 @@ index 2a4a536..f197ebd 100644
  
                  // WebRender only uses the stacking context to apply certain effects. If we don't
                  // actually need to create a stacking context, just avoid creating one.
-@@ -521,7 +577,8 @@ impl DisplayListBuilder<'_> {
+@@ -521,7 +605,8 @@ impl DisplayListBuilder<'_> {
                      effects.backdrop_filter.0.is_empty() &&
                      effects.opacity == 1.0 &&
                      effects.mix_blend_mode == ComputedMixBlendMode::Normal &&
@@ -2290,7 +2602,7 @@ index 2a4a536..f197ebd 100644
                  {
                      return false;
                  }
-@@ -557,10 +614,18 @@ impl DisplayListBuilder<'_> {
+@@ -557,10 +642,18 @@ impl DisplayListBuilder<'_> {
          // should be used for primitives, but `None` is used for stacking contexts and
          // clip chains. We convert to the `Option<ClipChainId>` representation here. Just
          // passing Some(ClipChainId::INVALID) causes a panic.
@@ -2310,7 +2622,7 @@ index 2a4a536..f197ebd 100644
          let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
  
          self.wr().push_stacking_context(
-@@ -1048,6 +1113,18 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+@@ -1048,6 +1141,18 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
          fragment.base.visit_fragment(self);
      }
  
@@ -2329,6 +2641,259 @@ index 2a4a536..f197ebd 100644
      /// This is an implementation of step 3 from:
      /// <https://drafts.csswg.org/css-position-4/#paint-a-stacking-context>:
      ///
+@@ -1611,7 +1716,7 @@ impl Fragment {
+             fragment_origin,
+             Size2D::new(
+                 INSERTION_POINT_LOGICAL_WIDTH,
+-                fragment.font_metrics.line_gap,
++                fragment.font_metrics.content_height(),
+             ),
+         )
+         .to_webrender();
+@@ -1647,6 +1752,8 @@ impl Fragment {
+ struct BuilderForBoxFragment<'a> {
+     fragment: &'a BoxFragmentWithStyle<'a>,
+     containing_block_origin: PhysicalPoint<Au>,
++    /// zro: the legend of a `<fieldset>`, which interrupts the top border.
++    legend_rect: Option<units::LayoutRect>,
+     border_rect: units::LayoutRect,
+     margin_rect: OnceCell<units::LayoutRect>,
+     padding_rect: OnceCell<units::LayoutRect>,
+@@ -1665,9 +1772,22 @@ impl<'a> BuilderForBoxFragment<'a> {
+         let border_rect = fragment
+             .border_rect()
+             .translate(containing_block_origin.to_vector());
++        let mut border_rect = border_rect;
++        let legend_rect = crate::fieldset::legend_rect(fragment)
++            .map(|rect| rect.translate(containing_block_origin.to_vector()));
++        if let Some(legend_rect) = &legend_rect {
++            // The top border runs through the middle of the legend.
++            let offset = (legend_rect.size.height - fragment.border().top)
++                .max(Au::zero())
++                .min(border_rect.size.height)
++                .scale_by(0.5);
++            border_rect.origin.y += offset;
++            border_rect.size.height -= offset;
++        }
+         Self {
+             fragment,
+             containing_block_origin,
++            legend_rect: legend_rect.map(|rect| rect.to_webrender()),
+             border_rect: border_rect.to_webrender(),
+             border_radius: OnceCell::new(),
+             margin_rect: OnceCell::new(),
+@@ -1849,9 +1969,19 @@ impl<'a> BuilderForBoxFragment<'a> {
+             let layer_index = b.background_image.0.len() - 1;
+             let bounds = painter.painting_area(self, builder, layer_index);
+             let common = painter.common_properties(self, builder, state, layer_index, bounds);
+-            builder
+-                .wr()
+-                .push_rect(&common, bounds, rgba(background_color));
++            if painter.clips_to_text(layer_index) {
++                text_clip::paint(
++                    self,
++                    builder,
++                    &common,
++                    bounds,
++                    &text_clip::Paint::Color(rgba(background_color)),
++                );
++            } else {
++                builder
++                    .wr()
++                    .push_rect(&common, bounds, rgba(background_color));
++            }
+ 
+             // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
+             // First paint ... includes non-default background paint and the enclosing box of an iframe.
+@@ -2007,7 +2137,32 @@ impl<'a> BuilderForBoxFragment<'a> {
+                         push_stacking_context(builder, layer.blend_mode, Default::default());
+                     }
+ 
++                    let clips_to_text = painter.clips_to_text(index);
+                     match resolved_image {
++                        ResolvedImage::Gradient(gradient) if clips_to_text => {
++                            text_clip::paint(
++                                self,
++                                builder,
++                                &layer.common,
++                                layer.bounds,
++                                &text_clip::Paint::Gradient {
++                                    gradient: gradient::resolve(style, gradient, layer.tile_size),
++                                    origin: layer.bounds.min,
++                                    tile: layer.tile_size,
++                                    spacing: layer.tile_spacing,
++                                },
++                            );
++                        },
++                        ResolvedImage::Color(color) if clips_to_text => {
++                            let color = rgba(style.resolve_color(color));
++                            text_clip::paint(
++                                self,
++                                builder,
++                                &layer.common,
++                                layer.bounds,
++                                &text_clip::Paint::Color(color),
++                            );
++                        },
+                         ResolvedImage::Gradient(gradient) => {
+                             match gradient::build(style, gradient, layer.tile_size, builder) {
+                                 WebRenderGradient::Linear(linear_gradient) => {
+@@ -2054,6 +2209,9 @@ impl<'a> BuilderForBoxFragment<'a> {
+                         .paint_timing_handler
+                         .check_if_paintable(layer.bounds, state.accumulated_opacity);
+                 },
++                // zro: text is only filled with colours and gradients. The
++                // image without the clip would hide what is behind the text.
++                ResolvedImage::Image { .. } if painter.clips_to_text(index) => continue,
+                 ResolvedImage::Image { image, size, url } => {
+                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
+                     let dppx = 1.0;
+@@ -2272,7 +2430,22 @@ impl<'a> BuilderForBoxFragment<'a> {
+             return;
+         }
+ 
+-        let style_color = BorderStyleColor::from_style(style);
++        let mut border_widths = border_widths;
++        let mut style_color = BorderStyleColor::from_style(style);
++        if self.fragment.native_control().is_some() {
++            border_widths = SideOffsets2D::new_all_same(1.);
++            for side in [
++                &mut style_color.top,
++                &mut style_color.right,
++                &mut style_color.bottom,
++                &mut style_color.left,
++            ] {
++                side.style = BorderStyle::Solid;
++                if side.color.alpha >= 1. {
++                    side.color = AbsoluteColor::srgb_legacy(118, 118, 118, 1.);
++                }
++            }
++        }
+         let details = wr::BorderDetails::Normal(wr::NormalBorder {
+             top: self.build_border_side(style_color.top),
+             right: self.build_border_side(style_color.right),
+@@ -2281,7 +2454,30 @@ impl<'a> BuilderForBoxFragment<'a> {
+             radius: self.border_radius(),
+             do_aa: true,
+         });
+-        let common = builder.common_properties(state, self.border_rect, style);
++        let mut common = builder.common_properties(state, self.border_rect, style);
++        if let Some(legend_rect) = self.legend_rect {
++            // Paint what is left of, right of and below the top border at the legend.
++            let LayoutRect { min, max } = self.border_rect;
++            let gap_bottom = (min.y + border_widths.top).min(max.y);
++            let gap_left = legend_rect.min.x.clamp(min.x, max.x);
++            let gap_right = legend_rect.max.x.clamp(gap_left, max.x);
++            for clip_rect in [
++                LayoutRect::new(min, units::LayoutPoint::new(gap_left, max.y)),
++                LayoutRect::new(units::LayoutPoint::new(gap_right, min.y), max),
++                LayoutRect::new(
++                    units::LayoutPoint::new(gap_left, gap_bottom),
++                    units::LayoutPoint::new(gap_right, max.y),
++                ),
++            ] {
++                if !clip_rect.is_empty() {
++                    common.clip_rect = clip_rect;
++                    builder
++                        .wr()
++                        .push_border(&common, self.border_rect, border_widths, details);
++                }
++            }
++            return;
++        }
+         builder
+             .wr()
+             .push_border(&common, self.border_rect, border_widths, details)
+@@ -2527,6 +2723,17 @@ fn rgba(color: AbsoluteColor) -> wr::ColorF {
+     )
+ }
+ 
++/// zro: whether a scroll node is scrolled, or the user can scroll it.
++fn may_be_scrolled(info: &ScrollableNodeInfo) -> bool {
++    if info.offset != LayoutVector2D::zero() {
++        return true;
++    }
++    let by_user = ScrollType::InputEvents | ScrollType::Touch;
++    let sensitivity = &info.scroll_sensitivity;
++    (sensitivity.x.intersects(by_user) || sensitivity.y.intersects(by_user)) &&
++        !info.clip_rect.contains_box(&info.content_rect)
++}
++
+ /// Clear `glyphs` and fill it with a [`GlyphInstance`] for every glyph in the given
+ /// `shaped_text_slices`. Return a tuple that contains:
+ ///
+@@ -2773,6 +2980,60 @@ pub(super) fn compute_margin_box_radius(
+ }
+ 
+ impl BoxFragment {
++    /// zro: the corner radius of a button or text field that has the border and
++    /// background of our own stylesheet. Those look as they do in other browsers
++    /// on this system: a thin line with rounded corners, in the space of the
++    /// border from the stylesheet.
++    fn native_control(&self) -> Option<f32> {
++        if !self
++            .base
++            .flags
++            .contains(FragmentFlags::IS_WIDGET)
++        {
++            return None;
++        }
++        let style = self.style();
++        if *style.get_box().get_appearance() == Appearance::None {
++            return None;
++        }
++        let border = style.get_border();
++        let (radius, backgrounds): (f32, &[[u8; 3]]) = match border.border_top_style {
++            BorderStyle::Outset => (3., &[[240; 3], [239; 3], [229; 3], [245; 3], [107; 3]]),
++            BorderStyle::Inset => (2., &[[255; 3], [45; 3]]),
++            _ => return None,
++        };
++        let same_style = [
++            border.border_right_style,
++            border.border_bottom_style,
++            border.border_left_style,
++        ]
++        .iter()
++        .all(|side| *side == border.border_top_style);
++        let two_pixels = Au::from_px(2);
++        let widths = self.border();
++        if !same_style ||
++            [widths.top, widths.right, widths.bottom, widths.left]
++                .iter()
++                .any(|width| (*width - two_pixels).abs() > Au::from_f32_px(0.7))
++        {
++            return None;
++        }
++        let bytes = |color: AbsoluteColor| {
++            let components = color.to_color_space(ColorSpace::Srgb).raw_components().to_owned();
++            [0, 1, 2].map(|index| (components[index] * 255.).round() as u8)
++        };
++        let background = style.get_background();
++        if background.background_image.0.iter().any(|image| !matches!(image, Image::None)) ||
++            !backgrounds.contains(&bytes(style.resolve_color(&background.background_color)))
++        {
++            return None;
++        }
++        let border_color = bytes(style.resolve_color(&border.border_top_color));
++        [[118; 3], [0; 3], [16; 3], [255; 3]]
++            .contains(&border_color)
++            .then_some(radius)
++    }
++
+     fn border_radius(&self) -> BorderRadius {
+         let style = self.style();
+         let border = style.get_border();
+@@ -2781,7 +3042,9 @@ impl BoxFragment {
+             border.border_bottom_right_radius.0.is_zero() &&
+             border.border_bottom_left_radius.0.is_zero()
+         {
+-            return BorderRadius::zero();
++            return self
++                .native_control()
++                .map_or_else(BorderRadius::zero, BorderRadius::uniform);
+         }
+ 
+         let border_rect = self.border_rect();
 diff --git a/display_list/paint_traversal.rs b/display_list/paint_traversal.rs
 index f5d750f..1712d44 100644
 --- a/display_list/paint_traversal.rs
@@ -2371,6 +2936,279 @@ index f5d750f..1712d44 100644
      fn visit_box_for_root_background(&mut self, _state: &TraversalState) {}
      fn visit_box_for_outline(&mut self, _state: &TraversalState, _fragment: &Arc<BoxFragment>) {}
      fn visit_box_for_collapsed_table_borders(
+diff --git a/display_list/text_clip.rs b/display_list/text_clip.rs
+new file mode 100644
+index 0000000..b42c5a9
+--- /dev/null
++++ b/display_list/text_clip.rs
+@@ -0,0 +1,267 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: `background-clip: text`
++//! (<https://drafts.csswg.org/css-backgrounds-4/#valdef-background-clip-text>).
++//!
++//! WebRender cannot clip to glyphs, so rather than the background, this paints
++//! the glyphs in the colours of the background. A gradient becomes pieces small
++//! enough that the colour hardly changes inside one, and each piece shows the
++//! part of the text in it.
++
++use app_units::Au;
++use style::properties::longhands::visibility::computed_value::T as Visibility;
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
++use webrender_api::{ColorF, CommonItemProperties, GlyphInstance};
++
++use super::gradient::ResolvedGradient;
++use super::mask::gradient_colour;
++use super::{BuilderForBoxFragment, DisplayListBuilder, ToWebRender, collect_glyphs};
++use crate::fragment_tree::{Fragment, TextFragment};
++use crate::geom::PhysicalPoint;
++
++/// How much a colour channel may differ within a piece.
++const TOLERANCE: f32 = 3.0 / 255.0;
++/// The same for gradients that change in both directions, which take more
++/// pieces.
++const TOLERANCE_2D: f32 = 6.0 / 255.0;
++
++pub(super) enum Paint {
++    Color(ColorF),
++    Gradient {
++        gradient: ResolvedGradient,
++        /// Where the first tile starts.
++        origin: LayoutPoint,
++        tile: LayoutSize,
++        spacing: LayoutSize,
++    },
++}
++
++impl Paint {
++    /// The premultiplied colour at `point`.
++    fn at(&self, point: LayoutPoint) -> [f32; 4] {
++        match self {
++            Paint::Color(color) => [
++                color.r * color.a,
++                color.g * color.a,
++                color.b * color.a,
++                color.a,
++            ],
++            Paint::Gradient {
++                gradient,
++                origin,
++                tile,
++                spacing,
++            } => {
++                let x = (point.x - origin.x).rem_euclid(tile.width + spacing.width);
++                let y = (point.y - origin.y).rem_euclid(tile.height + spacing.height);
++                if x > tile.width || y > tile.height {
++                    return [0.0; 4];
++                }
++                gradient_colour(gradient, LayoutPoint::new(x, y))
++            },
++        }
++    }
++}
++
++fn difference(a: [f32; 4], b: [f32; 4]) -> f32 {
++    a.iter()
++        .zip(&b)
++        .map(|(a, b)| (a - b).abs())
++        .fold(0.0, f32::max)
++}
++
++/// Paints the text inside `fragment_builder`'s box in the colours of `paint`,
++/// as far as it is inside `area`.
++pub(super) fn paint(
++    fragment_builder: &BuilderForBoxFragment,
++    builder: &mut DisplayListBuilder,
++    common: &CommonItemProperties,
++    area: LayoutRect,
++    paint: &Paint,
++) {
++    let Some(area) = area.intersection(&common.clip_rect) else {
++        return;
++    };
++    let origin = fragment_builder.containing_block_origin +
++        fragment_builder.fragment.content_rect().origin.to_vector();
++    for child in fragment_builder.fragment.children.iter() {
++        paint_fragment(child, origin, builder, common, area, paint);
++    }
++}
++
++fn paint_fragment(
++    fragment: &Fragment,
++    origin: PhysicalPoint<Au>,
++    builder: &mut DisplayListBuilder,
++    common: &CommonItemProperties,
++    area: LayoutRect,
++    paint: &Paint,
++) {
++    let children_origin = match fragment {
++        Fragment::Text(text) => {
++            paint_text(text, origin, builder, common, area, paint);
++            return;
++        },
++        Fragment::Positioning(positioning) => origin + positioning.base.rect().origin.to_vector(),
++        Fragment::Box(..) | Fragment::Float(..) | Fragment::LayoutRoot(..) => {
++            let Some(box_fragment) = fragment.retrieve_box_fragment() else {
++                return;
++            };
++            origin + box_fragment.content_rect().origin.to_vector()
++        },
++        _ => return,
++    };
++    let Some(children) = fragment.children() else {
++        return;
++    };
++    for child in children.iter() {
++        paint_fragment(child, children_origin, builder, common, area, paint);
++    }
++}
++
++fn paint_text(
++    fragment: &TextFragment,
++    origin: PhysicalPoint<Au>,
++    builder: &mut DisplayListBuilder,
++    common: &CommonItemProperties,
++    area: LayoutRect,
++    paint: &Paint,
++) {
++    if fragment.style().get_inherited_box().visibility != Visibility::Visible {
++        return;
++    }
++    let rect = fragment.base.rect().translate(origin.to_vector());
++    let mut baseline_origin = rect.origin;
++    baseline_origin.y += fragment.font_metrics.ascent;
++
++    let pixel = 1.0 / builder.device_pixel_ratio.get();
++    let mut glyphs = std::mem::take(&mut builder.glyph_buffer);
++    let (largest_advance, _) = collect_glyphs(
++        &mut glyphs,
++        &fragment.glyphs,
++        baseline_origin,
++        fragment.justification_adjustment,
++    );
++    let bounds = rect
++        .inflate(largest_advance * 2, Au::new(0))
++        .to_webrender();
++    if !glyphs.is_empty() &&
++        let Some(visible) = bounds.intersection(&area)
++    {
++        let mut push = |piece: LayoutRect, glyphs: &[GlyphInstance], colour: [f32; 4]| {
++            let alpha = colour[3];
++            if alpha <= 0.0 || glyphs.is_empty() {
++                return;
++            }
++            let mut common = *common;
++            common.clip_rect = piece;
++            builder.wr().push_text(
++                &common,
++                bounds,
++                glyphs,
++                fragment.font_key,
++                ColorF::new(
++                    (colour[0] / alpha).clamp(0.0, 1.0),
++                    (colour[1] / alpha).clamp(0.0, 1.0),
++                    (colour[2] / alpha).clamp(0.0, 1.0),
++                    alpha.clamp(0.0, 1.0),
++                ),
++                None,
++            );
++        };
++        if let Paint::Color(..) = paint {
++            push(visible, &glyphs, paint.at(visible.min));
++        } else {
++            paint_pieces(
++                visible,
++                pixel,
++                &glyphs,
++                largest_advance.to_f32_px() * 2.0,
++                paint,
++                &mut push,
++            );
++        }
++    }
++    glyphs.clear();
++    builder.glyph_buffer = glyphs;
++}
++
++/// Splits `visible` into pieces of about one colour. `pixel` is the size of a
++/// device pixel; pieces start and end on one, so that none of them blend at
++/// their edges.
++fn paint_pieces(
++    visible: LayoutRect,
++    pixel: f32,
++    glyphs: &[GlyphInstance],
++    glyph_reach: f32,
++    paint: &Paint,
++    push: &mut impl FnMut(LayoutRect, &[GlyphInstance], [f32; 4]),
++) {
++    let left = (visible.min.x / pixel).floor();
++    let top = (visible.min.y / pixel).floor();
++    let columns = ((visible.max.x / pixel).ceil() - left).max(1.0) as usize;
++    let rows = ((visible.max.y / pixel).ceil() - top).max(1.0) as usize;
++    let at = |column: f32, row: f32| {
++        paint.at(LayoutPoint::new((left + column) * pixel, (top + row) * pixel))
++    };
++
++    // How much the colour changes from the top of the text to the bottom.
++    let mut change_down: f32 = 0.0;
++    for step in 0..5 {
++        let column = columns as f32 * (step as f32 + 0.5) / 5.0;
++        let mut previous = at(column, 0.5);
++        let mut change = 0.0;
++        for row in 1..rows {
++            let colour = at(column, row as f32 + 0.5);
++            change += difference(previous, colour);
++            previous = colour;
++        }
++        change_down = change_down.max(change);
++    }
++    let bands = ((change_down / TOLERANCE_2D).ceil() as usize).clamp(1, rows);
++    let tolerance = if bands == 1 { TOLERANCE } else { TOLERANCE_2D };
++
++    for band in 0..bands {
++        let (first_row, end_row) = (band * rows / bands, (band + 1) * rows / bands);
++        let middle = (first_row + end_row) as f32 / 2.0;
++        let mut start = 0;
++        let mut start_colour = at(0.5, middle);
++        for column in 1..=columns {
++            if column < columns {
++                let colour = at(column as f32 + 0.5, middle);
++                if difference(start_colour, colour) <= tolerance {
++                    continue;
++                }
++            }
++            let piece = LayoutRect::new(
++                LayoutPoint::new(
++                    (left + start as f32) * pixel,
++                    (top + first_row as f32) * pixel,
++                ),
++                LayoutPoint::new(
++                    (left + column as f32) * pixel,
++                    (top + end_row as f32) * pixel,
++                ),
++            );
++            // Glyphs are in order, left to right, so those that can reach into
++            // the piece are next to each other.
++            let reaches = |glyph: &GlyphInstance| {
++                glyph.point.x >= piece.min.x - glyph_reach && glyph.point.x <= piece.max.x + glyph_reach
++            };
++            if let (Some(first), Some(last)) = (
++                glyphs.iter().position(reaches),
++                glyphs.iter().rposition(reaches),
++            ) {
++                push(
++                    piece.intersection(&visible).unwrap_or(piece),
++                    &glyphs[first..=last],
++                    at((start + column) as f32 / 2.0, middle),
++                );
++            }
++            start = column;
++            start_colour = at((column as f32 + 0.5).min(columns as f32), middle);
++        }
++    }
++}
 diff --git a/dom_traversal.rs b/dom_traversal.rs
 index b83cd7a..6b7a12c 100644
 --- a/dom_traversal.rs
@@ -2420,11 +3258,211 @@ index b83cd7a..6b7a12c 100644
                          },
                          ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => None,
                      }
+diff --git a/fieldset.rs b/fieldset.rs
+new file mode 100644
+index 0000000..53f289c
+--- /dev/null
++++ b/fieldset.rs
+@@ -0,0 +1,103 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: the `<legend>` of a `<fieldset>`.
++//!
++//! <https://html.spec.whatwg.org/multipage/#the-fieldset-and-legend-elements>
++//!
++//! A `<fieldset>` is laid out like any block container, with its legend as the
++//! first block in it. Then the legend moves up onto the top border, and what
++//! follows moves up by as much as the border and the legend share. When it is
++//! painted, the top border runs through the middle of the legend and has a gap
++//! there. Text fields with a label in their outline are made that way.
++
++use app_units::Au;
++use layout_api::{LayoutElement, LayoutNode};
++use script::layout_dom::ServoLayoutNode;
++use style::Zero;
++use web_atoms::local_name;
++
++use crate::fragment_tree::{BoxFragment, Fragment, FragmentAndLogicalRect, FragmentFlags};
++use crate::geom::PhysicalRect;
++use crate::layout_box_base::LayoutBoxBase;
++
++pub(crate) fn is_fieldset_or_legend(node: ServoLayoutNode<'_>) -> bool {
++    node.pseudo_element_chain().is_empty() &&
++        node.as_html_element().is_some_and(|element| {
++            matches!(
++                element.local_name(),
++                &local_name!("fieldset") | &local_name!("legend")
++            )
++        })
++}
++
++fn is_legend(fragment: &Fragment) -> bool {
++    matches!(fragment, Fragment::Box(..) | Fragment::LayoutRoot(..)) &&
++        fragment
++            .base()
++            .is_some_and(|base| base.flags.contains(FragmentFlags::IS_LEGEND))
++}
++
++/// Move the legend in the children of a `<fieldset>` onto the top border.
++/// Returns by how much that makes the content shorter.
++pub(crate) fn place_legend(children: &mut [FragmentAndLogicalRect], base: &LayoutBoxBase) -> Au {
++    if !base
++        .base_fragment_info
++        .flags
++        .contains(FragmentFlags::IS_FIELDSET) ||
++        !base.style.writing_mode.is_horizontal()
++    {
++        return Au::zero();
++    }
++    let Some(index) = children
++        .iter()
++        .position(|child| is_legend(&child.fragment))
++    else {
++        return Au::zero();
++    };
++
++    let border = base.style.get_border();
++    let border_top = if border.border_top_style.none_or_hidden() {
++        Au::zero()
++    } else {
++        border.border_top_width.0
++    };
++    // A percentage would need the containing block, and is rare here.
++    let padding_top = base
++        .style
++        .get_padding()
++        .padding_top
++        .0
++        .to_length()
++        .map_or_else(Au::zero, Au::from);
++
++    let legend = &mut children[index];
++    let (space_above, space_below) = {
++        let Some(legend_box) = legend.fragment.retrieve_box_fragment() else {
++            return Au::zero();
++        };
++        let sides = legend_box.border() + legend_box.padding();
++        (sides.top, sides.bottom)
++    };
++    let height = legend.logical_rect.size.block + space_above + space_below;
++    let centering = (border_top - height).max(Au::zero()).scale_by(0.5);
++    legend.logical_rect.start_corner.block = space_above + centering - border_top - padding_top;
++
++    let shared = border_top.min(height);
++    for child in &mut children[index + 1..] {
++        child.logical_rect.start_corner.block -= shared;
++    }
++    shared
++}
++
++/// The border box of the legend of a `<fieldset>`, in the containing block of
++/// the `<fieldset>`.
++pub(crate) fn legend_rect(fieldset: &BoxFragment) -> Option<PhysicalRect<Au>> {
++    if !fieldset.base.flags.contains(FragmentFlags::IS_FIELDSET) {
++        return None;
++    }
++    let legend = fieldset.children.iter().find(|child| is_legend(child))?;
++    let rect = legend.retrieve_box_fragment()?.border_rect();
++    Some(rect.translate(fieldset.content_rect().origin.to_vector()))
++}
+diff --git a/flow/construct.rs b/flow/construct.rs
+index e0bcf1d..80747ae 100644
+--- a/flow/construct.rs
++++ b/flow/construct.rs
+@@ -25,6 +25,7 @@ use crate::dom_traversal::{
+ };
+ use crate::flow::float::FloatBox;
+ use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
++use crate::fieldset::is_fieldset_or_legend;
+ use crate::flow::{BlockContainer, BlockFormattingContext, BlockLevelBox};
+ use crate::formatting_contexts::{
+     IndependentFormattingContext, IndependentFormattingContextContents,
+@@ -110,9 +111,11 @@ impl BlockLevelCreator {
+                     // and whether it's a body or root propagating its `overflow` to the viewport. We have
+                     // already checked that the former is not the case.
+                     // TODO(#39932): empty flags are wrong when propagating `overflow` to the viewport.
++                    //
++                    // zro: a `<fieldset>` and its `<legend>` always establish one.
+                     if !info.style.establishes_block_formatting_context(
+                         FragmentFlags::empty()
+-                    ) =>
++                    ) && !is_fieldset_or_legend(info.node) =>
+                 {
+                     Self::SameFormattingContextBlock(
+                         IntermediateBlockContainer::Deferred {
+diff --git a/flow/inline/inline_box.rs b/flow/inline/inline_box.rs
+index 823522b..24f2a5a 100644
+--- a/flow/inline/inline_box.rs
++++ b/flow/inline/inline_box.rs
+@@ -270,14 +270,9 @@ impl InlineBoxContainerState {
+     }
+ 
+     pub(super) fn calculate_space_above_baseline(&self) -> Au {
+-        let font_metrics = &self.base.font_metrics;
+-        let (ascent, descent, line_gap) = (
+-            font_metrics.ascent,
+-            font_metrics.descent,
+-            font_metrics.line_gap,
+-        );
+-        let leading = line_gap - (ascent + descent);
+-        leading.scale_by(0.5) + ascent
++        // zro: the content area of an inline box is the ascent and descent of
++        // its font, as in other browsers; it has no part of the line gap.
++        self.base.font_metrics.ascent
+     }
+ 
+     pub(super) fn should_clone_pbm(&self) -> bool {
 diff --git a/flow/inline/line.rs b/flow/inline/line.rs
-index f91bfe2..239305d 100644
+index f91bfe2..dd5908e 100644
 --- a/flow/inline/line.rs
 +++ b/flow/inline/line.rs
-@@ -977,3 +977,160 @@ fn sort_by_indices_in_place<T>(data: &mut [T], mut indices: Vec<usize>) {
+@@ -459,7 +459,7 @@ impl LineItemLayout<'_, '_> {
+                 block: if self.is_phantom_line {
+                     Au::zero()
+                 } else {
+-                    inline_box_state.base.font_metrics.line_gap
++                    inline_box_state.base.font_metrics.content_height()
+                 },
+             },
+         };
+@@ -520,21 +520,21 @@ impl LineItemLayout<'_, '_> {
+         };
+         let font_metrics = &inline_box_state.base.font_metrics;
+         let style = &inline_box_state.base.style;
+-        let line_gap = font_metrics.line_gap;
++        let content_height = font_metrics.content_height();
+ 
+         // The baseline offset that we have in `Self::baseline_offset` is relative to the line
+         // baseline, so we need to make it relative to the line block start.
+         match inline_box_state.base.style.get_baseline_shift() {
+             BaselineShift::Keyword(BaselineShiftKeyword::Top) => {
+                 let line_height = line_height(style, font_metrics, &inline_box_state.base.flags);
+-                (line_height - line_gap).scale_by(0.5)
++                font_metrics.leading_above(line_height)
+             },
+             BaselineShift::Keyword(BaselineShiftKeyword::Center) => {
+-                (self.line_metrics.block_size - line_gap).scale_by(0.5)
++                (self.line_metrics.block_size - content_height).scale_by(0.5)
+             },
+             BaselineShift::Keyword(BaselineShiftKeyword::Bottom) => {
+                 let line_height = line_height(style, font_metrics, &inline_box_state.base.flags);
+-                let half_leading = (line_height - line_gap).scale_by(0.5);
++                let half_leading = font_metrics.leading_above(line_height);
+                 self.line_metrics.block_size - line_height + half_leading
+             },
+             _ => {
+@@ -578,7 +578,7 @@ impl LineItemLayout<'_, '_> {
+         let content_rect = LogicalRect {
+             start_corner,
+             size: LogicalVec2 {
+-                block: font_metrics.line_gap,
++                block: font_metrics.content_height(),
+                 inline: inline_advance,
+             },
+         };
+@@ -977,3 +977,172 @@ fn sort_by_indices_in_place<T>(data: &mut [T], mut indices: Vec<usize>) {
          }
      }
  }
@@ -2434,10 +3472,14 @@ index f91bfe2..239305d 100644
 +/// content past that edge, less room for an ellipsis, is dropped and an
 +/// ellipsis (in the font of the text before it) ends the line instead.
 +/// Left-to-right lines only.
++///
++/// `clamps_here` is whether `-webkit-line-clamp` cuts the content off after
++/// this line, which then ends in an ellipsis in any case.
 +pub(super) fn apply_text_overflow(
 +    layout: &InlineFormattingContextLayout,
 +    line_items: &mut Vec<LineItem>,
 +    line_start: Au,
++    clamps_here: bool,
 +) {
 +    use fonts::ShapedTextSlicer;
 +    use style::computed_values::overflow_x::T as Overflow;
@@ -2445,8 +3487,9 @@ index f91bfe2..239305d 100644
 +
 +    let containing_block = layout.placement_state.containing_block;
 +    let style = containing_block.style;
-+    if style.get_text().text_overflow.second != TextOverflowSide::Ellipsis ||
-+        style.get_box().overflow_x == Overflow::Visible ||
++    let cuts_long_lines = style.get_text().text_overflow.second == TextOverflowSide::Ellipsis &&
++        style.get_box().overflow_x != Overflow::Visible;
++    if !(cuts_long_lines || clamps_here) ||
 +        !style.writing_mode.is_horizontal() ||
 +        !style.writing_mode.is_bidi_ltr()
 +    {
@@ -2465,7 +3508,7 @@ index f91bfe2..239305d 100644
 +    };
 +    let available = containing_block.size.inline_size - line_start;
 +    let total: Au = line_items.iter().map(advance).sum();
-+    if total <= available {
++    if total <= available && !clamps_here {
 +        return;
 +    }
 +    if line_items.iter().any(|item| match item {
@@ -2548,6 +3591,13 @@ index f91bfe2..239305d 100644
 +        }
 +        break;
 +    }
++    // At a clamp the whole line may fit, with room to spare for the ellipsis.
++    if cut_at.is_none() && clamps_here {
++        cut_at = line_items
++            .iter()
++            .rposition(|item| item.is_in_flow_content())
++            .map(|index| (index + 1, index));
++    }
 +    let Some((insert_at, cut_index)) = cut_at else {
 +        return;
 +    };
@@ -2586,25 +3636,685 @@ index f91bfe2..239305d 100644
 +    line_items.insert(insert_at, LineItem::TextRun(identifier, ellipsis));
 +}
 diff --git a/flow/inline/mod.rs b/flow/inline/mod.rs
-index 4d978bc..da3f05f 100644
+index 4d978bc..ca40bc7 100644
 --- a/flow/inline/mod.rs
 +++ b/flow/inline/mod.rs
-@@ -1354,6 +1354,10 @@ impl InlineFormattingContextLayout<'_> {
+@@ -106,6 +106,7 @@ use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
+ use style::Zero;
+ use style::computed_values::line_break::T as LineBreak;
+ use style::computed_values::text_wrap_mode::T as TextWrapMode;
++use style::computed_values::text_wrap_style::T as TextWrapStyle;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+ use style::computed_values::word_break::T as WordBreak;
+ use style::context::{QuirksMode, SharedStyleContext};
+@@ -149,8 +150,6 @@ use crate::sizing::{ComputeInlineContentSizes, ContentSizes, InlineContentSizesR
+ use crate::style_ext::{ComputedValuesExt, PaddingBorderMargin};
+ 
+ // From gfxFontConstants.h in Firefox.
+-static FONT_SUBSCRIPT_OFFSET_RATIO: f32 = 0.20;
+-static FONT_SUPERSCRIPT_OFFSET_RATIO: f32 = 0.34;
+ 
+ #[derive(Debug, MallocSizeOf)]
+ pub(crate) struct InlineFormattingContext {
+@@ -741,6 +740,13 @@ impl LineBlockSizes {
+         }
+     }
+ 
++    /// zro: the size with leading, or without if the box is not aligned to the baseline.
++    fn line_box_size(&self) -> &BaselineRelativeSize {
++        self.baseline_relative_size_for_line_height
++            .as_ref()
++            .unwrap_or(&self.size_for_baseline_positioning)
++    }
++
+     fn resolve(&self) -> Au {
+         let height_from_ascent_and_descent = self
+             .baseline_relative_size_for_line_height
+@@ -972,6 +978,18 @@ struct InlineContainerState {
+ }
+ 
+ struct InlineFormattingContextLayout<'layout_data> {
++    /// zro: how many lines with content are finished, for `-webkit-line-clamp`.
++    finished_lines: usize,
++
++    /// zro: a limit for the inline size of lines that is lower than the size of
++    /// the containing block, for `text-wrap: balance`.
++    line_inline_size_limit: Option<Au>,
++    /// Whether the line being finished is the last one.
++    finishing_last_line: bool,
++    /// Where the last line that counts for the block size ends, if there are
++    /// more after it.
++    clamped_block_size: Option<Au>,
++
+     positioning_context: &'layout_data mut PositioningContext,
+     placement_state: PlacementState<'layout_data>,
+     sequential_layout_state: Option<&'layout_data mut SequentialLayoutState>,
+@@ -1232,6 +1250,7 @@ impl InlineFormattingContextLayout<'_> {
+ 
+         // Finally we finish the line itself and convert all of the LineItems into
+         // fragments.
++        self.finishing_last_line = true;
+         self.finish_current_line_and_reset(
+             true,  /* last_line_or_forced_line_break */
+             false, /* for_block_level */
+@@ -1343,6 +1362,19 @@ impl InlineFormattingContextLayout<'_> {
+             self.placement_state.current_block_direction_position = block_end_position;
+         }
+ 
++        // zro: `-webkit-line-clamp`. What follows this many lines is laid out,
++        // but does not count for the block size.
++        let mut clamps_here = false;
++        if !is_phantom_line && !line_to_layout.for_block_level {
++            self.finished_lines += 1;
++            if Some(self.finished_lines) == self.placement_state.containing_block.line_clamp() &&
++                !self.finishing_last_line
++            {
++                clamps_here = true;
++                self.clamped_block_size = Some(block_end_position);
++            }
++        }
++
+         if line_to_layout.has_floats_waiting_to_be_placed {
+             place_pending_floats(self, &mut line_to_layout.line_items);
+         }
+@@ -1354,6 +1386,15 @@ impl InlineFormattingContextLayout<'_> {
  
          let baseline_offset = effective_block_advance.find_baseline_offset();
          let start_positioning_context_length = self.positioning_context.len();
 +        // zro: `text-overflow: ellipsis`.
 +        if !is_phantom_line && !line_to_layout.for_block_level {
-+            line::apply_text_overflow(self, &mut line_to_layout.line_items, inline_start_position);
++            line::apply_text_overflow(
++                self,
++                &mut line_to_layout.line_items,
++                inline_start_position,
++                clamps_here,
++            );
 +        }
          let fragments = LineItemLayout::layout_line_items(
              self,
              line_to_layout.line_items,
+@@ -1662,6 +1703,13 @@ impl InlineFormattingContextLayout<'_> {
+             }
+         };
+ 
++        if self.current_line.has_content &&
++            self.line_inline_size_limit
++                .is_some_and(|limit| potential_line_size.inline > limit)
++        {
++            return true;
++        }
++
+         let inline_would_overflow = potential_line_size.inline > available_line_space.inline;
+         let block_would_overflow = potential_line_size.block > available_line_space.block;
+ 
+@@ -2303,6 +2351,87 @@ impl InlineFormattingContext {
+         collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
+         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+     ) -> IndependentFormattingContextLayoutResult {
++        let line_inline_size_limit = self.balanced_line_size(layout_context, containing_block);
++        self.layout_lines(
++            layout_context,
++            positioning_context,
++            containing_block,
++            sequential_layout_state,
++            collapsible_with_parent_start_margin,
++            ignore_block_margins_for_stretch,
++            line_inline_size_limit,
++        )
++        .0
++    }
++
++    /// zro: for `text-wrap: balance`, the lowest limit for the size of lines
++    /// that does not make more of them.
++    ///
++    /// <https://drafts.csswg.org/css-text-4/#valdef-text-wrap-style-balance>
++    fn balanced_line_size(
++        &self,
++        layout_context: &LayoutContext,
++        containing_block: &ContainingBlock,
++    ) -> Option<Au> {
++        /// The same as in Chrome. Trying sizes takes longer the more lines there are.
++        const MAX_LINES: usize = 6;
++
++        let style_text = containing_block.style.get_inherited_text();
++        if style_text.text_wrap_style != TextWrapStyle::Balance ||
++            style_text.text_wrap_mode != TextWrapMode::Wrap ||
++            self.contains_floats ||
++            containing_block.line_clamp().is_some() ||
++            self.inline_items
++                .iter()
++                .any(|item| matches!(item, InlineItem::BlockLevel(..)))
++        {
++            return None;
++        }
++
++        let count_lines = |limit| {
++            self.layout_lines(
++                layout_context,
++                &mut PositioningContext::default(),
++                containing_block,
++                None, /* sequential_layout_state */
++                CollapsibleWithParentStartMargin(false),
++                LogicalSides1D::new(false, false),
++                limit,
++            )
++            .1
++        };
++        let full_size = containing_block.inline_size();
++        let lines = count_lines(None);
++        if !(2..=MAX_LINES).contains(&lines) {
++            return None;
++        }
++
++        let mut too_small = full_size / (lines as i32 * 2);
++        let mut large_enough = full_size;
++        let precision = Au::from_f32_px(0.5);
++        while large_enough - too_small > precision {
++            let middle = too_small + (large_enough - too_small) / 2;
++            if count_lines(Some(middle)) > lines {
++                too_small = middle;
++            } else {
++                large_enough = middle;
++            }
++        }
++        Some(large_enough)
++    }
++
++    /// Returns how many lines there are, too.
++    #[expect(clippy::too_many_arguments)]
++    fn layout_lines(
++        &self,
++        layout_context: &LayoutContext,
++        positioning_context: &mut PositioningContext,
++        containing_block: &ContainingBlock,
++        sequential_layout_state: Option<&mut SequentialLayoutState>,
++        collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
++        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
++        line_inline_size_limit: Option<Au>,
++    ) -> (IndependentFormattingContextLayoutResult, usize) {
+         // Clear any cached inline fragments from previous layouts.
+         for inline_box in self.inline_boxes.iter() {
+             inline_box.borrow().base.clear_fragments();
+@@ -2323,6 +2452,10 @@ impl InlineFormattingContext {
+             PlacementState::new(collapsible_with_parent_start_margin, containing_block);
+ 
+         let mut layout = InlineFormattingContextLayout {
++            finished_lines: 0,
++            line_inline_size_limit,
++            finishing_last_line: false,
++            clamped_block_size: None,
+             positioning_context,
+             placement_state,
+             sequential_layout_state,
+@@ -2394,10 +2527,15 @@ impl InlineFormattingContext {
+         }
+ 
+         layout.finish_last_line();
++        if let Some(clamped_block_size) = layout.clamped_block_size {
++            let position = &mut layout.placement_state.current_block_direction_position;
++            *position = (*position).min(clamped_block_size);
++        }
+         let (content_block_size, collapsible_margins_in_children, baselines) =
+             layout.placement_state.finish();
+ 
+-        IndependentFormattingContextLayoutResult {
++        let finished_lines = layout.finished_lines;
++        let result = IndependentFormattingContextLayoutResult {
+             fragments: FragmentChildren::Logical(layout.fragments),
+             content_block_size,
+             collapsible_margins_in_children,
+@@ -2405,7 +2543,8 @@ impl InlineFormattingContext {
+             depends_on_block_constraints: layout.depends_on_block_constraints,
+             content_inline_size_for_table: None,
+             specific_layout_info: None,
+-        }
++        };
++        (result, finished_lines)
+     }
+ 
+     pub(crate) fn subtree_size(&self) -> usize {
+@@ -2685,10 +2824,8 @@ impl InlineContainerState {
+         let mut ascent = font_metrics.ascent;
+         let mut descent = font_metrics.descent;
+         if style.get_font().line_height == LineHeight::Normal {
+-            let half_leading_from_line_gap =
+-                (font_metrics.line_gap - descent - ascent).scale_by(0.5);
+-            ascent += half_leading_from_line_gap;
+-            descent += half_leading_from_line_gap;
++            ascent += font_metrics.leading_above(font_metrics.line_gap);
++            descent = font_metrics.line_gap - ascent;
+         }
+ 
+         // The ascent and descent we use for computing the line's final line height isn't
+@@ -2713,8 +2850,7 @@ impl InlineContainerState {
+         // locations when using the above formula.
+         if style.get_font().line_height != LineHeight::Normal {
+             ascent = font_metrics_of_first_font.ascent;
+-            descent = font_metrics_of_first_font.descent;
+-            let half_leading = (line_height - (ascent + descent)).scale_by(0.5);
++            let half_leading = font_metrics_of_first_font.leading_above(line_height);
+             // We want the sum of `ascent` and `descent` to equal `line_height`.
+             // If we just add `half_leading` to both, then we may not get `line_height`
+             // due to precision limitations of `Au`. Instead, we set `descent` to
+@@ -2778,7 +2914,8 @@ impl InlineContainerState {
+                 Au::zero()
+             },
+             AlignmentBaseline::TextTop => {
+-                child_block_size.size_for_baseline_positioning.ascent - self.font_metrics.ascent
++                // zro: other browsers align the line box of the child, not its text.
++                child_block_size.line_box_size().ascent - self.font_metrics.ascent
+             },
+             AlignmentBaseline::Middle => {
+                 // "Align the vertical midpoint of the box with the baseline of the parent
+@@ -2789,7 +2926,7 @@ impl InlineContainerState {
+                     .scale_by(0.5)
+             },
+             AlignmentBaseline::TextBottom => {
+-                self.font_metrics.descent - child_block_size.size_for_baseline_positioning.descent
++                self.font_metrics.descent - child_block_size.line_box_size().descent
+             },
+             AlignmentBaseline::Central => {
+                 // FIXME: This is just a heuristic, halfway between text-top and text-bottom.
+@@ -2808,17 +2945,22 @@ impl InlineContainerState {
+         }
+     }
+ 
++    /// zro: how far `super` and `sub` move a box, which CSS leaves open. As in
++    /// other browsers it depends on the font size of the parent alone, so that
++    /// a footnote mark does not move with `line-height`.
++    fn script_offset(&self, divisor: f32) -> Au {
++        let font_size = self.style.get_font().font_size.computed_size().px();
++        let ratio = self.font_metrics.device_pixel_ratio;
++        let device_pixel = if ratio > 0. { 1. / ratio } else { 1. };
++        Au::from_f32_px(font_size / divisor + device_pixel)
++    }
++
+     fn get_cumulative_baseline_offset_for_child(
+         &self,
+         child_alignment_baseline: AlignmentBaseline,
+         child_baseline_shift: &BaselineShift,
+         child_block_size: &LineBlockSizes,
+     ) -> Au {
+-        let block_size = self.get_block_size_contribution(
+-            child_baseline_shift,
+-            &self.font_metrics,
+-            &self.font_metrics,
+-        );
+         self.baseline_offset +
+             self.resolve_alignment_baseline_for_child(child_alignment_baseline, child_block_size) +
+             match child_baseline_shift {
+@@ -2832,10 +2974,10 @@ impl InlineContainerState {
+                     BaselineShiftKeyword::Center,
+                 ) => Au::zero(),
+                 BaselineShift::Keyword(BaselineShiftKeyword::Sub) => {
+-                    block_size.resolve().scale_by(FONT_SUBSCRIPT_OFFSET_RATIO)
++                    self.script_offset(5.)
+                 },
+                 BaselineShift::Keyword(BaselineShiftKeyword::Super) => {
+-                    -block_size.resolve().scale_by(FONT_SUPERSCRIPT_OFFSET_RATIO)
++                    -self.script_offset(3.)
+                 },
+                 BaselineShift::Length(length_percentage) => {
+                     -length_percentage.to_used_value(child_block_size.line_height)
+diff --git a/flow/mod.rs b/flow/mod.rs
+index 74117d9..9aaf22b 100644
+--- a/flow/mod.rs
++++ b/flow/mod.rs
+@@ -23,7 +23,6 @@ use style::servo::selector_parser::PseudoElement;
+ use style::values::computed::{AlignmentBaseline, BaselineShift};
+ use style::values::generics::box_::BaselineShiftKeyword;
+ use style::values::specified::align::AlignFlags;
+-use style::values::specified::length::compute_unitless_value_as_servo_character_width;
+ use style::values::specified::{Display, TextAlignKeyword};
+ 
+ use crate::cell::ArcRefCell;
+@@ -511,6 +510,10 @@ impl BlockFormattingContext {
+             CollapsibleWithParentStartMargin(false),
+             ignore_block_margins_for_stretch,
+         );
++        if let Some(base) = base {
++            let FragmentChildren::Logical(children) = &mut flow_layout.fragments;
++            flow_layout.content_block_size -= crate::fieldset::place_legend(children, base);
++        }
+         debug_assert!(
+             !flow_layout
+                 .collapsible_margins_in_children
+@@ -540,6 +543,7 @@ impl BlockFormattingContext {
+                 // > of a scrollbar in CSS pixels.
+                 //
+                 // TODO(mttr): This should take scrollbar size into consideration.
++                let rows = textarea_size.rows?;
+                 let style = &base?.style;
+                 let font_ref =
+                     get_font_for_first_font_for_style(style, &layout_context.font_context)?;
+@@ -548,7 +552,7 @@ impl BlockFormattingContext {
+                     font_ref.metrics(),
+                     &InlineContainerStateFlags::empty(),
+                 );
+-                let rows = i32::try_from(textarea_size.rows).unwrap_or(i32::MAX);
++                let rows = i32::try_from(rows).unwrap_or(i32::MAX);
+                 Some(line_height * rows)
+             })
+             .unwrap_or(content_block_size);
+@@ -717,17 +721,15 @@ impl ComputeInlineContentSizes for BlockFormattingContext {
+         constraint_space: &ConstraintSpace,
+     ) -> InlineContentSizesResult {
+         if let Some(textarea_size) = &self.textarea_size {
+-            // TODO(mttr) ServoCharacterWidth uses the size math for <input type="text">, but
+-            // the math for <textarea> is a little different since we need to take
+-            // scrollbar size into consideration (but we don't have a scrollbar yet!)
+-            //
+             // <https://html.spec.whatwg.org/multipage/#textarea-effective-width>
+-            let effective_width = compute_unitless_value_as_servo_character_width(
+-                textarea_size.columns as f32,
+-                constraint_space.style.get_font().font_size.computed_size(),
+-            );
++            let font =
++                get_font_for_first_font_for_style(constraint_space.style, &layout_context.font_context);
++            let effective_width = font.map_or_else(Au::zero, |font| {
++                font.metrics()
++                    .text_control_width(textarea_size.columns, textarea_size.rows.is_some())
++            });
+             return InlineContentSizesResult {
+-                sizes: Au::from(effective_width).into(),
++                sizes: effective_width.into(),
+                 depends_on_block_constraints: false,
+             };
+         }
+@@ -1039,7 +1041,22 @@ fn layout_block_level_children(
+         })
+     });
+ 
+-    let (content_block_size, collapsible_margins_in_children, baselines) = placement_state.finish();
++    let (mut content_block_size, collapsible_margins_in_children, baselines) =
++        placement_state.finish();
++    // zro: `-webkit-line-clamp` counts the lines of block-level children too.
++    if let Some(mut lines) = containing_block.line_clamp() &&
++        containing_block.style.writing_mode.is_horizontal() &&
++        let FragmentChildren::Logical(children) = &fragments &&
++        let Some(end) = children.iter().find_map(|child| {
++            find_line_end(
++                &child.fragment,
++                child.logical_rect.start_corner.block,
++                &mut lines,
++            )
++        })
++    {
++        content_block_size.min_assign(end);
++    }
+     IndependentFormattingContextLayoutResult {
+         fragments,
+         content_block_size,
+@@ -1051,6 +1068,27 @@ fn layout_block_level_children(
+     }
+ }
+ 
++/// Where the line box ends that is the `lines`th in `fragment`, whose content
++/// starts at `position`. Leaves in `lines` how many are still to be found.
++fn find_line_end(fragment: &Fragment, position: Au, lines: &mut usize) -> Option<Au> {
++    if let Fragment::Positioning(positioning) = fragment &&
++        positioning.is_line_box()
++    {
++        *lines -= 1;
++        return (*lines == 0).then(|| position + positioning.base.rect().size.height);
++    }
++    if !matches!(
++        fragment,
++        Fragment::Box(..) | Fragment::LayoutRoot(..) | Fragment::Positioning(..)
++    ) {
++        return None;
++    }
++    fragment.children()?.iter().find_map(|child| {
++        let offset = child.base()?.rect().origin.y;
++        find_line_end(child, position + offset, lines)
++    })
++}
++
+ fn layout_block_level_children_maybe_in_parallel(
+     layout_context: &LayoutContext,
+     positioning_context: &mut PositioningContext,
+@@ -2036,7 +2074,11 @@ fn automatic_inline_size<T>(
+                 .base
+                 .base_fragment_info
+                 .flags
+-                .intersects(FragmentFlags::IS_REPLACED | FragmentFlags::IS_WIDGET) ||
++                .intersects(
++                    FragmentFlags::IS_REPLACED |
++                        FragmentFlags::IS_WIDGET |
++                        FragmentFlags::IS_LEGEND,
++                ) ||
+                 context.is_table()
+         })
+     };
+diff --git a/formatting_contexts.rs b/formatting_contexts.rs
+index 6bfb890..cf3b83a 100644
+--- a/formatting_contexts.rs
++++ b/formatting_contexts.rs
+@@ -148,6 +148,13 @@ impl IndependentFormattingContext {
+         // current layout and not the set that was calculated during previous layouts.
+         self.base.base_fragment_info = node_and_style_info.into();
+ 
++        // zro: keep a table cell a table cell. Otherwise its contents went to
++        // the top of the cell when they changed, whatever its `vertical-align`.
++        let was_table_cell = matches!(
++            &self.contents,
++            IndependentFormattingContextContents::Flow(bfc) if bfc.is_table_cell
++        );
++
+         self.contents = Self::construct_contents(
+             layout_context,
+             node_and_style_info,
+@@ -157,6 +164,10 @@ impl IndependentFormattingContext {
+             self.propagated_data,
+         );
+ 
++        if let IndependentFormattingContextContents::Flow(bfc) = &mut self.contents {
++            bfc.is_table_cell = was_table_cell;
++        }
++
+         self.base.clear_fragments_and_dirty_fragment_cache();
+         *self.base.cached_inline_content_size.borrow_mut() = None;
+         self.base.repair_style(&node_and_style_info.style);
+@@ -552,7 +563,7 @@ impl IndependentFormattingContext {
+             required = ?containing_block_for_children.size,
+         );
+         let mut child_positioning_context = PositioningContext::default();
+-        let result = self.layout_without_caching(
++        let mut result = self.layout_without_caching(
+             layout_context,
+             &mut child_positioning_context,
+             containing_block_for_children,
+@@ -560,6 +571,9 @@ impl IndependentFormattingContext {
+             preferred_aspect_ratio,
+             lazy_block_size,
+         );
++        if self.style().has_block_size_containment() && !self.is_replaced() {
++            result.content_block_size = Au(0);
++        }
+         self.base.cache_independent_formatting_context_layout(
+             containing_block_for_children,
+             &child_positioning_context,
+diff --git a/fragment_tree/base_fragment.rs b/fragment_tree/base_fragment.rs
+index b3fadd9..909bbbd 100644
+--- a/fragment_tree/base_fragment.rs
++++ b/fragment_tree/base_fragment.rs
+@@ -223,6 +223,12 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
+                 &local_name!("button") => {
+                     flags.insert(FragmentFlags::IS_BUTTON);
+                 },
++                &local_name!("fieldset") => {
++                    flags.insert(FragmentFlags::IS_FIELDSET);
++                },
++                &local_name!("legend") => {
++                    flags.insert(FragmentFlags::IS_LEGEND);
++                },
+                 _ => {},
+             }
+ 
+@@ -250,7 +256,7 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
+ bitflags! {
+     /// Flags used to track various information about a DOM node during layout.
+     #[derive(Clone, Copy, Debug)]
+-    pub(crate) struct FragmentFlags: u16 {
++    pub(crate) struct FragmentFlags: u32 {
+         /// Whether or not the node that created this fragment is a `<body>` element on an HTML document.
+         const IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT = 1 << 0;
+         /// Whether or not the node that created this Fragment is a `<br>` element, or a `::before`
+@@ -299,6 +305,9 @@ bitflags! {
+         /// `containertimingignore` attribute, so that it and its descendants do not
+         /// contribute to any enclosing container root.
+         const IS_CONTAINER_TIMING_IGNORE = 1 << 15;
++        /// zro: whether this is a `<fieldset>` or a `<legend>` element.
++        const IS_FIELDSET = 1 << 16;
++        const IS_LEGEND = 1 << 17;
+     }
+ }
+ 
+diff --git a/fragment_tree/box_fragment.rs b/fragment_tree/box_fragment.rs
+index ce37a69..2ae503c 100644
+--- a/fragment_tree/box_fragment.rs
++++ b/fragment_tree/box_fragment.rs
+@@ -20,6 +20,7 @@ use style::computed_values::border_collapse::T as BorderCollapse;
+ use style::computed_values::overflow_x::T as ComputedOverflow;
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
++use style::values::computed::Appearance;
+ 
+ use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
+ use crate::SharedStyle;
+@@ -305,15 +306,29 @@ impl BoxFragment {
+         //
+         // This applies even if there is no baseline set, so we unconditionally set the value here
+         // and ignore anything that is set via [`Self::with_baselines`].
+-        if style.establishes_scroll_container(self.base.flags) {
++        //
++        // zro: buttons and `<input>`s sit on the baseline of their text whatever
++        // `overflow` is. Without text (a checkbox or slider) they sit on their
++        // border edge, not on their margin edge, while they have a native look.
++        let is_input = self.base.flags.contains(FragmentFlags::IS_INPUT_ELEMENT);
++        let is_control = is_input || self.base.flags.contains(FragmentFlags::IS_BUTTON);
++        let is_native_without_text = is_input &&
++            baselines.last.is_none() &&
++            *style.get_box().get_appearance() != Appearance::None;
++        if is_native_without_text ||
++            (!is_control && style.establishes_scroll_container(self.base.flags))
++        {
+             let content_rect_size =
+                 LogicalVec2::from_physical_size(&self.content_rect().size, writing_mode);
+             let padding = LogicalSides::from_physical(&self.sides.padding, writing_mode);
+             let border = LogicalSides::from_physical(&self.sides.border, writing_mode);
+             let margin = LogicalSides::from_physical(&self.sides.margin, writing_mode);
+-            baselines.last = Some(
+-                content_rect_size.block + padding.block_end + border.block_end + margin.block_end,
+-            )
++            let border_edge = content_rect_size.block + padding.block_end + border.block_end;
++            baselines.last = Some(if is_native_without_text {
++                border_edge
++            } else {
++                border_edge + margin.block_end
++            });
+         }
+         baselines
+     }
+diff --git a/layout_box_base.rs b/layout_box_base.rs
+index 27bfed7..3f453f1 100644
+--- a/layout_box_base.rs
++++ b/layout_box_base.rs
+@@ -31,7 +31,10 @@ use crate::fragment_tree::{
+ };
+ use crate::geom::{LogicalRect, LogicalSides1D};
+ use crate::positioned::{PositioningContext, relative_adjustement};
+-use crate::sizing::{ComputeInlineContentSizes, InlineContentSizesResult, SizeConstraint};
++use crate::sizing::{
++    ComputeInlineContentSizes, InlineContentSizesResult, SizeConstraint,
++};
++use crate::style_ext::ComputedValuesExt;
+ use crate::traversal::ElementDamageSet;
+ 
+ /// A box tree node that handles containing information about style and the original DOM
+@@ -102,6 +105,12 @@ impl LayoutBoxBase {
+         constraint_space: &ConstraintSpace,
+         layout_box: &impl ComputeInlineContentSizes,
+     ) -> InlineContentSizesResult {
++        if self.style.has_inline_size_containment() {
++            return InlineContentSizesResult {
++                sizes: Au(0).into(),
++                depends_on_block_constraints: false,
++            };
++        }
+         let mut cache = self.cached_inline_content_size.borrow_mut();
+         if let Some(cached_inline_content_size) = cache.as_ref() {
+             let (previous_cb_maybe_quirky_block_size, had_quirky_block_size, result) =
 diff --git a/layout_impl.rs b/layout_impl.rs
-index 0b656c9..720899a 100644
+index 0b656c9..a033dba 100644
 --- a/layout_impl.rs
 +++ b/layout_impl.rs
-@@ -187,6 +187,10 @@ pub struct LayoutThread {
+@@ -9,6 +9,7 @@ use std::collections::HashMap;
+ use std::fmt::Debug;
+ use std::rc::Rc;
+ use std::sync::{Arc, LazyLock};
++use std::time::Duration;
+ 
+ use accesskit::{ActionRequest, Node};
+ use app_units::Au;
+@@ -27,14 +28,16 @@ use layout_api::{
+     LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
+     OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress,
++    RelativeSelectorChange, ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress,
+     with_layout_state,
+ };
+ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+ use net_traits::image_cache::ImageCache;
+ use paint_api::CrossProcessPaintApi;
+-use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
++use paint_api::display_list::{
++    AxesScrollSensitivity, PaintDisplayListInfo, ScrollType, SpatialTreeNodeInfo,
++};
+ use parking_lot::{Mutex, RwLock};
+ use profile_traits::mem::{Report, ReportKind};
+ use profile_traits::time::{
+@@ -64,7 +67,7 @@ use style::dom::{OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElemen
+ use style::font_metrics::FontMetrics;
+ use style::global_style_data::GLOBAL_STYLE_DATA;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+-use style::invalidation::stylesheets::StylesheetInvalidationSet;
++use style::invalidation::stylesheets::{RuleChangeKind, StylesheetInvalidationSet};
+ use style::media_queries::{MediaList, MediaType};
+ use style::properties::style_structs::Font;
+ use style::properties::{ComputedValues, LonghandId, NonCustomPropertyId, PropertyId, ShorthandId};
+@@ -74,7 +77,8 @@ use style::queries::values::{
+ use style::selector_parser::{PseudoElement, SnapshotMap};
+ use style::servo::media_features::PointerCapabilities;
+ use style::shared_lock::{SharedRwLock, StylesheetGuards};
+-use style::stylesheets::{DocumentStyleSheet, Origin, Stylesheet};
++use style::stylesheets::container_rule::container_sizes_used;
++use style::stylesheets::{CssRule, DocumentStyleSheet, Origin, Stylesheet};
+ use style::stylist::Stylist;
+ use style::traversal::DomTraversal;
+ use style::traversal_flags::TraversalFlags;
+@@ -112,6 +116,8 @@ use crate::{BoxTree, FragmentTree};
+ //
+ // See: https://github.com/servo/servo/pull/29792
+ // And: https://gist.github.com/mukilan/ed57eb61b83237a05fbf6360ec5e33b0
++/// zro: how long a layout waits for the pool before going on without it.
++const STYLE_THREAD_POOL_WAIT: Duration = Duration::from_millis(4);
+ static STYLE_THREAD_POOL: Mutex<&LazyLock<style::global_style_data::StyleThreadPool>> =
+     Mutex::new(&style::global_style_data::STYLE_THREAD_POOL);
+ 
+@@ -174,6 +180,9 @@ pub struct LayoutThread {
+     /// If it has, a restyle is pending.
+     device_has_changed: bool,
+ 
++    /// zro: whether text has to be shaped again, with new font metrics.
++    font_metrics_have_changed: Cell<bool>,
++
+     /// Is this the first reflow in this LayoutThread?
+     have_ever_generated_display_list: Cell<bool>,
+ 
+@@ -187,6 +196,10 @@ pub struct LayoutThread {
      /// layout trees remain the same.
      need_new_display_list: Cell<bool>,
  
@@ -2615,7 +4325,7 @@ index 0b656c9..720899a 100644
      /// Whether or not cumulative containing blocks offsets have been set into the
      /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
      /// construction, but if a layout query needs these value beforehand, they are
-@@ -202,6 +206,9 @@ pub struct LayoutThread {
+@@ -202,6 +215,9 @@ pub struct LayoutThread {
      /// The box tree.
      box_tree: RefCell<Option<Arc<BoxTree>>>,
  
@@ -2625,7 +4335,7 @@ index 0b656c9..720899a 100644
      /// The fragment tree.
      fragment_tree: RefCell<Option<Rc<FragmentTree>>>,
  
-@@ -213,6 +220,9 @@ pub struct LayoutThread {
+@@ -213,6 +229,9 @@ pub struct LayoutThread {
      // image data, or an error if the image cache failed to load/decode the image.
      resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
  
@@ -2635,7 +4345,63 @@ index 0b656c9..720899a 100644
      /// The executors for paint worklets.
      registered_painters: RegisteredPaintersImpl,
  
-@@ -780,6 +790,7 @@ impl Layout for LayoutThread {
+@@ -313,6 +332,12 @@ impl Layout for LayoutThread {
+         device.set_device_pixel_ratio(device_pixel_ratio);
+         device.set_device_size(device_size);
+         self.device_has_changed = true;
++        if self
++            .font_context
++            .set_device_pixel_ratio(device_pixel_ratio.get())
++        {
++            self.font_metrics_have_changed.set(true);
++        }
+         true
+     }
+ 
+@@ -335,6 +360,42 @@ impl Layout for LayoutThread {
+         }
+     }
+ 
++    #[servo_tracing::instrument(skip_all)]
++    fn invalidate_stylesheets(&mut self) {
++        self.stylist
++            .force_stylesheet_origins_dirty(Origin::Author.into());
++    }
++
++    #[servo_tracing::instrument(skip_all)]
++    fn stylesheet_rule_changed(
++        &mut self,
++        stylesheet: ServoArc<Stylesheet>,
++        rule: &CssRule,
++        change_kind: RuleChangeKind,
++    ) {
++        let guard = stylesheet.shared_lock.read();
++        let stylesheet = DocumentStyleSheet(stylesheet.clone());
++        self.stylist
++            .rule_changed(&stylesheet, rule, &guard, change_kind, &[]);
++    }
++
++    #[expect(unsafe_code)]
++    fn mark_relative_selector_anchors(
++        &self,
++        node: TrustedNodeAddress,
++        change: RelativeSelectorChange,
++    ) -> bool {
++        let node = unsafe { ServoLayoutNode::new(&node) };
++        let Some(element) = node.as_element() else {
++            return false;
++        };
++        crate::relative_selectors::tree_changed(
++            &self.stylist,
++            unsafe { element.dangerous_style_element() },
++            change,
++        )
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn remove_stylesheet(&mut self, stylesheet: ServoArc<Stylesheet>) {
+         let guard = stylesheet.shared_lock.read();
+@@ -780,6 +841,7 @@ impl Layout for LayoutThread {
              .paint_info
              .scroll_tree
              .set_all_scroll_offsets(scroll_states);
@@ -2643,8 +4409,22 @@ index 0b656c9..720899a 100644
  
          // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
          // makes every one of them stale without any reflow occurring. Requesting an accessibility
-@@ -926,10 +937,16 @@ impl LayoutThread {
+@@ -910,6 +972,10 @@ impl LayoutThread {
+                 .send(ScriptThreadMessage::WebFontLoadFinished(pipeline_id, event));
+         };
+ 
++        config
++            .font_context
++            .set_device_pixel_ratio(config.viewport_details.hidpi_scale_factor.get());
++
+         LayoutThread {
+             id: config.id,
+             webview_id: config.webview_id,
+@@ -924,12 +990,19 @@ impl LayoutThread {
+             have_ever_generated_display_list: Cell::new(false),
+             last_display_list_was_empty: Cell::new(true),
              device_has_changed: false,
++            font_metrics_have_changed: Cell::new(false),
              need_containing_block_calculation: Cell::new(false),
              need_new_display_list: Cell::new(false),
 +            display_list_cull_range: Cell::new(None),
@@ -2660,7 +4440,7 @@ index 0b656c9..720899a 100644
              paint_api: config.paint_api,
              stylist: Stylist::new(device, QuirksMode::NoQuirks),
              resolved_images_cache: Default::default(),
-@@ -1145,6 +1162,7 @@ impl LayoutThread {
+@@ -1145,6 +1218,7 @@ impl LayoutThread {
              origin: reflow_request.origin.clone(),
              image_cache: self.image_cache.clone(),
              resolved_images_cache: self.resolved_images_cache.clone(),
@@ -2668,15 +4448,198 @@ index 0b656c9..720899a 100644
              pending_images: Mutex::default(),
              pending_rasterization_images: Mutex::default(),
              pending_svg_elements_for_serialization: Mutex::default(),
-@@ -1382,6 +1400,7 @@ impl LayoutThread {
+@@ -1268,11 +1342,11 @@ impl LayoutThread {
+             self.have_added_user_agent_stylesheets = true;
+         }
+ 
+-        if reflow_request.stylesheets_changed() {
+-            self.stylist
+-                .force_stylesheet_origins_dirty(Origin::Author.into());
+-        }
+-
++        // zro: this used to mark every author rule dirty and restyle the whole
++        // document whenever any stylesheet had changed. The stylist is told of
++        // each change as it happens instead (see `Layout::add_stylesheet`,
++        // `Layout::stylesheet_rule_changed` and `Layout::invalidate_stylesheets`)
++        // and does only what that change needs.
+         document.flush_shadow_root_stylesheets_if_necessary(&mut self.stylist, guards.author);
+ 
+         let invalidation_set = self.stylist.flush(guards);
+@@ -1309,7 +1383,7 @@ impl LayoutThread {
+         mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
+     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
+         let mut snapshot_map = SnapshotMap::new();
+-        let _snapshot_setter = match reflow_request.restyle.as_mut() {
++        let snapshot_setter = match reflow_request.restyle.as_mut() {
+             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
+             None => return Default::default(),
+         };
+@@ -1321,9 +1395,12 @@ impl LayoutThread {
+             ua_or_user: &shared_locks.ua_or_user.read(),
+         };
+ 
+-        let rayon_pool = STYLE_THREAD_POOL.lock();
+-        let rayon_pool = rayon_pool.pool();
+-        let rayon_pool = rayon_pool.as_ref();
++        // zro: one layout at a time can use the pool. Rather than have a page
++        // wait for all of another tab's or frame's layout, do this one on this
++        // thread if the pool does not become free soon.
++        let rayon_pool = STYLE_THREAD_POOL.try_lock_for(STYLE_THREAD_POOL_WAIT);
++        let rayon_pool = rayon_pool.as_ref().map(|pool| pool.pool());
++        let rayon_pool = rayon_pool.as_ref().and_then(|pool| pool.as_ref());
+ 
+         let device_has_changed = std::mem::replace(&mut self.device_has_changed, false);
+         let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
+@@ -1349,6 +1426,17 @@ impl LayoutThread {
+             .invalidation_set
+             .process_style(dangerous_root_element, Some(&snapshot_map));
+ 
++        // zro: a changed attribute can affect elements above and before its
++        // own through `:has()`. Those are then not below the dirty root.
++        let relative_selectors_invalidated = crate::relative_selectors::elements_changed(
++            &self.stylist,
++            &snapshot_map,
++            snapshot_setter
++                .elements_with_snapshot
++                .iter()
++                .map(|element| unsafe { element.dangerous_style_element() }),
++        );
++
+         if self.previously_highlighted_dom_node.get() != reflow_request.highlighted_dom_node {
+             // Need to manually force layout to build a new display list regardless of whether the box tree
+             // changed or not.
+@@ -1363,16 +1451,88 @@ impl LayoutThread {
+                 .clone_from(&reflow_request.new_top_layer);
+         }
+ 
++        let restyle = reflow_request
++            .restyle
++            .as_ref()
++            .expect("Should not get here if there is not restyle.");
++        let mut traversal_flags = match reflow_request.stylesheets_changed() {
++            true => TraversalFlags::ForCSSRuleChanges,
++            false => TraversalFlags::empty(),
++        };
++        let mut style_root = unsafe {
++            ServoLayoutNode::new(&restyle.dirty_root.unwrap())
++                .as_element()
++                .unwrap()
++                .dangerous_style_element()
++        };
++        if relative_selectors_invalidated {
++            crate::relative_selectors::mark_path_to(style_root);
++            style_root = dangerous_root_element;
++        }
++        let mut environment_changed = device_has_changed;
++        let mut phases_run = ReflowPhasesRun::empty();
++        let mut iframe_sizes = IFrameSizes::default();
++
++        // zro: once, unless the layout gives a query container a size its
++        // contents were not styled for (see `container_queries`).
++        for pass in 1.. {
++            let phases = self.restyle_and_layout_once(
++                reflow_request,
++                StylesheetGuards {
++                    author: guards.author,
++                    ua_or_user: guards.ua_or_user,
++                },
++                &snapshot_map,
++                traversal_flags,
++                style_root,
++                root_element,
++                rayon_pool,
++                environment_changed,
++                image_resolver,
++                &mut iframe_sizes,
++                &mut accessibility_damage,
++            );
++            phases_run |= phases;
++            if !phases.contains(ReflowPhasesRun::RanLayout) ||
++                pass > crate::container_queries::MAX_PASSES ||
++                !container_sizes_used() ||
++                !crate::container_queries::update_sizes(root_element.as_node())
++            {
++                break;
++            }
++            traversal_flags = TraversalFlags::ForContainerSizes;
++            style_root = dangerous_root_element;
++            environment_changed = false;
++        }
++
++        (phases_run, iframe_sizes, stylist_update.changed_web_fonts)
++    }
++
++    /// Styles what is dirty at and below `original_dirty_root` and lays the
++    /// document out if that is needed.
++    #[expect(clippy::too_many_arguments)]
++    fn restyle_and_layout_once<'dom>(
++        &self,
++        reflow_request: &ReflowRequest,
++        guards: StylesheetGuards<'_>,
++        snapshot_map: &SnapshotMap,
++        traversal_flags: TraversalFlags,
++        original_dirty_root: ServoDangerousStyleElement<'dom>,
++        root_element: ServoLayoutElement<'dom>,
++        rayon_pool: Option<&rayon::ThreadPool>,
++        device_has_changed: bool,
++        image_resolver: &Arc<ImageResolver>,
++        all_iframe_sizes: &mut IFrameSizes,
++        accessibility_damage: &mut Option<&mut AccessibilityDamageMap<'dom>>,
++    ) -> ReflowPhasesRun {
++        let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
+         let layout_context = LayoutContext {
+             style_context: self.build_shared_style_context(
+                 guards,
+-                &snapshot_map,
++                snapshot_map,
+                 reflow_request.animation_timeline_value,
+                 &reflow_request.animations,
+-                match reflow_request.stylesheets_changed() {
+-                    true => TraversalFlags::ForCSSRuleChanges,
+-                    false => TraversalFlags::empty(),
+-                },
++                traversal_flags,
+             ),
+             font_context: self.font_context.clone(),
+             iframe_sizes: Mutex::default(),
+@@ -1382,25 +1542,15 @@ impl LayoutThread {
              parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
              parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
              device_size: reflow_request.viewport_details.device_size.cast_unit(),
 +            counters: Default::default(),
++            rebuild_all_boxes: self.font_metrics_have_changed.take(),
          };
  
-         let restyle = reflow_request
-@@ -1425,6 +1444,46 @@ impl LayoutThread {
+-        let restyle = reflow_request
+-            .restyle
+-            .as_ref()
+-            .expect("Should not get here if there is not restyle.");
+-
+         let recalc_style_traversal;
+         let dirty_root;
+         {
+             let _span = profile_traits::trace_span!("Styling").entered();
+ 
+-            let original_dirty_root = unsafe {
+-                ServoLayoutNode::new(&restyle.dirty_root.unwrap())
+-                    .as_element()
+-                    .unwrap()
+-                    .dangerous_style_element()
+-            };
+-
+             recalc_style_traversal = RecalcStyle::new(&layout_context);
+             let token = {
+                 let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
+@@ -1411,7 +1561,7 @@ impl LayoutThread {
+ 
+             if !token.should_traverse() {
+                 layout_context.style_context.stylist.rule_tree().maybe_gc();
+-                return Default::default();
++                return ReflowPhasesRun::empty();
+             }
+ 
+             dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
+@@ -1425,6 +1575,46 @@ impl LayoutThread {
          };
  
          let mut box_tree = self.box_tree.borrow_mut();
@@ -2723,7 +4686,7 @@ index 0b656c9..720899a 100644
          let mut layout_roots = Vec::new();
          let damage = {
              let box_tree = &mut *box_tree;
-@@ -1432,7 +1491,7 @@ impl LayoutThread {
+@@ -1432,7 +1622,7 @@ impl LayoutThread {
                  compute_damage_and_rebuild_box_tree(
                      box_tree,
                      &layout_context,
@@ -2732,7 +4695,49 @@ index 0b656c9..720899a 100644
                      root_node,
                      damage_from_environment,
                      &mut layout_roots,
-@@ -1665,6 +1724,8 @@ impl LayoutThread {
+@@ -1475,11 +1665,7 @@ impl LayoutThread {
+ 
+             if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
+                 layout_context.style_context.stylist.rule_tree().maybe_gc();
+-                return (
+-                    ReflowPhasesRun::empty(),
+-                    IFrameSizes::default(),
+-                    stylist_update.changed_web_fonts,
+-                );
++                return ReflowPhasesRun::empty();
+             }
+ 
+             debug_assert!(!layout_roots.is_empty());
+@@ -1492,11 +1678,8 @@ impl LayoutThread {
+                 .iter()
+                 .all(|layout_root| layout_root.try_layout(&layout_context))
+             {
+-                return (
+-                    ReflowPhasesRun::RanLayout,
+-                    std::mem::take(&mut *layout_context.iframe_sizes.lock()),
+-                    stylist_update.changed_web_fonts,
+-                );
++                all_iframe_sizes.extend(std::mem::take(&mut *layout_context.iframe_sizes.lock()));
++                return ReflowPhasesRun::RanLayout;
+             }
+ 
+             // LayoutRoot layout has failed and now the layout root and descendants may have
+@@ -1544,12 +1727,8 @@ impl LayoutThread {
+         // GC the rule tree if some heuristics are met.
+         layout_context.style_context.stylist.rule_tree().maybe_gc();
+ 
+-        let mut iframe_sizes = layout_context.iframe_sizes.lock();
+-        (
+-            ReflowPhasesRun::RanLayout,
+-            std::mem::take(&mut *iframe_sizes),
+-            stylist_update.changed_web_fonts,
+-        )
++        all_iframe_sizes.extend(std::mem::take(&mut *layout_context.iframe_sizes.lock()));
++        ReflowPhasesRun::RanLayout
+     }
+ 
+     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
+@@ -1665,6 +1844,8 @@ impl LayoutThread {
              },
          };
  
@@ -2741,7 +4746,7 @@ index 0b656c9..720899a 100644
          let built_display_list = DisplayListBuilder::build(
              stacking_context_tree,
              fragment_tree,
-@@ -1675,6 +1736,7 @@ impl LayoutThread {
+@@ -1675,6 +1856,7 @@ impl LayoutThread {
              paint_timing_handler,
              reflow_statistics,
              reflow_request.frame_focused,
@@ -2749,7 +4754,7 @@ index 0b656c9..720899a 100644
          );
  
          stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
-@@ -1719,6 +1781,17 @@ impl LayoutThread {
+@@ -1719,6 +1901,17 @@ impl LayoutThread {
          true
      }
  
@@ -2767,28 +4772,77 @@ index 0b656c9..720899a 100644
      fn set_scroll_offset_from_script(
          &self,
          external_scroll_id: ExternalScrollId,
-@@ -1738,6 +1811,7 @@ impl LayoutThread {
+@@ -1738,6 +1931,23 @@ impl LayoutThread {
                  ScrollType::Script,
              )
          {
 +            self.rebuild_display_list_if_scrolled_out(stacking_context_tree);
++            // zro: the last display list has no scroll frame for a node that
++            // only script can scroll (see `may_be_scrolled`).
++            let only_by_script = stacking_context_tree
++                .paint_info
++                .scroll_tree
++                .nodes
++                .iter()
++                .any(|node| {
++                    matches!(&node.info, SpatialTreeNodeInfo::Scroll(info) if
++                        info.external_id == external_scroll_id &&
++                        info.scroll_sensitivity.x == ScrollType::Script &&
++                        info.scroll_sensitivity.y == ScrollType::Script)
++                });
++            if only_by_script {
++                self.need_new_display_list.set(true);
++            }
              self.paint_api.scroll_node_by_delta(
                  self.webview_id,
                  self.id.into(),
+@@ -2007,7 +2217,7 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
+             .zero_horizontal_advance
+             .or_else(|| {
+                 font_group
+-                    .find_by_codepoint(font_context, '0', None, Language::UNKNOWN)?
++                    .find_loaded_by_codepoint(font_context, '0', None, Language::UNKNOWN)?
+                     .metrics()
+                     .zero_horizontal_advance
+             })
+@@ -2017,7 +2227,7 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
+             .ic_horizontal_advance
+             .or_else(|| {
+                 font_group
+-                    .find_by_codepoint(font_context, '\u{6C34}', None, Language::UNKNOWN)?
++                    .find_loaded_by_codepoint(font_context, '\u{6C34}', None, Language::UNKNOWN)?
+                     .metrics()
+                     .ic_horizontal_advance
+             })
 diff --git a/lib.rs b/lib.rs
-index 22111d1..1129ab0 100644
+index 22111d1..a6693fe 100644
 --- a/lib.rs
 +++ b/lib.rs
-@@ -10,6 +10,7 @@
+@@ -9,11 +9,14 @@
+ 
  mod accessibility;
  mod cell;
++mod container_queries;
  mod containing_block;
 +mod counters;
  mod context;
  mod display_list;
  mod dom;
+ mod dom_traversal;
++mod fieldset;
+ mod flexbox;
+ pub mod flow;
+ mod formatting_contexts;
+@@ -28,6 +31,7 @@ mod layout_root;
+ mod lists;
+ mod positioned;
+ mod query;
++mod relative_selectors;
+ mod quotes;
+ mod replaced;
+ mod selection;
 diff --git a/lists.rs b/lists.rs
-index 3eaf55e..581f417 100644
+index 3eaf55e..cb752ef 100644
 --- a/lists.rs
 +++ b/lists.rs
 @@ -2,6 +2,7 @@
@@ -2825,11 +4879,508 @@ index 3eaf55e..581f417 100644
          })?,
      };
  
+@@ -74,9 +88,9 @@ pub(crate) fn generate_counter_representation(counter_style: &CounterStyle) -> &
+             atom!("disc") => "\u{2022}",            /* "•" */
+             atom!("circle") => "\u{25E6}",          /* "◦" */
+             atom!("square") => "\u{25AA}",          /* "▪" */
+-            atom!("disclosure-open") => "\u{25BE}", /* "▾" */
++            atom!("disclosure-open") => "\u{25BC}", /* "▼" */
+             // TODO: Use U+25C2 "◂" depending on the direction.
+-            atom!("disclosure-closed") => "\u{25B8}", /* "▸" */
++            atom!("disclosure-closed") => "\u{25BA}", /* "►" */
+             atom!("decimal-leading-zero") => "00",
+             atom!("arabic-indic") => "\u{660}", /* "٠" */
+             atom!("bengali") => "\u{9E6}",      /* "০" */
+@@ -137,8 +151,9 @@ pub(crate) fn marker_string(list_style_type: &ListStyleType) -> Option<String> {
+             atom!("disc") |
+             atom!("circle") |
+             atom!("square") |
++            // zro: as wide as the marker of other browsers, space included.
+             atom!("disclosure-open") |
+-            atom!("disclosure-closed") => " ",
++            atom!("disclosure-closed") => "",
+             atom!("hiragana") |
+             atom!("hiragana-iroha") |
+             atom!("katakana") |
+diff --git a/query.rs b/query.rs
+index e8c7d97..00d83aa 100644
+--- a/query.rs
++++ b/query.rs
+@@ -238,7 +238,8 @@ pub fn process_resolved_style_request(
+                     // The pseudo doesn't exist, return nothing.  Chrome seems to query
+                     // the element itself in this case, Firefox uses the resolved value.
+                     // https://www.w3.org/Bugs/Public/show_bug.cgi?id=29006
+-                    return String::new();
++                    // zro: scripts read `content` to see whether there is one.
++                    return no_pseudo_element_value(property);
+                 },
+             }
+         },
+@@ -507,6 +508,14 @@ fn resolve_grid_template(
+     }
+ }
+ 
++/// The value of `property` for a pseudo-element that does not exist.
++fn no_pseudo_element_value(property: &PropertyId) -> String {
++    match property.longhand_id() {
++        Some(LonghandId::Content) => "none".into(),
++        _ => String::new(),
++    }
++}
++
+ #[expect(unsafe_code)]
+ pub fn process_resolved_style_request_for_unstyled_node(
+     context: &SharedStyleContext,
+@@ -516,7 +525,7 @@ pub fn process_resolved_style_request_for_unstyled_node(
+ ) -> String {
+     // In a display: none subtree. No pseudo-element exists.
+     if pseudo.is_some() {
+-        return String::new();
++        return no_pseudo_element_value(property);
+     }
+ 
+     let mut tlc = ThreadLocalStyleContext::new();
+diff --git a/relative_selectors.rs b/relative_selectors.rs
+new file mode 100644
+index 0000000..3b7b7b6
+--- /dev/null
++++ b/relative_selectors.rs
+@@ -0,0 +1,378 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! zro: restyling for `:has()`.
++//!
++//! Other selectors look up and back from an element, so a change can only
++//! affect the element's descendants and later siblings, which styling reaches
++//! from the element. `:has()` looks the other way: a change can affect
++//! ancestors and earlier siblings. Stylo works out which ones
++//! ([`RelativeSelectorInvalidator`]); this drives it for changed attributes
++//! and states, just before styling, and for elements that script adds to or
++//! removes from the document, at the time of the change.
++
++use std::cell::Cell;
++
++use layout_api::RelativeSelectorChange;
++use script::layout_dom::ServoDangerousStyleElement;
++use selectors::{Element as _, OpaqueElement};
++use selectors::attr::CaseSensitivity;
++use selectors::matching::{ElementSelectorFlags, QuirksMode};
++use smallvec::SmallVec;
++use style::Atom;
++use style::dom::{TElement, TNode};
++use style::invalidation::element::element_wrapper::{ElementSnapshot, ElementWrapper, Snapshots};
++use style::invalidation::element::invalidation_map::{
++    TSStateForInvalidation, relative_selectors_used,
++};
++use style::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
++use style::invalidation::element::relative_selector::{
++    DomMutationOperation, RelativeSelectorDependencyCollector, RelativeSelectorInvalidator,
++};
++use style::invalidation::element::restyle_hints::RestyleHint;
++use style::selector_parser::SnapshotMap;
++use style::stylist::{CascadeData, Stylist};
++use stylo_dom::ElementState;
++
++type Element<'dom> = ServoDangerousStyleElement<'dom>;
++
++thread_local! {
++    /// Whether an element was marked for restyling since this was last reset.
++    /// The invalidator's callback cannot carry any state.
++    static INVALIDATED: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Runs `callback` and returns whether it marked any element for restyling.
++fn watch_invalidations(callback: impl FnOnce()) -> bool {
++    INVALIDATED.set(false);
++    callback();
++    INVALIDATED.take()
++}
++
++/// Marks the way from the document's root element to `element`, so that
++/// styling, when it starts at the root, reaches it.
++#[expect(unsafe_code)]
++pub(crate) fn mark_path_to(element: Element<'_>) {
++    INVALIDATED.set(true);
++    let mut parent = element.traversal_parent();
++    while let Some(ancestor) = parent {
++        unsafe { ancestor.set_dirty_descendants() };
++        parent = ancestor.traversal_parent();
++    }
++}
++
++fn anchor_invalidated(element: Element<'_>, result: &InvalidationResult) {
++    if result.has_invalidated_self() ||
++        result.has_invalidated_descendants() ||
++        result.has_invalidated_siblings()
++    {
++        mark_path_to(element);
++    }
++}
++
++fn invalidator<'a, 'b, 'dom>(
++    element: Element<'dom>,
++    quirks_mode: QuirksMode,
++    snapshots: Option<&'a Snapshots<'b>>,
++    sibling_traversal_map: SiblingTraversalMap<Element<'dom>>,
++) -> RelativeSelectorInvalidator<'a, 'b, Element<'dom>> {
++    RelativeSelectorInvalidator {
++        element,
++        quirks_mode,
++        snapshots,
++        invalidated: anchor_invalidated,
++        sibling_traversal_map,
++    }
++}
++
++/// Marks what depends, through `:has()`, on the attributes and states of
++/// `elements` that changed. Returns whether there is anything.
++pub(crate) fn elements_changed<'dom>(
++    stylist: &Stylist,
++    snapshot_map: &SnapshotMap,
++    elements: impl Iterator<Item = Element<'dom>>,
++) -> bool {
++    if !relative_selectors_used() {
++        return false;
++    }
++    let quirks_mode = stylist.quirks_mode();
++    let snapshots = Snapshots::new(snapshot_map);
++    watch_invalidations(|| {
++        for element in elements {
++            if !element.has_snapshot() {
++                continue;
++            }
++            invalidator(element, quirks_mode, Some(&snapshots), Default::default())
++                .invalidate_relative_selectors_for_this(
++                    stylist,
++                    |element, scope, data, quirks_mode, collector| {
++                        collect_changed(*element, &snapshots, scope, data, quirks_mode, collector)
++                    },
++                );
++        }
++    })
++}
++
++fn collect_changed<'a, 'dom>(
++    element: Element<'dom>,
++    snapshots: &Snapshots<'_>,
++    scope: Option<OpaqueElement>,
++    data: &'a CascadeData,
++    quirks_mode: QuirksMode,
++    collector: &mut RelativeSelectorDependencyCollector<'a, '_, Element<'dom>>,
++) {
++    let wrapper = ElementWrapper::new(element, snapshots);
++    let Some(snapshot) = wrapper.snapshot() else {
++        return;
++    };
++    let map = data.relative_selector_invalidation_map();
++
++    let mut classes = SmallVec::<[Atom; 8]>::new();
++    let mut removed_classes = 0;
++    if snapshot.class_changed() {
++        snapshot.each_class(|class| {
++            if !element.has_class(class, CaseSensitivity::CaseSensitive) {
++                classes.push(class.0.clone());
++            }
++        });
++        removed_classes = classes.len();
++        element.each_class(|class| {
++            if !snapshot.has_class(class, CaseSensitivity::CaseSensitive) {
++                classes.push(class.0.clone());
++            }
++        });
++        for class in &classes {
++            for dependency in map
++                .class_to_selector
++                .get(class, quirks_mode)
++                .into_iter()
++                .flatten()
++            {
++                collector.add_dependency(dependency, element, scope);
++            }
++        }
++    }
++
++    let mut removed_id = None;
++    if snapshot.id_changed() && snapshot.id_attr() != element.id() {
++        removed_id = snapshot.id_attr();
++        for id in removed_id.into_iter().chain(element.id()) {
++            for dependency in map.id_to_selector.get(id, quirks_mode).into_iter().flatten() {
++                collector.add_dependency(dependency, element, scope);
++            }
++        }
++    }
++
++    snapshot.each_attr_changed(|name| {
++        for dependency in map
++            .other_attribute_affecting_selectors
++            .get(name)
++            .into_iter()
++            .flatten()
++        {
++            collector.add_dependency(dependency, element, scope);
++        }
++    });
++
++    let changed_states = wrapper.state_changes();
++    if !changed_states.is_empty() {
++        map.state_affecting_selectors.lookup_with_additional(
++            element,
++            quirks_mode,
++            removed_id,
++            &classes[..removed_classes],
++            changed_states,
++            |dependency| {
++                if dependency.state.intersects(changed_states) {
++                    collector.add_dependency(&dependency.dep, element, scope);
++                }
++                true
++            },
++        );
++    }
++}
++
++/// Marks what depends, through `:has()`, on `element` being where it is. Call
++/// this after `element` is inserted, or before it is removed. Returns whether
++/// there is anything.
++pub(crate) fn tree_changed(
++    stylist: &Stylist,
++    element: Element<'_>,
++    change: RelativeSelectorChange,
++) -> bool {
++    if !relative_selectors_used() {
++        return false;
++    }
++    let parent = element.parent_element();
++    let previous = element.prev_sibling_element();
++    let next = element.next_sibling_element();
++
++    // Only elements that `:has()` looked at can change its result, or those
++    // next to one or inside one.
++    let mut search_direction = ElementSelectorFlags::empty();
++    if let Some(parent) = parent {
++        search_direction |= parent.relative_selector_search_direction() &
++            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR;
++    }
++    if let Some(previous) = previous {
++        search_direction |= previous.relative_selector_search_direction() &
++            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING;
++        // `:has(~ .a .b)` looks inside later siblings as well.
++        search_direction |= previous.relative_selector_search_direction() &
++            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR;
++    }
++    if search_direction.is_empty() &&
++        next.is_none_or(|next| next.relative_selector_search_direction().is_empty())
++    {
++        return false;
++    }
++
++    let quirks_mode = stylist.quirks_mode();
++    watch_invalidations(|| {
++        if change == RelativeSelectorChange::RemovedWithPendingChanges {
++            // Styling has not seen the current attributes of everything in
++            // here, so they do not say what the selectors matched.
++            invalidate_all_anchors(element);
++            return;
++        }
++
++        if !search_direction.is_empty() {
++            let operation = match change {
++                RelativeSelectorChange::Inserted if next.is_none() => DomMutationOperation::Append,
++                RelativeSelectorChange::Inserted => DomMutationOperation::Insert,
++                _ => DomMutationOperation::Remove,
++            };
++            invalidator(element, quirks_mode, None, Default::default())
++                .invalidate_relative_selectors_for_dom_mutation(
++                    true,
++                    stylist,
++                    search_direction,
++                    operation,
++                );
++        }
++
++        // The elements on both sides were next to each other before the
++        // insertion, or will be after the removal.
++        if let (Some(previous), Some(next)) = (previous, next) {
++            invalidator(
++                previous,
++                quirks_mode,
++                None,
++                SiblingTraversalMap::new(previous, previous.prev_sibling_element(), Some(next)),
++            )
++            .invalidate_relative_selectors_for_dom_mutation(
++                false,
++                stylist,
++                ElementSelectorFlags::empty(),
++                DomMutationOperation::SideEffectPrevSibling,
++            );
++            invalidator(
++                next,
++                quirks_mode,
++                None,
++                SiblingTraversalMap::new(next, Some(previous), next.next_sibling_element()),
++            )
++            .invalidate_relative_selectors_for_dom_mutation(
++                false,
++                stylist,
++                ElementSelectorFlags::empty(),
++                DomMutationOperation::SideEffectNextSibling,
++            );
++        }
++
++        let Some(parent) = parent else {
++            return;
++        };
++        match (previous, next) {
++            (None, None) => {
++                structure_changed(stylist, parent, TSStateForInvalidation::EMPTY);
++                return;
++            },
++            (None, Some(next)) => {
++                structure_changed(stylist, next, TSStateForInvalidation::NTH_EDGE_FIRST)
++            },
++            (Some(previous), None) => {
++                structure_changed(stylist, previous, TSStateForInvalidation::NTH_EDGE_LAST)
++            },
++            _ => {},
++        }
++        if parent.has_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR) ||
++            parent.has_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS)
++        {
++            let mut child = parent.first_element_child();
++            while let Some(sibling) = child {
++                if sibling != element {
++                    structure_changed(stylist, sibling, TSStateForInvalidation::NTH);
++                }
++                child = sibling.next_sibling_element();
++            }
++        }
++    })
++}
++
++/// Marks what depends, through `:has()`, on whether `element` matches one of
++/// the tree-structural pseudo-classes in `state`.
++fn structure_changed(stylist: &Stylist, element: Element<'_>, state: TSStateForInvalidation) {
++    if element.relative_selector_search_direction().is_empty() {
++        return;
++    }
++    invalidator(element, stylist.quirks_mode(), None, Default::default())
++        .invalidate_relative_selectors_for_this(
++            stylist,
++            |element, scope, data, quirks_mode, collector| {
++                data.relative_invalidation_map_attributes()
++                    .ts_state_to_selector
++                    .lookup_with_additional(
++                        *element,
++                        quirks_mode,
++                        None,
++                        &[],
++                        ElementState::empty(),
++                        |dependency| {
++                            if dependency.state.intersects(state) {
++                                collector.add_dependency(&dependency.dep, *element, scope);
++                            }
++                            true
++                        },
++                    );
++            },
++        );
++}
++
++/// Marks every element that `:has()` was matched on from which it can have
++/// looked at `element`.
++fn invalidate_all_anchors(element: Element<'_>) {
++    let mut current = Some(element);
++    while let Some(ancestor) = current {
++        let mut candidate = Some(ancestor);
++        while let Some(anchor) = candidate {
++            if anchor != element {
++                invalidate_anchor(anchor);
++            }
++            candidate = anchor.prev_sibling_element();
++        }
++        current = ancestor.parent_element();
++    }
++}
++
++fn invalidate_anchor(anchor: Element<'_>) {
++    // The anchor is not what the rule styles: that can be anything inside it,
++    // or a later sibling or inside one.
++    if anchor.has_selector_flags(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT) {
++        let scope = anchor.parent_element().unwrap_or(anchor);
++        if let Some(mut data) = scope.mutate_data() {
++            data.hint.insert(RestyleHint::restyle_subtree());
++        } else {
++            return;
++        }
++        mark_path_to(scope);
++    } else if anchor.has_selector_flags(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR) {
++        if let Some(mut data) = anchor.mutate_data() {
++            data.hint.insert(RestyleHint::RESTYLE_SELF);
++        } else {
++            return;
++        }
++        mark_path_to(anchor);
++    }
++}
 diff --git a/style_ext.rs b/style_ext.rs
-index c55b84d..01fbba3 100644
+index c55b84d..c40a3d2 100644
 --- a/style_ext.rs
 +++ b/style_ext.rs
-@@ -885,6 +885,19 @@ impl ComputedValuesExt for ComputedValues {
+@@ -24,8 +24,8 @@ use style::values::CSSFloat;
+ use style::values::computed::basic_shape::ClipPath;
+ use style::values::computed::image::Image as ComputedImageLayer;
+ use style::values::computed::{
+-    BorderSideWidth, BorderStyle, Inset, ItemPlacement, LengthPercentage, Margin, SelfAlignment,
+-    TextWrapMode, TopLayer, WhiteSpaceCollapse,
++    BorderSideWidth, BorderStyle, ContainerType, Inset, ItemPlacement, LengthPercentage, Margin,
++    SelfAlignment, TextWrapMode, TopLayer, WhiteSpaceCollapse,
+ };
+ use style::values::generics::box_::Perspective;
+ use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
+@@ -357,6 +357,8 @@ pub(crate) trait ComputedValuesExt {
+     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow;
+     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
+     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
++    fn has_inline_size_containment(&self) -> bool;
++    fn has_block_size_containment(&self) -> bool;
+     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
+     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
+     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
+@@ -768,10 +770,31 @@ impl ComputedValuesExt for ComputedValues {
+             return true;
+         }
+ 
++        // zro: <https://drafts.csswg.org/css-conditional-5/#container-type>:
++        // query containers establish an independent formatting context.
++        if self.get_box().container_type.is_size_container_type() {
++            return true;
++        }
++
+         // TODO: We need to handle CSS Contain here.
+         false
+     }
+ 
++    /// zro: whether the contents of the box do not affect its inline size, as
++    /// it is a query container. Containment has no effect on tables.
++    fn has_inline_size_containment(&self) -> bool {
++        self.get_box().container_type.is_size_container_type() &&
++            self.get_box().display.inside() != stylo::DisplayInside::Table
++    }
++
++    /// zro: like [`Self::has_inline_size_containment`] for the block size.
++    fn has_block_size_containment(&self) -> bool {
++        self.get_box()
++            .container_type
++            .intersects(ContainerType::SIZE) &&
++            self.get_box().display.inside() != stylo::DisplayInside::Table
++    }
++
+     /// Whether or not the `overflow` value of this style establishes a scroll container.
+     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool {
+         self.effective_overflow(fragment_flags)
+@@ -885,6 +908,19 @@ impl ComputedValuesExt for ComputedValues {
              return true;
          }
  
@@ -2850,10 +5401,412 @@ index c55b84d..01fbba3 100644
          // > For CSS, setting `isolation` to `isolate` will turn the element into a stacking context.
          // Note `will-change: isolation` is handled above by `STACKING_CONTEXT_UNCONDITIONAL`.
 diff --git a/stylesheets/servo.css b/stylesheets/servo.css
-index cfdb29d..6cfba1b 100644
+index cfdb29d..43afcdd 100644
 --- a/stylesheets/servo.css
 +++ b/stylesheets/servo.css
-@@ -437,13 +437,14 @@ details[open]::details-content {
+@@ -6,24 +6,27 @@ input[type="hidden"] {
+   display: none !important;
+ }
+ 
++/* zro: the sizes, borders and spacing of controls are those of Chrome, which
++ * pages are made for. The 2px borders stand for the native look of a control:
++ * as long as the page leaves them alone they are painted as a thin rounded
++ * line (see `native_control` in `display_list/mod.rs`). */
++
+ /* Textual inputs */
+-input:not([type="file"], [type="image"]),
+-textarea {
++input:not([type="file"], [type="image"], [type="checkbox"], [type="radio"]) {
+   background-color: Field;
+-  border: solid grey 1px;
++  border: 2px inset rgb(118, 118, 118);
+   color: FieldText;
+ }
+ 
+-input[type="radio"] {
+-  border: none;
+-}
+-
+ textarea {
+-    padding: 2px;
++  background-color: Field;
++  border: 1px solid rgb(118, 118, 118);
++  color: FieldText;
++  padding: 2px;
+ }
+ 
+-input:not([type="image"]) {
+-    padding: 1px 2px;
++input:not([type="image"], [type="checkbox"], [type="radio"], [type="file"]) {
++  padding: 1px 2px;
+ }
+ 
+ /* Matches https://searchfox.org/mozilla-central/rev/a1f4cb9fc03d81be41ca2ba81294592df784364d/layout/style/res/forms.css#120-132 */
+@@ -31,11 +34,9 @@ button,
+ input,
+ select,
+ textarea {
+-  font-family: sans-serif;
+-  font-size: 0.8333em;
++  font: 13.3333px Arial, sans-serif;
+   appearance: auto;
+   letter-spacing: initial;
+-  line-height: initial;
+   text-align: initial;
+   text-indent: initial;
+   text-shadow: initial;
+@@ -43,15 +44,15 @@ textarea {
+   word-spacing: initial;
+ }
+ 
+-input:disabled,
+-textarea:disabled {
+-  cursor: unset;
+-  color: grey;
+-  border-color: lightgrey;
++textarea {
++  font-family: monospace;
+ }
+ 
+-input[type="radio"]:disabled {
+-  border: none;
++input:disabled,
++textarea:disabled {
++  cursor: default;
++  color: rgb(84, 84, 84);
++  border-color: rgba(118, 118, 118, 0.3);
+ }
+ 
+ /* FIXME(#36982): Use `display: block; align-content: center` instead of flex. */
+@@ -111,20 +112,33 @@ textarea::selection {
+ 
+ /* Button type inputs */
+ button,
+-select,
+ input[type="button"],
+ input[type="submit"],
+ input[type="reset"],
+-input[type="color"],
+ input[type="file"]::file-selector-button {
+   cursor: default;
+-  background: ButtonFace;
+-  border-radius: 2px;
++  background-color: ButtonFace;
++  border: 2px outset ButtonBorder;
++  padding: 1px 6px;
++  color: ButtonText;
++}
++
++input[type="color"] {
++  background-color: ButtonFace;
+   border: 1px solid ButtonBorder;
+-  padding: 4px;
++  padding: 1px 2px;
+   color: ButtonText;
+ }
+ 
++select {
++  -moz-default-appearance: menulist;
++  cursor: default;
++  background-color: Field;
++  border: 1px solid rgb(118, 118, 118);
++  color: FieldText;
++  white-space: pre;
++}
++
+ input[type="text"],
+ input[type="email"],
+ input[type="date"],
+@@ -142,64 +156,51 @@ input[type="file"]::file-selector-button {
+ }
+ 
+ button:hover,
+-select:hover,
+ input[type="button"]:hover,
+ input[type="submit"]:hover,
+ input[type="reset"]:hover,
+-input[type="color"]:hover,
+ input[type="file"]:hover::file-selector-button {
+-  background: lightgrey;
++  background-color: rgb(229, 229, 229);
+ }
+ 
+ button:active,
+-select:active,
+ input[type="button"]:active,
+ input[type="submit"]:active,
+ input[type="reset"]:active,
+-input[type="color"]:active,
+ input[type="file"]:active::file-selector-button {
+-  border-color: grey;
+-  background: gainsboro;
+-}
+-
+-button:focus,
+-select:focus,
+-input[type="button"]:focus,
+-input[type="color"]:focus,
+-input[type="range"]:focus,
+-input[type="reset"]:focus,
+-input[type="submit"]:focus,
+-input[type="file"]:focus::file-selector-button,
+-input[type="radio"]:focus {
+-  outline: none;
++  background-color: rgb(245, 245, 245);
+ }
+ 
+ button:disabled,
+-select:disabled,
+ input[type="button"]:disabled,
+ input[type="submit"]:disabled,
+ input[type="reset"]:disabled,
+-input[type="color"]:disabled,
+ input[type="file"]:disabled::file-selector-button {
+-  background: rgb(240, 240, 240);
+-  border-color: lightgrey;
+-  color: grey;
++  background-color: rgba(239, 239, 239, 0.3);
++  border-color: rgba(16, 16, 16, 0.3);
++  color: rgba(16, 16, 16, 0.3);
++}
++
++select:disabled {
++  border-color: rgba(118, 118, 118, 0.3);
++  color: rgb(109, 109, 109);
++  opacity: 0.7;
+ }
+ 
+ input[type="file"]::file-selector-button {
+   display: inline-block;
+-  margin-inline-end: 0.25em;
++  margin-inline-end: 4px;
+ }
+ 
+ input[type="file"] {
+   cursor: default;
+   display: inline-block;
+-  padding-inline-end: 0.5em;
++  white-space: pre;
+ }
+ 
+ input[type="color"] {
+-  width: 64px;
+-  height: 32px;
++  width: 50px;
++  height: 27px;
+ }
+ 
+ input::color-swatch {
+@@ -213,8 +214,8 @@ input::color-swatch {
+ 
+ /* Range inputs */
+ input[type="range"] {
+-  margin-inline: 8px;
+-  width: 100px;
++  margin: 2px;
++  width: 129px;
+   min-height: 16px;
+   padding: 0px;
+   position: relative;
+@@ -242,30 +243,21 @@ input[type="range"]::slider-fill {
+ input[type="range"]::slider-track {
+   width: 100%;
+   height: 4px;
+-  background-color: ButtonFace;
+-  border-color: ButtonBorder;
+-}
+-
+-input[type="range"]:hover::slider-track {
+-  background: lightgrey;
+-}
+-
+-input[type="range"]:active::slider-track {
+-  border-color: grey;
+-  background: gainsboro;
++  background-color: rgb(239, 239, 239);
++  border-color: rgb(178, 178, 178);
+ }
+ 
+ input[type="range"]::slider-fill {
+   height: 4px;
+-  background-color: #007aff;
+-  border-color: #007aff;
++  background-color: #0075ff;
++  border-color: #0075ff;
+ }
+ 
+ input[type="range"]::slider-thumb {
+   width: 16px;
+   height: 16px;
+   border-radius: 50%;
+-  background: #007aff;
++  background: #0075ff;
+ 
+   /* The thumb is placed by setting `inset-inline-start` to the value's position within the
+      input's padding box. Adjust inline direction by width so thumb is centered on range value. */
+@@ -278,123 +270,77 @@ input[type="range"]:disabled::slider-thumb {
+   border-color: rgba(180, 180, 180);
+ }
+ 
+-/* Checkbox and radio button inputs */
++/* Checkbox and radio button inputs. The box, tick and dot are all drawn by the
++ * pseudo-elements, which only exist while the control has its native look: the
++ * rules below do not apply once a page sets `appearance: none`, and those of a
++ * page only do then (see `match_pseudo` in stylo's `style_resolver.rs`). */
+ input[type="checkbox"],
+ input[type="radio"] {
+-  margin-inline: 4px 2px;
+-
+-  /* Offset the outline a bit so that it doesn't just make the rounded border thicker. */
+-  outline-offset: 0.4px;
+-
+-  /* Allow for centering the bullet or check. */
++  display: inline-block;
+   position: relative;
++  width: 13px;
++  height: 13px;
+ }
+ 
+ input[type="checkbox"] {
+-  border: 1px solid grey;
++  margin: 3px 3px 3px 4px;
+ }
+ 
+-input[type="checkbox"]:disabled {
+-  border-color: lightgrey;
++input[type="radio"] {
++  margin: 3px 3px 0 5px;
++  border-radius: 50%;
+ }
+ 
+-input[type="checkbox"] {
+-  display: inline-block;
+-  position: relative;
+-
+-  width: 14px;
+-  height: 14px;
+-  max-width: 14px;
+-  max-height: 14px;
+-  min-width: 14px;
+-  min-height: 14px;
+-
++input[type="checkbox"]::before,
++input[type="radio"]::before {
++  content: "";
++  position: absolute;
++  inset: 0;
++  box-sizing: border-box;
++  border: 1px solid rgb(118, 118, 118);
+   border-radius: 2px;
+-
+-  /* This prevents the baseline from escaping and changing the baseline of the containing line. */
+-  overflow: hidden;
++  background: white center / 100% 100% no-repeat;
+ }
+ 
+-input[type="checkbox"]::before {
+-  content: "";
+-  font-size: 12px;
+-  position: absolute;
+-  top: 50%;
+-  left: 50%;
+-  transform: translate(-50%, -50%);
++input[type="radio"]::before {
++  border-radius: 50%;
+ }
+ 
+-input[type="checkbox"]:disabled::before {
+-  color: grey;
++input:is([type="checkbox"], [type="radio"]):hover::before {
++  border-color: rgb(79, 79, 79);
+ }
+ 
+ input[type="checkbox"]:checked::before {
+-  content: "✔";
++  border-color: #0075ff;
++  background-color: #0075ff;
++  background-image: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 11"><path d="M1.8 5.6l2.6 2.6 4.9-5.4" fill="none" stroke="white" stroke-width="1.7"/></svg>');
+ }
+ 
+ input[type="checkbox"]:indeterminate::before {
+-  content: "—";
++  border-color: #0075ff;
++  background-color: #0075ff;
++  background-image: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 11"><path d="M2 5.5h7" stroke="white" stroke-width="1.7"/></svg>');
+ }
+ 
+-input[type="radio"] {
+-  display: inline-block;
+-
+-  /* TODO: According to https://wpt.fyi/results/css/css-grid/stretch-grid-item-radio-input.html,
+-     radio buttons should be able to grow / shrink depending of the width/height of the input
+-     element. These values should probably be changed once `aspect-ratio` has been supported
+-     for non-replaced elements.
+-  */
+-  min-height: 14px;
+-  min-width: 14px;
+-  height: 14px;
+-  width: 14px;
+-}
+-
+-/* This creates the ring of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements. */
+-input[type="radio"]::before {
+-  content: "";
+-  background: transparent;
+-
+-  /* TODO: The ring should be able to grow & shrink according to min(width, height).
+-    However, this is currently not possible to be implemented as `aspect-ratio` hasn't
+-    been supported for non-replaced elements.
+-  */
+-  width: 10px;
+-  height: 10px;
+-
+-  /* Center the bullet in the containing block. */
+-  position: absolute;
+-  top: 50%;
+-  left: 50%;
+-  transform: translate(-50%, -50%);
+-  border: 2px solid grey;
+-  border-radius: 50%;
++input[type="radio"]:checked::before {
++  border-color: #0075ff;
+ }
+ 
+-/* This creates the bullet of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements.*/
+-input[type="radio"]::after {
++input[type="radio"]:checked::after {
+   content: "";
+-  background: transparent;
+-
+-  /* TODO:  The bullet should be able to grow & shrink according to min(width, height).
+-  However, this is currently not possible to be implemented as `aspect-ratio` hasn't been supported for non-replaced elements. */
+-  width: 8px;
+-  height: 8px;
+-
+-  /* Center the bullet in the containing block. */
+   position: absolute;
+-  top: 50%;
+-  left: 50%;
+-  transform: translate(-50%, -50%);
++  inset: 23%;
+   border-radius: 50%;
++  background: #0075ff;
+ }
+ 
+-input[type="radio"]:checked::after {
+-  background: black;
++input:is([type="checkbox"], [type="radio"]):disabled::before {
++  border-color: rgba(118, 118, 118, 0.3);
+ }
+ 
++input[type="checkbox"]:is(:checked, :indeterminate):disabled::before,
+ input[type="radio"]:checked:disabled::after {
+-  background: grey;
++  background-color: rgb(203, 203, 203);
+ }
+ 
+ center { text-align: -moz-center; }
+@@ -437,13 +383,14 @@ details[open]::details-content {
  }
  
  /*
@@ -2874,3 +5827,87 @@ index cfdb29d..6cfba1b 100644
  
  *|*::-servo-anonymous-box {
    unicode-bidi: inherit;
+@@ -503,10 +450,13 @@ svg > * {
+ 
+ meter {
+   display: inline-block;
+-  width: 100px;
+-  height: 12px;
+-  border-radius: 6px;
+-  background: linear-gradient(#e6e6e6, #e6e6e6, #eeeeee 20%, #cccccc 45%, #cccccc 55%);
++  box-sizing: border-box;
++  width: 5em;
++  height: 1em;
++  vertical-align: -0.2em;
++  border-radius: 0.5em;
++  background: rgb(239, 239, 239);
++  box-shadow: inset 0 0 0 1px rgb(178, 178, 178);
+   overflow: clip;
+ }
+ 
+@@ -534,6 +484,10 @@ details > summary:first-of-type {
+   counter-increment: list-item 0;
+   list-style: disclosure-closed inside;
+ }
++/* The font of the marker must not make the line taller. */
++details > summary:first-of-type::marker {
++  line-height: 0;
++}
+ details[open] > summary:first-of-type {
+   list-style-type: disclosure-open;
+ }
+@@ -541,16 +495,20 @@ details[open] > summary:first-of-type {
+ /* Styles for the <progress> element */
+ progress {
+   display: inline-block;
+-  width: 200px;
+-  height: 6px;
+-  border-radius: 3px;
+-  border: 1px solid rgba(0, 0, 0, 0.5);
++  box-sizing: border-box;
++  width: 10em;
++  height: 1em;
++  vertical-align: -0.2em;
++  border-radius: 0.5em;
++  background: rgb(239, 239, 239);
++  box-shadow: inset 0 0 0 1px rgb(178, 178, 178);
+ }
+ 
+ progress::-moz-progress-bar {
+   display: block;
+   height: 100%;
+-  background-color: #7a3;
++  border-radius: inherit;
++  background-color: #0075ff;
+ }
+ 
+ slot {
+diff --git a/stylesheets/user-agent.css b/stylesheets/user-agent.css
+index c50fcb0..2eec18f 100644
+--- a/stylesheets/user-agent.css
++++ b/stylesheets/user-agent.css
+@@ -405,7 +405,7 @@ fieldset {
+   margin-left: 2px; margin-right: 2px;
+   border: groove 2px;
+   border-color: ThreeDFace; /* FIXME: system color */
+-  padding: 0.35em 0.625em 0.75em;
++  padding: 0.35em 0.75em 0.625em;
+   min-width: min-content;
+ }
+ 
+diff --git a/traversal.rs b/traversal.rs
+index 6066fd1..43149a8 100644
+--- a/traversal.rs
++++ b/traversal.rs
+@@ -205,6 +205,11 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+         return element_damage | damage_from_parent;
+     }
+ 
++    let mut element_damage = element_damage;
++    if layout_context.rebuild_all_boxes {
++        element_damage.insert(LayoutDamage::BoxDamage | LayoutDamage::Relayout);
++    }
++
+     let mut damage_set = ElementDamageSet {
+         node,
+         from_parent: damage_from_parent,

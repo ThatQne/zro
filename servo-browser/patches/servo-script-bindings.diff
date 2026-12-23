@@ -1,5 +1,5 @@
 diff --git a/codegen/Bindings.conf b/codegen/Bindings.conf
-index 8c9c17a..b6f2461 100644
+index 8c9c17a..8aa18b2 100644
 --- a/codegen/Bindings.conf
 +++ b/codegen/Bindings.conf
 @@ -286,6 +286,7 @@ DOMInterfaces = {
@@ -10,6 +10,15 @@ index 8c9c17a..b6f2461 100644
          'Anchors',
          'Append',
          'Applets',
+@@ -536,7 +537,7 @@ DOMInterfaces = {
+ },
+ 
+ 'FontFaceSet': {
+-    'cx': ['Add', 'Load', 'Ready', 'Clear', 'Delete', 'Size'],
++    'cx': ['Add', 'Check', 'Load', 'Ready', 'Clear', 'Delete', 'Size'],
+ },
+ 
+ 'FontFaceSetLoadEvent': {
 @@ -724,6 +725,11 @@ DOMInterfaces = {
      'cx_no_gc': ['Length', 'Item', 'IndexedGetter', 'NamedGetter', 'NamedItem'],
  },
@@ -125,6 +134,22 @@ index c0f4bbd..238cbba 100644
 +
 +// https://drafts.csswg.org/web-animations-1/#the-animationreplacestate-enumeration
 +enum AnimationReplaceState { "active", "removed", "persisted" };
+diff --git a/webidls/CSSContainerRule.webidl b/webidls/CSSContainerRule.webidl
+new file mode 100644
+index 0000000..5739d63
+--- /dev/null
++++ b/webidls/CSSContainerRule.webidl
+@@ -0,0 +1,10 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.csswg.org/css-conditional-5/#the-csscontainerrule-interface
++[Exposed=Window]
++interface CSSContainerRule : CSSConditionRule {
++    readonly attribute DOMString containerName;
++    readonly attribute DOMString containerQuery;
++};
 diff --git a/webidls/Document.webidl b/webidls/Document.webidl
 index f7543e8..5264282 100644
 --- a/webidls/Document.webidl
@@ -149,6 +174,20 @@ index f7543e8..5264282 100644
 +partial interface Document {
 +  [Pref="dom_web_animations_enabled"] sequence<Animation> getAnimations();
 +};
+diff --git a/webidls/FontFaceSet.webidl b/webidls/FontFaceSet.webidl
+index cf69f7c..eec26e3 100644
+--- a/webidls/FontFaceSet.webidl
++++ b/webidls/FontFaceSet.webidl
+@@ -46,7 +46,8 @@ interface FontFaceSet : EventTarget {
+ 
+   // return whether all fonts in the fontlist are loaded
+   // (does not initiate load if not available)
+-  // boolean check(DOMString font, optional DOMString text = " ");
++  [Pref="dom_fontface_enabled", Throws]
++  boolean check(DOMString font, optional DOMString text = " ");
+ 
+   // async notification that font loading and layout operations are done
+   readonly attribute Promise<FontFaceSet> ready;
 diff --git a/webidls/HTMLAllCollection.webidl b/webidls/HTMLAllCollection.webidl
 new file mode 100644
 index 0000000..371b426

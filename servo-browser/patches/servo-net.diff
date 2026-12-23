@@ -27,6 +27,430 @@ index b9efee2..a1a284e 100644
  [dev-dependencies.rustls]
  version = "0.23"
  features = [
+diff --git a/async_runtime.rs b/async_runtime.rs
+index f8b8979..5b08ec7 100644
+--- a/async_runtime.rs
++++ b/async_runtime.rs
+@@ -81,6 +81,16 @@ where
+         .spawn(task);
+ }
+ 
++/// zro: like [`spawn_task`], keeping a handle to its result. None before the
++/// runtime is there.
++pub fn spawn_task_with_handle<F>(task: F) -> Option<tokio::task::JoinHandle<F::Output>>
++where
++    F: Future + 'static + std::marker::Send,
++    F::Output: Send + 'static,
++{
++    Some(ASYNC_RUNTIME_HANDLE.get()?.spawn(task))
++}
++
+ /// Spawn a blocking task using the handle to the runtime.
+ pub fn spawn_blocking_task<F>(task: F) -> F::Output
+ where
+diff --git a/connector.rs b/connector.rs
+index d13b910..642eb9f 100644
+--- a/connector.rs
++++ b/connector.rs
+@@ -6,8 +6,8 @@ use std::cell::RefCell;
+ use std::collections::hash_map::HashMap;
+ use std::convert::TryFrom;
+ use std::error::Error;
+-use std::sync::{Arc, LazyLock};
+-use std::time::Duration;
++use std::sync::{Arc, LazyLock, OnceLock};
++use std::time::{Duration, Instant};
+ use std::{fmt, io};
+ 
+ use futures::task::{Context, Poll};
+@@ -23,18 +23,21 @@ use hyper_util::client::legacy::connect::{
+     Connected, Connection, HttpConnector as HyperHttpConnector,
+ };
+ use hyper_util::rt::{TokioIo, TokioTimer};
+-use log::warn;
++use log::{debug, warn};
+ use parking_lot::Mutex;
+ use rustls::client::danger::ServerCertVerifier;
+ use rustls::client::{ClientConnection, EchStatus};
+ use rustls::crypto::CryptoProvider;
+ use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
++use rustls_pki_types::pem::PemObject;
+ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+ use servo_config::pref;
+ use tokio::net::TcpStream;
++use tokio::sync::watch;
++use tokio::task::JoinHandle;
+ use tower::Service;
+ 
+-use crate::async_runtime::spawn_task;
++use crate::async_runtime::{async_runtime_initialized, spawn_task, spawn_task_with_handle};
+ use crate::hosts::replace_host;
+ 
+ pub const BUF_SIZE: usize = 32768;
+@@ -53,6 +56,10 @@ impl ServoHttpConnector {
+     fn new() -> ServoHttpConnector {
+         let mut inner = HyperHttpConnector::new();
+         inner.enforce_http(false);
++        // zro: as other browsers do. With Nagle's algorithm on, a small write
++        // (an HTTP/2 request's headers) waits until the server acknowledges
++        // the one before it: a round trip, or the server's delayed ACK timer.
++        inner.set_nodelay(true);
+         inner.set_happy_eyeballs_timeout(None);
+         inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
+         ServoHttpConnector { inner }
+@@ -88,9 +95,14 @@ impl Service<Destination> for ServoHttpConnector {
+             }
+         }
+ 
++        let started = Instant::now();
++        let host = new_dest.host().unwrap_or("").to_owned();
+         Box::pin(
+             self.inner
+                 .call(new_dest)
++                .inspect_ok(move |_| {
++                    debug!(target: "zro::connect", "tcp {host} {:?}", started.elapsed())
++                })
+                 .map_err(|error| ConnectionError::HttpError(BoxError::from(error))),
+         )
+     }
+@@ -290,9 +302,12 @@ where
+     }
+ 
+     fn call(&mut self, dst: Destination) -> Self::Future {
++        let started = Instant::now();
++        let host = dst.host().unwrap_or("").to_owned();
+         let future = self.inner.call(dst);
+         Box::pin(async move {
+             let stream = future.await.map_err(|error| -> BoxError { error })?;
++            debug!(target: "zro::connect", "ready {host} {:?}", started.elapsed());
+             Ok(InstrumentedStream::from_maybe_https_stream(stream))
+         })
+     }
+@@ -437,6 +452,18 @@ pub fn prewarm_tls() {
+         let mut sink = [0u8; 32];
+         // The first access can be slow, if the provider needs to gather entropy.
+         let _ = CRYPTO_PROVIDER_CACHE.secure_random.fill(&mut sink);
++        // zro: the first certificate chain Windows builds in a process takes
++        // 35-50 ms (it opens the system's certificate stores), later ones a
++        // few. Build one here: a public root, which needs no network.
++        if let Ok(root) = CertificateDer::from_pem_slice(include_bytes!("isrg-root-x1.pem")) {
++            let _ = RUSTLS_PLATFORM_VERIFIER_CACHE.verify_server_cert(
++                &root,
++                &[],
++                &ServerName::try_from("localhost").expect("a valid name"),
++                &[],
++                UnixTime::now(),
++            );
++        }
+         // Note: We don't need to explicitly force initialize RUSTLS_PLATFORM_VERIFIER_CACHE,
+         // since the resource manager thread will do that during startup.
+     }
+@@ -551,13 +578,22 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
+         ocsp_response: &[u8],
+         now: UnixTime,
+     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+-        let error = match self.main_verifier.verify_server_cert(
++        let started = Instant::now();
++        let result = self.main_verifier.verify_server_cert(
+             end_entity,
+             intermediates,
+             server_name,
+             ocsp_response,
+             now,
+-        ) {
++        );
++        debug!(
++            target: "zro::connect",
++            "verify {} {:?} stapled={}",
++            server_name.to_str(),
++            started.elapsed(),
++            !ocsp_response.is_empty(),
++        );
++        let error = match result {
+             Ok(result) => return Ok(result),
+             Err(error) => error,
+         };
+@@ -665,7 +701,258 @@ impl Service<Destination> for ProxyConnector {
+     }
+ }
+ 
+-pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
++type EarlyStream = InstrumentedStream<TokioIo<TcpStream>>;
++
++/// How long a connection opened ahead waits for a request. Chrome keeps unused
++/// ones for about as long.
++const EARLY_CONNECTION_LIFETIME: Duration = Duration::from_secs(10);
++/// How long a request waits for another one's connection to the same server.
++const SHARED_CONNECTION_TIMEOUT: Duration = Duration::from_millis(1000);
++/// An HTTP/2 connection used this recently is taken to be still open.
++const LIKELY_OPEN: Duration = Duration::from_secs(60);
++
++/// zro: what is known about the connections to one server.
++#[derive(Default)]
++struct ServerConnections {
++    /// A connection opened ahead of the first request (see [`preconnect`]).
++    early: Option<(Instant, JoinHandle<Result<EarlyStream, BoxError>>)>,
++    /// Closes when the connection being opened now is ready, or failed.
++    opening: Option<watch::Receiver<()>>,
++    /// The server negotiated HTTP/1: its requests need a connection each.
++    http1: bool,
++    /// When a request last went to an HTTP/2 connection of this server.
++    http2_used: Option<Instant>,
++}
++
++type Servers = Arc<Mutex<HashMap<String, ServerConnections>>>;
++
++/// zro: the connector of [`ServoClient`]. On top of opening connections it
++/// - hands out connections that were opened ahead of the request;
++/// - lets the requests of a page that go to the same server at the same time
++///   share the first connection. hyper only knows that a server speaks HTTP/2
++///   once connected, so each of them opened its own connection and finished
++///   its own TLS handshake, to then use the first one.
++#[derive(Clone)]
++pub struct SharingConnector {
++    inner: InstrumentedConnector<ProxyConnector>,
++    servers: Servers,
++}
++
++fn server_key(destination: &Destination) -> Option<String> {
++    Some(format!(
++        "{}://{}",
++        destination.scheme_str()?,
++        destination.authority()?.as_str().to_ascii_lowercase()
++    ))
++}
++
++/// Whether the other side has closed `stream` while it waited to be used.
++fn is_closed(stream: &EarlyStream) -> bool {
++    let tcp = match &stream.inner {
++        MaybeHttpsStream::Http(tcp) => tcp.inner(),
++        MaybeHttpsStream::Https(tls) => tls.inner().get_ref().0.inner().inner(),
++    };
++    // Whoever uses the connection next polls it again with their own waker.
++    let mut cx = Context::from_waker(std::task::Waker::noop());
++    let mut byte = [0u8; 1];
++    let mut buffer = tokio::io::ReadBuf::new(&mut byte);
++    match tcp.poll_peek(&mut cx, &mut buffer) {
++        Poll::Ready(Ok(length)) => length == 0,
++        Poll::Ready(Err(_)) => true,
++        Poll::Pending => false,
++    }
++}
++
++fn negotiated_http2(stream: &EarlyStream) -> bool {
++    match &stream.inner {
++        MaybeHttpsStream::Http(_) => false,
++        MaybeHttpsStream::Https(tls) => {
++            tls.inner().get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes())
++        },
++    }
++}
++
++impl Service<Destination> for SharingConnector {
++    type Response = EarlyStream;
++    type Error = BoxError;
++    type Future =
++        std::pin::Pin<Box<dyn Future<Output = Result<EarlyStream, BoxError>> + Send>>;
++
++    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++        self.inner.poll_ready(cx)
++    }
++
++    fn call(&mut self, destination: Destination) -> Self::Future {
++        let mut inner = self.inner.clone();
++        let Some(key) = server_key(&destination) else {
++            return Box::pin(async move { inner.call(destination).await });
++        };
++        let servers = self.servers.clone();
++        let (opened, opening) = watch::channel(());
++        let early = {
++            let mut servers = servers.lock();
++            let server = servers.entry(key.clone()).or_default();
++            server.opening = Some(opening);
++            server.early.take()
++        };
++        Box::pin(async move {
++            // Dropped when this ends in any way, which lets the others go.
++            let opened = opened;
++            if let Some((since, connection)) = early &&
++                since.elapsed() < EARLY_CONNECTION_LIFETIME &&
++                let Ok(Ok(stream)) = connection.await &&
++                !is_closed(&stream)
++            {
++                debug!(target: "zro::connect", "early {key} opened {:?} ago", since.elapsed());
++                note_protocol(&servers, &key, &stream);
++                release_when_pooled(opened);
++                return Ok(stream);
++            }
++            let stream = inner.call(destination).await?;
++            note_protocol(&servers, &key, &stream);
++            release_when_pooled(opened);
++            Ok(stream)
++        })
++    }
++}
++
++fn note_protocol(servers: &Servers, key: &str, stream: &EarlyStream) {
++    let http2 = negotiated_http2(stream);
++    let mut servers = servers.lock();
++    let server = servers.entry(key.to_owned()).or_default();
++    server.http1 = !http2;
++    server.http2_used = http2.then(Instant::now);
++}
++
++/// The connection goes to hyper's pool right after the connector returns it.
++fn release_when_pooled(opened: watch::Sender<()>) {
++    spawn_task(async move {
++        tokio::time::sleep(Duration::from_millis(1)).await;
++        drop(opened);
++    });
++}
++
++impl SharingConnector {
++    /// Waits while another request opens a connection to the server of
++    /// `destination`, unless that server is known to need one for each.
++    async fn wait_for_shared_connection(&self, destination: &Destination) {
++        let Some(key) = server_key(destination) else {
++            return;
++        };
++        let opening = {
++            let mut servers = self.servers.lock();
++            let Some(server) = servers.get_mut(&key) else {
++                return;
++            };
++            if let Some(used) = server.http2_used.as_mut() {
++                *used = Instant::now();
++            }
++            if server.http1 || destination.scheme_str() != Some("https") {
++                return;
++            }
++            server.opening.clone()
++        };
++        if let Some(mut opening) = opening {
++            // An error: the sender is gone, so the connection is there.
++            let _ = tokio::time::timeout(SHARED_CONNECTION_TIMEOUT, opening.changed()).await;
++        }
++    }
++
++    /// See [`preconnect`].
++    fn preconnect(&self, destination: Destination) {
++        let Some(key) = server_key(&destination) else {
++            return;
++        };
++        let mut servers = self.servers.lock();
++        let server = servers.entry(key.clone()).or_default();
++        let opening = server
++            .opening
++            .as_ref()
++            .is_some_and(|opening| opening.has_changed().is_ok());
++        let waiting = server
++            .early
++            .as_ref()
++            .is_some_and(|(since, _)| since.elapsed() < EARLY_CONNECTION_LIFETIME);
++        let open = server
++            .http2_used
++            .is_some_and(|used| used.elapsed() < LIKELY_OPEN);
++        if opening || waiting || open {
++            return;
++        }
++        debug!(target: "zro::connect", "preconnect {key}");
++        let mut inner = self.inner.clone();
++        let Some(connection) = spawn_task_with_handle(async move { inner.call(destination).await })
++        else {
++            return;
++        };
++        let since = Instant::now();
++        server.early = Some((since, connection));
++        drop(servers);
++
++        // Close it if nothing wanted it.
++        let servers = self.servers.clone();
++        spawn_task(async move {
++            tokio::time::sleep(EARLY_CONNECTION_LIFETIME).await;
++            let mut servers = servers.lock();
++            if let Some(server) = servers.get_mut(&key) &&
++                server.early.as_ref().is_some_and(|(at, _)| *at == since)
++            {
++                server.early = None;
++            }
++        });
++    }
++}
++
++/// The connector of the client for non-private browsing.
++static SHARED_CONNECTOR: OnceLock<SharingConnector> = OnceLock::new();
++
++/// zro: opens a connection to the server of `url` (name lookup, TCP and TLS)
++/// for a request that is expected soon, as `<link rel=preconnect>` asks for.
++/// Sends no request. Does nothing if there is a connection already, and closes
++/// this one after a few seconds if nothing uses it.
++pub fn preconnect(url: &servo_url::ServoUrl) {
++    preconnect_url(url.as_url());
++}
++
++/// [`preconnect`] for embedders.
++pub fn preconnect_url(url: &url::Url) {
++    if !matches!(url.scheme(), "http" | "https") || !async_runtime_initialized() {
++        return;
++    }
++    let (Some(connector), Some(host)) = (SHARED_CONNECTOR.get(), url.host_str()) else {
++        return;
++    };
++    let origin = match url.port() {
++        Some(port) => format!("{}://{host}:{port}/", url.scheme()),
++        None => format!("{}://{host}/", url.scheme()),
++    };
++    if let Ok(destination) = origin.parse() {
++        connector.preconnect(destination);
++    }
++}
++
++/// hyper's client, with the connector it uses.
++pub struct ServoClient {
++    client: Client<SharingConnector, BoxedBody>,
++    connector: SharingConnector,
++}
++
++impl ServoClient {
++    pub async fn request(
++        &self,
++        request: hyper::Request<BoxedBody>,
++    ) -> Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
++        self.connector
++            .wait_for_shared_connection(request.uri())
++            .await;
++        self.client.request(request).await
++    }
++
++    /// Makes [`preconnect`] open connections for this client.
++    pub fn use_for_preconnect(&self) {
++        let _ = SHARED_CONNECTOR.set(self.connector.clone());
++    }
++}
+ 
+ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+     let connector = hyper_rustls::HttpsConnectorBuilder::new()
+@@ -675,7 +962,11 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+         .enable_http2()
+         .wrap_connector(ProxyConnector::new());
+ 
+-    Client::builder(TokioExecutor {})
++    let connector = SharingConnector {
++        inner: InstrumentedConnector::from(connector),
++        servers: Default::default(),
++    };
++    let client = Client::builder(TokioExecutor {})
+         .http1_title_case_headers(true)
+         // The default 16 KiB size is insufficient for certain sites like YouTube
+         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+@@ -688,5 +979,6 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+         // limit controls the maximum idle connections per host, which we still don't want to grow
+         // without bound.
+         .pool_max_idle_per_host(6)
+-        .build(InstrumentedConnector::from(connector))
++        .build(connector.clone());
++    ServoClient { client, connector }
+ }
 diff --git a/disk_cache.rs b/disk_cache.rs
 index 3ebfbd4..64aba84 100644
 --- a/disk_cache.rs
@@ -344,6 +768,53 @@ index 75d8758..bd665e3 100644
          }
      }
  }
+diff --git a/http_loader.rs b/http_loader.rs
+index cd37583..061e180 100644
+--- a/http_loader.rs
++++ b/http_loader.rs
+@@ -1007,7 +1007,13 @@ pub(crate) async fn http_fetch(
+ 
+         // Step 4.5. If the TAO check for request and response returns failure,
+         // then set request’s timing allow failed flag.
+-        if let Err(()) = tao_check(&fetch_params.request, &fetch_result) {
++        //
++        // zro: not for a page itself, whose timings are its own. Step 6 of the
++        // check is about frames, but failed every top-level load that was not
++        // started by a page of the same origin.
++        if fetch_params.request.destination != Destination::Document &&
++            tao_check(&fetch_params.request, &fetch_result).is_err()
++        {
+             fetch_params.timing_info.inner().mark_timing_check_failed();
+         }
+         fetch_result.return_internal = false;
+@@ -1628,6 +1634,14 @@ async fn http_network_or_cache_fetch(
+ 
+         // TODO(#33616): Step 9. If aborted, then return the appropriate network error for fetchParams.
+ 
++        // zro: a response from the cache has both of these too.
++        if response.is_some() {
++            http_fetch_params.timing_info.set_attributes(&[
++                ResourceAttribute::RequestStart,
++                ResourceAttribute::ResponseStart,
++            ]);
++        }
++
+         // Step 10. If response is null, then:
+         if response.is_none() {
+             // Step 10.1 If httpRequest’s cache mode is "only-if-cached", then return a network error.
+@@ -2299,6 +2313,12 @@ async fn http_network_fetch(
+         },
+     };
+ 
++    // zro: the response's headers are in. Upstream never sets this, so every
++    // `responseStart` was 0.
++    fetch_params
++        .timing_info
++        .set_attribute(ResourceAttribute::ResponseStart);
++
+     let request = &mut fetch_params.request;
+ 
+     if log_enabled!(log::Level::Info) {
 diff --git a/image_cache.rs b/image_cache.rs
 index 825fd21..ff079de 100644
 --- a/image_cache.rs
@@ -637,6 +1108,43 @@ index 825fd21..ff079de 100644
              );
              let mut pixmap = tiny_skia::Pixmap::new(
                  tinyskia_requested_size.width(),
+diff --git a/isrg-root-x1.pem b/isrg-root-x1.pem
+new file mode 100644
+index 0000000..b85c803
+--- /dev/null
++++ b/isrg-root-x1.pem
+@@ -0,0 +1,31 @@
++-----BEGIN CERTIFICATE-----
++MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
++TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
++cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
++WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
++ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
++MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
++h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
++0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
++A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
++T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
++B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
++B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
++KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
++OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn
++jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw
++qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI
++rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
++HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
++hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
++ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
++3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
++NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
++ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
++TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
++jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
++oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
++4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
++mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
++emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
++-----END CERTIFICATE-----
 diff --git a/lib.rs b/lib.rs
 index c5ca178..ef83a58 100644
 --- a/lib.rs
@@ -839,7 +1347,7 @@ index 2007202..490a4e3 100644
          self.embedder_proxy
              .send(NetToEmbedderMsg::WebResourceRequested(
 diff --git a/resource_thread.rs b/resource_thread.rs
-index f08be2b..b55fa39 100644
+index f08be2b..c395931 100644
 --- a/resource_thread.rs
 +++ b/resource_thread.rs
 @@ -201,13 +201,13 @@ fn create_http_states(
@@ -858,7 +1366,32 @@ index f08be2b..b55fa39 100644
          .unwrap_or_else(|| CookieStorage::new(150));
  
      let override_manager = CertificateErrorOverrideManager::new();
-@@ -652,9 +652,9 @@ impl ResourceChannelManager {
+@@ -227,6 +227,8 @@ fn create_http_states(
+         embedder_proxy: embedder_proxy.clone(),
+     };
+ 
++    http_state.client.use_for_preconnect();
++
+     let override_manager = CertificateErrorOverrideManager::new();
+     let private_http_state = HttpState {
+         hsts_list: RwLock::new(HstsList::default()),
+@@ -629,6 +631,15 @@ impl ResourceChannelManager {
+             },
+             CoreResourceMsg::ClearCache(sender) => {
+                 http_state.http_cache.clear();
++                // zro: the scripts compiled from what was cached (see
++                // `bytecode_cache` in the script crate).
++                if let Some(ref config_dir) = self.config_dir &&
++                    let Ok(files) = std::fs::read_dir(config_dir.join("jscache"))
++                {
++                    for file in files.flatten() {
++                        let _ = std::fs::remove_file(file.path());
++                    }
++                }
+                 if let Some(sender) = sender {
+                     sender.send_or_ignore(());
+                 }
+@@ -652,9 +663,9 @@ impl ResourceChannelManager {
              CoreResourceMsg::Exit(sender) => {
                  if let Some(ref config_dir) = self.config_dir {
                      let auth_cache = http_state.auth_cache.read();

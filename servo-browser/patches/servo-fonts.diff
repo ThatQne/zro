@@ -1,8 +1,894 @@
+diff --git a/font.rs b/font.rs
+index a155c79..dc789e4 100644
+--- a/font.rs
++++ b/font.rs
+@@ -49,6 +49,7 @@ use webrender_api::{
+     FontInstanceFlags, FontInstanceKey, FontInstancePlatformOptions, FontVariation,
+ };
+ 
++use crate::font_context::CssFontFace;
+ use crate::font_context::SkrifaFontCache;
+ use crate::font_feature_values::ResolvedFontVariantAlternates;
+ use crate::platform::font::{FontTable, PlatformFont};
+@@ -133,6 +134,10 @@ pub trait PlatformFontMethods: Sized {
+     fn glyph_h_advance(&self, _: GlyphId) -> Option<FractionalPixel>;
+ 
+     fn metrics(&self) -> FontMetrics;
++    /// zro: the ascent, descent and line gap, without the rounding of `Au`.
++    fn exact_line_metrics(&self) -> Option<[f32; 3]> {
++        None
++    }
+     fn table_for_tag(&self, _: Tag) -> Option<FontTable>;
+     fn typographic_bounds(&self, _: GlyphId) -> Rect<f32>;
+ 
+@@ -175,6 +180,13 @@ pub struct FontMetrics {
+     /// The advance of the space character (' ') in this font or if there is no space,
+     /// the average char advance.
+     pub space_advance: Au,
++    /// zro: the advance of 'x', which text controls count their columns in,
++    /// and the width of a box that any glyph fits in.
++    pub column_advance: Option<Au>,
++    pub widest_glyph: Au,
++    /// zro: the number of device pixels per CSS pixel that these metrics are
++    /// for, or zero if that is not known.
++    pub device_pixel_ratio: f32,
+ }
+ 
+ impl FontMetrics {
+@@ -185,6 +197,72 @@ impl FontMetrics {
+         EMPTY.get_or_init(Default::default).clone()
+     }
+ 
++    /// zro: these metrics for a display with this many device pixels per CSS
++    /// pixel. Like other browsers, round the ascent, descent and line gap to
++    /// whole device pixels, each on its own. Lines of text are then as tall as
++    /// they are elsewhere, and their baselines are on device pixels.
++    fn for_device_pixel_ratio(mut self, exact: Option<[f32; 3]>, device_pixel_ratio: f32) -> Self {
++        let round_px =
++            |value: f32| Au::from_f32_px((value * device_pixel_ratio).round() / device_pixel_ratio);
++        let round = |value: Au| round_px(value.to_f32_px());
++        let [ascent, descent, line_gap] = exact.unwrap_or_else(|| {
++            [
++                self.ascent,
++                self.descent,
++                self.line_gap - self.ascent - self.descent,
++            ]
++            .map(|value| value.to_f32_px())
++        });
++        let line_gap = round_px(line_gap);
++        self.ascent = round_px(ascent);
++        self.descent = round_px(descent);
++        self.line_gap = self.ascent + self.descent + line_gap;
++        self.widest_glyph = round(self.widest_glyph);
++        self.device_pixel_ratio = device_pixel_ratio;
++        self
++    }
++
++    /// zro: how wide the content of a text control with this many columns is
++    /// without a width in CSS. An `<input>` has space for one wide glyph, a
++    /// `<textarea>` for a scroll bar.
++    pub fn text_control_width(&self, columns: u32, is_textarea: bool) -> Au {
++        const SCROLL_BAR_WIDTH: f32 = 15.;
++        let ratio = if self.device_pixel_ratio > 0. {
++            self.device_pixel_ratio
++        } else {
++            1.
++        };
++        let column = self
++            .column_advance
++            .unwrap_or_else(|| self.em_size.scale_by(0.5))
++            .to_f32_px();
++        let device_pixels = if is_textarea {
++            (column * columns as f32 * ratio - 0.05).ceil() + (SCROLL_BAR_WIDTH * ratio).round()
++        } else {
++            let widest = self.widest_glyph.to_f32_px().max(column);
++            ((column * columns.saturating_sub(1) as f32 + widest) * ratio - 0.05).ceil()
++        };
++        Au::from_f32_px(device_pixels / ratio)
++    }
++
++    /// zro: the height of the text itself, without space between lines.
++    pub fn content_height(&self) -> Au {
++        self.ascent + self.descent
++    }
++
++    /// zro: how much of the space that makes a line `line_height` tall goes
++    /// above the text. Other browsers round it down to a whole device pixel;
++    /// what remains goes below the text.
++    pub fn leading_above(&self, line_height: Au) -> Au {
++        let half_leading = (line_height - self.content_height()).scale_by(0.5);
++        if self.device_pixel_ratio <= 0. {
++            return half_leading;
++        }
++        // Allow for the precision of `Au`.
++        let device_pixels = half_leading.to_f32_px() * self.device_pixel_ratio;
++        Au::from_f32_px((device_pixels + 0.03).floor() / self.device_pixel_ratio)
++    }
++
+     /// Whether or not the block metrics of the two `FontMetrics` instances differ in a way
+     /// that requires the resulting block size of a containing inline box to change.
+     pub fn block_metrics_meaningfully_differ(&self, other: &Self) -> bool {
+@@ -233,6 +311,8 @@ pub struct Font {
+     pub(crate) handle: PlatformFont,
+     pub(crate) template: FontTemplateRef,
+     pub metrics: OnceLock<Arc<FontMetrics>>,
++    /// zro: see [`FontMetrics::for_device_pixel_ratio`].
++    device_pixel_ratio: f32,
+     pub descriptor: FontDescriptor,
+ 
+     /// The data for this font. And the index of the font within the data (in case it's a TTC)
+@@ -307,6 +387,7 @@ impl Font {
+         data: Option<FontData>,
+         synthesized_small_caps: Option<FontRef>,
+         skrifa_font_cache: &SkrifaFontCache,
++        device_pixel_ratio: f32,
+     ) -> Result<Font, &'static str> {
+         let mut handle =
+             PlatformFont::new_from_template(template.clone(), Some(descriptor.pt_size), &data)?;
+@@ -357,6 +438,7 @@ impl Font {
+             handle,
+             template,
+             metrics: OnceLock::new(),
++            device_pixel_ratio,
+             descriptor,
+             data_and_index,
+             skrifa_font,
+@@ -376,7 +458,16 @@ impl Font {
+     }
+ 
+     pub fn metrics(&self) -> &Arc<FontMetrics> {
+-        self.metrics.get_or_init(|| Arc::new(self.handle.metrics()))
++        self.metrics.get_or_init(|| {
++            Arc::new(
++                self.handle
++                    .metrics()
++                    .for_device_pixel_ratio(
++                        self.handle.exact_line_metrics(),
++                        self.device_pixel_ratio,
++                    ),
++            )
++        })
+     }
+ 
+     /// Return a reference to the [`SkrifaFont`] for this [`Font`].
+@@ -796,12 +887,43 @@ impl FontGroup {
+     /// `codepoint`. If no such font is found, returns the first available font or fallback font
+     /// (which will cause a "glyph not found" character to be rendered). If no font at all can be
+     /// found, returns None.
++    ///
++    /// zro: web fonts that would be used but were not downloaded yet are asked for.
+     pub fn find_by_codepoint(
+         &self,
+         font_context: &FontContext,
+         codepoint: char,
+         next_codepoint: Option<char>,
+         language: Language,
++    ) -> Option<FontRef> {
++        self.find_by_codepoint_with_request(font_context, codepoint, next_codepoint, language, true)
++    }
++
++    /// zro: like [`Self::find_by_codepoint`], for measuring a character that is not
++    /// shown, which is no reason to download a font.
++    pub fn find_loaded_by_codepoint(
++        &self,
++        font_context: &FontContext,
++        codepoint: char,
++        next_codepoint: Option<char>,
++        language: Language,
++    ) -> Option<FontRef> {
++        self.find_by_codepoint_with_request(
++            font_context,
++            codepoint,
++            next_codepoint,
++            language,
++            false,
++        )
++    }
++
++    fn find_by_codepoint_with_request(
++        &self,
++        font_context: &FontContext,
++        codepoint: char,
++        next_codepoint: Option<char>,
++        language: Language,
++        request_web_fonts: bool,
+     ) -> Option<FontRef> {
+         // Tab characters are converted into spaces when rendering.
+         // TODO: We should not render a tab character. Instead they should be converted into tab stops
+@@ -841,6 +963,8 @@ impl FontGroup {
+ 
+         if let Some(font) = self.find(
+             font_context,
++            options.character,
++            request_web_fonts,
+             &char_in_template,
+             &font_has_glyph_and_presentation,
+         ) {
+@@ -896,7 +1020,13 @@ impl FontGroup {
+         // > Note: it does not matter whether that font actually has a glyph for the space character.
+         let space_in_template = |template: FontTemplateRef| template.char_in_unicode_range(' ');
+         let font_predicate = |_: &FontRef| true;
+-        self.find(font_context, &space_in_template, &font_predicate)
++        self.find(
++            font_context,
++            ' ',
++            false, /* request_web_fonts */
++            &space_in_template,
++            &font_predicate,
++        )
+             .or_else(|| {
+                 self.find_fallback_using_system_font_list(
+                     font_context,
+@@ -910,23 +1040,44 @@ impl FontGroup {
+     /// Attempts to find a font which matches the given `template_predicate` and `font_predicate`.
+     /// This method mutates because we may need to load new font data in the process of finding
+     /// a suitable font.
++    ///
++    /// zro: a family whose font for `character` has yet to load is passed over. If
++    /// `request_web_fonts` is set, the first such font is asked for.
+     fn find(
+         &self,
+         font_context: &FontContext,
++        character: char,
++        mut request_web_fonts: bool,
+         template_predicate: &impl Fn(FontTemplateRef) -> bool,
+         font_predicate: &impl Fn(&FontRef) -> bool,
+     ) -> Option<FontRef> {
+-        self.families
+-            .iter()
+-            .flat_map(|family| family.templates(font_context, &self.descriptor))
+-            .find_map(|template| {
+-                template.font_if_matches(
+-                    font_context,
+-                    &self.descriptor,
+-                    template_predicate,
+-                    font_predicate,
+-                )
+-            })
++        self.families.iter().find_map(|family| {
++            let members = family.members(font_context, &self.descriptor);
++            let mut is_waiting = false;
++            for face in &members.unloaded {
++                if face.is_awaited_for(character) {
++                    is_waiting = true;
++                    if request_web_fonts {
++                        font_context.request_css_font_face(face);
++                    }
++                }
++            }
++            request_web_fonts &= !is_waiting;
++
++            members
++                .templates
++                .iter()
++                // Fonts that a script added have no rule.
++                .filter(|member| !is_waiting || member.template.font_face_rule().is_none())
++                .find_map(|template| {
++                    template.font_if_matches(
++                        font_context,
++                        &self.descriptor,
++                        template_predicate,
++                        font_predicate,
++                    )
++                })
++        })
+     }
+ 
+     /// Attempts to find a suitable fallback font which matches the given `template_predicate` and
+@@ -1024,7 +1175,15 @@ impl FontGroupFamilyTemplate {
+ #[derive(MallocSizeOf)]
+ struct FontGroupFamily {
+     family_descriptor: FontFamilyDescriptor,
+-    members: OnceLock<Vec<FontGroupFamilyTemplate>>,
++    members: OnceLock<FontGroupFamilyMembers>,
++}
++
++#[derive(MallocSizeOf)]
++struct FontGroupFamilyMembers {
++    templates: Vec<FontGroupFamilyTemplate>,
++    /// zro: web fonts that match best, but were not loaded when this was made.
++    #[ignore_malloc_size_of = "Measured in the FontContext"]
++    unloaded: Vec<Arc<CssFontFace>>,
+ }
+ 
+ impl From<FontFamilyDescriptor> for FontGroupFamily {
+@@ -1046,15 +1205,22 @@ impl FontGroupFamily {
+         font_context: &FontContext,
+         font_descriptor: &FontDescriptor,
+     ) -> impl Iterator<Item = &FontGroupFamilyTemplate> {
+-        self.members
+-            .get_or_init(|| {
+-                font_context
+-                    .matching_templates(font_descriptor, &self.family_descriptor)
+-                    .into_iter()
+-                    .map(Into::into)
+-                    .collect()
+-            })
+-            .iter()
++        self.members(font_context, font_descriptor).templates.iter()
++    }
++
++    fn members(
++        &self,
++        font_context: &FontContext,
++        font_descriptor: &FontDescriptor,
++    ) -> &FontGroupFamilyMembers {
++        self.members.get_or_init(|| FontGroupFamilyMembers {
++            unloaded: font_context.unloaded_font_faces(font_descriptor, &self.family_descriptor),
++            templates: font_context
++                .matching_templates(font_descriptor, &self.family_descriptor)
++                .into_iter()
++                .map(Into::into)
++                .collect(),
++        })
+     }
+ }
+ 
 diff --git a/font_context.rs b/font_context.rs
-index 1048612..41c8667 100644
+index 1048612..875123f 100644
 --- a/font_context.rs
 +++ b/font_context.rs
-@@ -1138,15 +1138,26 @@ impl FontContext {
+@@ -8,7 +8,8 @@ use std::default::Default;
+ use std::hash::{Hash, Hasher};
+ use std::iter;
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
++use std::sync::OnceLock;
+ 
+ use app_units::Au;
+ use content_security_policy::Violation;
+@@ -38,6 +39,7 @@ use servo_config::pref;
+ use servo_url::ServoUrl;
+ use skrifa::font::Blob;
+ use style::Atom;
++use style::computed_values::font_optical_sizing::T as FontOpticalSizing;
+ use style::computed_values::font_variant_caps::T as FontVariantCaps;
+ use style::font_face::{
+     FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source, SourceList, UrlSource,
+@@ -47,7 +49,9 @@ use style::properties::style_structs::Font as FontStyleStruct;
+ use style::shared_lock::StylesheetGuards;
+ use style::stylesheets::{FontFaceRule, LockedFontFaceRule, Origin};
+ use style::stylist::Stylist;
+-use style::values::computed::FontVariantAlternates;
++use style::values::computed::{
++    FontStyle, FontSynthesis, FontVariantAlternates, FontWeight, FontWidth,
++};
+ use style::values::computed::font::{FamilyName, FontFamilyNameSyntax, SingleFontFamily};
+ use style::values::specified::font::VariantAlternates;
+ use url::Url;
+@@ -118,6 +122,69 @@ impl SkrifaFontCache {
+     }
+ }
+ 
++/// zro: how far the font of an `@font-face` rule has got.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++#[repr(u8)]
++pub enum FontFaceState {
++    /// No text has needed the font.
++    Unloaded,
++    /// Text needs the font; its load starts when the current layout is done.
++    Requested,
++    Loading,
++    Loaded,
++    Failed,
++}
++
++/// zro: a face declared by an `@font-face` rule. Its font is only downloaded
++/// once there is text to show in it: pages declare a face for every weight,
++/// style and script they might use, often a hundred, and use a few.
++pub(crate) struct CssFontFace {
++    rule: ServoArc<FontFaceRuleInfo>,
++    /// Stands in for the font when matching faces, with what the rule says
++    /// about it. It has no font data and is never used to make a font.
++    template: FontTemplateRef,
++    state: AtomicU8,
++}
++
++impl CssFontFace {
++    fn new(rule: ServoArc<FontFaceRuleInfo>) -> Self {
++        let mut descriptor = FontTemplateDescriptor::default();
++        descriptor.override_values_with_css_font_template_descriptors(
++            &CSSFontFaceDescriptors::from(&rule.descriptors),
++        );
++        let template = FontTemplateRef::new(FontTemplate::new(
++            FontIdentifier::ArrayBuffer(Uuid::nil()),
++            descriptor,
++            None,
++        ));
++        Self {
++            rule,
++            template,
++            state: AtomicU8::new(FontFaceState::Unloaded as u8),
++        }
++    }
++
++    fn state(&self) -> FontFaceState {
++        match self.state.load(Ordering::SeqCst) {
++            0 => FontFaceState::Unloaded,
++            1 => FontFaceState::Requested,
++            2 => FontFaceState::Loading,
++            3 => FontFaceState::Loaded,
++            _ => FontFaceState::Failed,
++        }
++    }
++
++    fn set_state(&self, state: FontFaceState) {
++        self.state.store(state as u8, Ordering::SeqCst);
++    }
++
++    /// Whether the font is still to come, and would be used for `character`.
++    pub(crate) fn is_awaited_for(&self, character: char) -> bool {
++        !matches!(self.state(), FontFaceState::Loaded | FontFaceState::Failed) &&
++            self.template.char_in_unicode_range(character)
++    }
++}
++
+ /// The FontContext represents the per-thread/thread state necessary for
+ /// working with fonts. It is the public API used by the layout and
+ /// paint code. It talks directly to the system font service where
+@@ -142,6 +209,9 @@ pub struct FontContext {
+     #[conditional_malloc_size_of]
+     resolved_font_groups: RwLock<HashMap<FontGroupCacheKey, FontGroupRef>>,
+ 
++    /// zro: the number of device pixels per CSS pixel, as the bits of an `f32`.
++    device_pixel_ratio: AtomicU32,
++
+     web_fonts: CrossThreadFontStore,
+ 
+     /// A collection of WebRender [`FontKey`]s generated for the web fonts that this
+@@ -170,6 +240,25 @@ pub struct FontContext {
+     /// yet downloaded are also included.
+     known_font_face_rules: Mutex<KnownFontFaceRules>,
+ 
++    /// zro: the faces of the `@font-face` rules in the CSS cascade, loaded or not.
++    #[ignore_malloc_size_of = "Small, and mostly shared with the stylesheets"]
++    css_font_faces: RwLock<HashMap<LowercaseFontFamilyName, Vec<Arc<CssFontFace>>>>,
++
++    /// zro: the faces that text needed since loads were last started.
++    #[ignore_malloc_size_of = "Shared with css_font_faces"]
++    requested_font_faces: Mutex<Vec<Arc<CssFontFace>>>,
++
++    /// zro: the families that were asked for, whether they existed or not.
++    looked_up_families: Mutex<HashSet<LowercaseFontFamilyName>>,
++
++    /// zro: whether faces were added to a family that was already looked up, so
++    /// that text laid out before may need them.
++    has_new_faces_in_used_families: AtomicBool,
++
++    /// zro: the webview and callback that loads for `@font-face` rules use.
++    #[ignore_malloc_size_of = "dyn Fn"]
++    stylesheet_load_callback: OnceLock<(WebViewId, StylesheetWebFontLoadFinishedCallback)>,
++
+     /// A lazily-computed map of feature names from `@font-feature-value` rules.
+     font_feature_value_map: RwLock<Option<FontFeatureValueMap>>,
+ 
+@@ -249,6 +338,7 @@ impl FontContext {
+             paint_api: Mutex::new(paint_api),
+             fonts: Default::default(),
+             resolved_font_groups: Default::default(),
++            device_pixel_ratio: AtomicU32::new(1f32.to_bits()),
+             web_fonts: Default::default(),
+             webrender_font_keys: RwLock::default(),
+             webrender_font_instance_keys: RwLock::default(),
+@@ -260,11 +350,31 @@ impl FontContext {
+             },
+             currently_downloading_fonts: Default::default(),
+             known_font_face_rules: Default::default(),
++            css_font_faces: Default::default(),
++            requested_font_faces: Default::default(),
++            looked_up_families: Default::default(),
++            has_new_faces_in_used_families: AtomicBool::new(false),
++            stylesheet_load_callback: OnceLock::new(),
+             font_feature_value_map: Default::default(),
+             number_of_loading_web_fonts: Default::default(),
+         }
+     }
+ 
++    /// zro: set the number of device pixels per CSS pixel, which the metrics of
++    /// fonts depend on. Returns whether it changed; text that was laid out
++    /// before then has metrics that are out of date.
++    pub fn set_device_pixel_ratio(&self, device_pixel_ratio: f32) -> bool {
++        let new = device_pixel_ratio.to_bits();
++        if !(device_pixel_ratio > 0.) ||
++            self.device_pixel_ratio.swap(new, Ordering::Relaxed) == new
++        {
++            return false;
++        }
++        self.fonts.write().clear();
++        self.resolved_font_groups.write().clear();
++        true
++    }
++
+     pub fn web_fonts_still_loading(&self) -> usize {
+         self.number_of_loading_web_fonts.load(Ordering::SeqCst)
+     }
+@@ -450,6 +560,177 @@ impl FontContext {
+             })
+     }
+ 
++    /// zro: the faces of `faces` that match `descriptor` best. More than one if
++    /// they only differ in the characters they are for.
++    fn best_css_font_faces(
++        faces: &[Arc<CssFontFace>],
++        descriptor: &FontDescriptor,
++    ) -> Vec<Arc<CssFontFace>> {
++        let mut best = Vec::new();
++        let mut best_distance = f32::MAX;
++        for face in faces {
++            if face.state() == FontFaceState::Failed {
++                continue;
++            }
++            let distance = face.template.descriptor_distance(descriptor);
++            if distance < best_distance {
++                best.clear();
++                best_distance = distance;
++            }
++            if distance == best_distance {
++                best.push(face.clone());
++            }
++        }
++        best
++    }
++
++    /// zro: the faces that would be used for this family and descriptor, but
++    /// whose fonts have not loaded.
++    pub(crate) fn unloaded_font_faces(
++        &self,
++        descriptor: &FontDescriptor,
++        family_descriptor: &FontFamilyDescriptor,
++    ) -> Vec<Arc<CssFontFace>> {
++        if family_descriptor.scope != FontSearchScope::Any {
++            return Vec::new();
++        }
++        let SingleFontFamily::FamilyName(ref family_name) = family_descriptor.family else {
++            return Vec::new();
++        };
++        let family_name: LowercaseFontFamilyName = family_name.name.clone().into();
++        let mut faces = self
++            .css_font_faces
++            .read()
++            .get(&family_name)
++            .map(|faces| Self::best_css_font_faces(faces, descriptor))
++            .unwrap_or_default();
++        faces.retain(|face| face.state() != FontFaceState::Loaded);
++        self.looked_up_families.lock().insert(family_name);
++        faces
++    }
++
++    /// zro: ask for the font of a face, whose load then starts at the next call
++    /// of [`FontContextWebFontMethods::load_requested_font_faces`].
++    pub(crate) fn request_css_font_face(&self, face: &Arc<CssFontFace>) {
++        if face
++            .state
++            .compare_exchange(
++                FontFaceState::Unloaded as u8,
++                FontFaceState::Requested as u8,
++                Ordering::SeqCst,
++                Ordering::SeqCst,
++            )
++            .is_ok()
++        {
++            self.requested_font_faces.lock().push(face.clone());
++        }
++    }
++
++    fn css_font_face(&self, rule: &ServoArc<FontFaceRuleInfo>) -> Option<Arc<CssFontFace>> {
++        let family_name: LowercaseFontFamilyName =
++            rule.descriptors.font_family.as_ref()?.name.clone().into();
++        self.css_font_faces
++            .read()
++            .get(&family_name)?
++            .iter()
++            .find(|face| ServoArc::ptr_eq(&face.rule, rule))
++            .cloned()
++    }
++
++    /// zro: like [`Self::request_css_font_face`], for the face of a rule.
++    pub fn request_font_face(&self, rule: &ServoArc<FontFaceRuleInfo>) {
++        if let Some(face) = self.css_font_face(rule) {
++            self.request_css_font_face(&face);
++        }
++    }
++
++    /// zro: the state of the face of a rule, or `None` if the rule is gone.
++    pub fn font_face_state(&self, rule: &ServoArc<FontFaceRuleInfo>) -> Option<FontFaceState> {
++        self.css_font_face(rule).map(|face| face.state())
++    }
++
++    /// zro: the rules whose faces are used for text of this family and style.
++    pub fn best_font_face_rules(
++        &self,
++        family_name: &str,
++        weight: FontWeight,
++        style: FontStyle,
++    ) -> Vec<ServoArc<FontFaceRuleInfo>> {
++        let descriptor = FontDescriptor {
++            weight,
++            width: FontWidth::NORMAL,
++            style,
++            variant: FontVariantCaps::Normal,
++            pt_size: Au(0),
++            variation_settings: Vec::new(),
++            synthesis_weight: FontSynthesis::Auto,
++            optical_sizing: FontOpticalSizing::Auto,
++        };
++        self.css_font_faces
++            .read()
++            .get(&family_name.into())
++            .map(|faces| Self::best_css_font_faces(faces, &descriptor))
++            .unwrap_or_default()
++            .iter()
++            .map(|face| face.rule.clone())
++            .collect()
++    }
++
++    pub fn has_requested_font_faces(&self) -> bool {
++        !self.requested_font_faces.lock().is_empty()
++    }
++
++    /// zro: whether text laid out earlier has to be laid out again because its
++    /// family got new `@font-face` rules. Returns true once.
++    pub fn take_has_new_faces_in_used_families(&self) -> bool {
++        self.has_new_faces_in_used_families
++            .swap(false, Ordering::SeqCst)
++    }
++
++    /// zro: the font a `local()` source names, if it is installed.
++    ///
++    /// `local()` names a face ("Segoe UI", "Segoe UI Bold", "SegoeUI-Semibold"),
++    /// not a family: find its family and take the face its name asks for, not
++    /// just the family's first face (which for Segoe UI is an italic one, so
++    /// whole pages came out italic).
++    fn find_local_font(&self, name: &str) -> Option<FontTemplateRef> {
++        local_face_candidates(name)
++            .into_iter()
++            .find_map(|(family, target)| {
++                let family = SingleFontFamily::FamilyName(FamilyName {
++                    name: family.as_str().into(),
++                    syntax: FontFamilyNameSyntax::Quoted,
++                });
++                self.system_font_service_proxy
++                    .find_matching_font_templates(None, &family)
++                    .into_iter()
++                    .min_by(|a, b| {
++                        local_face_distance(&a.descriptor(), target)
++                            .total_cmp(&local_face_distance(&b.descriptor(), target))
++                    })
++            })
++    }
++
++    /// zro: a template for a font that this context already downloaded.
++    fn template_for_downloaded_font(
++        &self,
++        identifier: &FontIdentifier,
++        css_font_face_descriptors: &CSSFontFaceDescriptors,
++        font_face_rule: Option<ServoArc<FontFaceRuleInfo>>,
++    ) -> Option<FontTemplate> {
++        let font_data = self.font_data.read().get(identifier).cloned()?;
++        let skrifa_font = self.skrifa_font_cache.get(identifier, || {
++            SkrifaFont::new(Blob::Shared(Arc::new(font_data)), 0)
++        })?;
++        let mut descriptor = FontTemplateDescriptor::from_skrifa_font(&skrifa_font);
++        descriptor.override_values_with_css_font_template_descriptors(css_font_face_descriptors);
++        Some(FontTemplate::new(
++            identifier.clone(),
++            descriptor,
++            font_face_rule,
++        ))
++    }
++
+     /// Create a `Font` for use in layout calculations, from a `FontTemplateData` returned by the
+     /// cache thread and a `FontDescriptor` which contains the styling parameters.
+     #[servo_tracing::instrument(skip_all)]
+@@ -465,6 +746,7 @@ impl FontContext {
+             self.get_font_data(&font_template.identifier()),
+             synthesized_small_caps,
+             &self.skrifa_font_cache,
++            f32::from_bits(self.device_pixel_ratio.load(Ordering::Relaxed)),
+         )?)))
+     }
+ 
+@@ -591,35 +873,6 @@ impl FontContext {
+         false
+     }
+ 
+-    fn is_local_or_unknown_url_font(
+-        &self,
+-        family_name: &LowercaseFontFamilyName,
+-        source: &Source,
+-    ) -> bool {
+-        match source {
+-            Source::Url(url) => !url
+-                .url
+-                .url()
+-                .cloned()
+-                .map(ServoUrl::from)
+-                .map(FontIdentifier::Web)
+-                .filter(|font_identifier| self.font_data.read().contains_key(font_identifier))
+-                .is_some_and(|font_identifier| {
+-                    self.web_fonts
+-                        .read()
+-                        .families
+-                        .get(family_name)
+-                        .is_some_and(|templates| {
+-                            templates
+-                                .templates
+-                                .iter()
+-                                .any(|template| template.borrow().identifier == font_identifier)
+-                        })
+-                }),
+-            Source::Local(_) => true,
+-        }
+-    }
+-
+     /// Adds the provided new web font request to the list of pending downloads.
+     ///
+     /// Returns a boolean indicating whether a new download should be started. If there is
+@@ -763,6 +1016,9 @@ impl WebFontDownloadState {
+                     return;
+                 }
+ 
++                if let Some(face) = self.font_context.css_font_face(&initiator.font_face_rule) {
++                    face.set_state(FontFaceState::Loaded);
++                }
+                 self.font_context
+                     .web_fonts
+                     .write()
+@@ -787,16 +1043,16 @@ impl WebFontDownloadState {
+         let family_name = self.css_font_face_descriptors.family_name.clone();
+         match self.initiator {
+             WebFontLoadInitiator::Stylesheet(initiator) => {
+-                if self
+-                    .font_context
+-                    .number_of_loading_web_fonts
+-                    .fetch_sub(1, Ordering::SeqCst) ==
+-                    1
+-                {
+-                    // This was the last loading font - we must inform the script thread that the load
+-                    // has finished because this an opportunity to resolve document.fonts.ready.
+-                    (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
++                // zro: text waiting for this font now uses the next one its style
++                // names, which may have to be loaded, so lay it out again just
++                // like when the font had loaded (which also takes care of
++                // number_of_loading_web_fonts).
++                if let Some(face) = self.font_context.css_font_face(&initiator.font_face_rule) {
++                    face.set_state(FontFaceState::Failed);
+                 }
++                self.font_context
++                    .invalidate_font_groups_after_web_font_load();
++                (initiator.callback)(WebFontLoadEvent::LoadedSuccessfully);
+             },
+             WebFontLoadInitiator::Script(callback) => {
+                 self.font_context.decrement_count_of_loading_fonts_by_one();
+@@ -822,6 +1078,8 @@ pub trait FontContextWebFontMethods {
+         callback: StylesheetWebFontLoadFinishedCallback,
+         document_context: &WebFontDocumentContext,
+     );
++    /// zro: start loading the fonts that text turned out to need.
++    fn load_requested_font_faces(&self, document_context: &WebFontDocumentContext);
+     fn load_web_font_for_script(
+         &self,
+         webview_id: Option<WebViewId>,
+@@ -860,6 +1118,26 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+             document_context,
+         );
+     }
++    fn load_requested_font_faces(&self, document_context: &WebFontDocumentContext) {
++        let requested = std::mem::take(&mut *self.requested_font_faces.lock());
++        let Some((webview_id, callback)) = self.stylesheet_load_callback.get() else {
++            return;
++        };
++        for face in requested {
++            if face.state() != FontFaceState::Requested {
++                // Its rule was removed in the meantime.
++                continue;
++            }
++            face.set_state(FontFaceState::Loading);
++            self.load_single_font_face_rule(
++                *webview_id,
++                face.rule.clone(),
++                callback.clone(),
++                document_context,
++            );
++        }
++    }
++
+     fn rebuild_font_face_set(
+         &self,
+         webview_id: WebViewId,
+@@ -868,24 +1146,67 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+         callback: StylesheetWebFontLoadFinishedCallback,
+         document_context: &WebFontDocumentContext,
+     ) -> WebFontSetDifference {
++        self.stylesheet_load_callback
++            .get_or_init(|| (webview_id, callback.clone()));
++
+         let difference = self
+             .known_font_face_rules
+             .lock()
+             .diff_old_and_new_font_face_rules(stylist, guards);
+ 
+         for added_rule in &difference.added_font_faces {
+-            self.load_single_font_face_rule(
+-                webview_id,
+-                added_rule.clone(),
+-                callback.clone(),
+-                document_context,
+-            );
++            let (Some(family), Some(sources)) = (
++                added_rule.descriptors.font_family.as_ref(),
++                added_rule.descriptors.src.as_ref(),
++            ) else {
++                continue;
++            };
++            let family_name: LowercaseFontFamilyName = family.name.clone().into();
++            if self.looked_up_families.lock().contains(&family_name) {
++                self.has_new_faces_in_used_families
++                    .store(true, Ordering::SeqCst);
++            }
++
++            let face = Arc::new(CssFontFace::new(added_rule.clone()));
++            self.css_font_faces
++                .write()
++                .entry(family_name)
++                .or_default()
++                .push(face.clone());
++
++            // Installed fonts need no download: use them right away, so that
++            // the first layout has them.
++            let uses_local_font = sources
++                .0
++                .iter()
++                .filter(FontContext::is_supported_web_font_source)
++                .map_while(|source| match source {
++                    Source::Local(name) => Some(name),
++                    Source::Url(_) => None,
++                })
++                .any(|name| self.find_local_font(&name.name).is_some());
++            if uses_local_font {
++                face.set_state(FontFaceState::Loading);
++                self.load_single_font_face_rule(
++                    webview_id,
++                    added_rule.clone(),
++                    callback.clone(),
++                    document_context,
++                );
++            }
+         }
+         for removed_rule in &difference.removed_font_faces {
++            if let Some(face) = self.css_font_face(removed_rule) {
++                face.set_state(FontFaceState::Failed);
++                self.css_font_faces.write().retain(|_, faces| {
++                    faces.retain(|other| !Arc::ptr_eq(other, &face));
++                    !faces.is_empty()
++                });
++            }
+             self.remove_single_font_face_rule(removed_rule, &mut self.web_fonts.write());
+         }
+ 
+-        if !difference.removed_font_faces.is_empty() || difference.cascade_index_of_any_rule_changed
++        if !difference.is_empty() || difference.cascade_index_of_any_rule_changed
+         {
+             // Font matching may now yield different results, so invalidate resolved font groups.
+             self.resolved_font_groups.write().clear();
+@@ -1109,15 +1430,6 @@ impl FontContext {
+             .iter()
+             .rev()
+             .filter(Self::is_supported_web_font_source)
+-            // A script `FontFace` must load even if the same URL was already loaded for this
+-            // family, otherwise the load would fail with no sources left.
+-            .filter(|source| {
+-                matches!(completion_handler, WebFontLoadInitiator::Script(_)) ||
+-                    self.is_local_or_unknown_url_font(
+-                        &css_font_face_descriptors.family_name,
+-                        source,
+-                    )
+-            })
+             .cloned()
+             .collect();
+ 
+@@ -1138,15 +1450,10 @@ impl FontContext {
                  }
              })
              .map(|family_name| {
@@ -15,30 +901,43 @@ index 1048612..41c8667 100644
 -                    .find_matching_font_templates(None, &family);
 -                let value = matching_font_templates.first();
 -                (family_name.name.clone(), value.cloned())
-+                // zro: `local()` names a face ("Segoe UI", "Segoe UI Bold",
-+                // "SegoeUI-Semibold"), not a family: find its family and take the
-+                // face its name asks for, not just the family's first face (which
-+                // for Segoe UI is an italic one, so whole pages came out italic).
-+                let value = local_face_candidates(&family_name.name)
-+                    .into_iter()
-+                    .find_map(|(family, target)| {
-+                        let family = SingleFontFamily::FamilyName(FamilyName {
-+                            name: family.as_str().into(),
-+                            syntax: FontFamilyNameSyntax::Quoted,
-+                        });
-+                        self.system_font_service_proxy
-+                            .find_matching_font_templates(None, &family)
-+                            .into_iter()
-+                            .min_by(|a, b| {
-+                                local_face_distance(&a.descriptor(), target)
-+                                    .total_cmp(&local_face_distance(&b.descriptor(), target))
-+                            })
-+                    });
-+                (family_name.name.clone(), value)
++                (
++                    family_name.name.clone(),
++                    self.find_local_font(&family_name.name),
++                )
              });
  
          let local_fonts = FxHashMap::from_iter(sources_transformed);
-@@ -1773,3 +1784,107 @@ fn font_face_rules_conflict(
+@@ -1175,6 +1482,19 @@ impl FontContext {
+         let web_font_family_name = state.css_font_face_descriptors.family_name.clone();
+         match source {
+             Source::Url(url_source) => {
++                // zro: another face may have loaded this file already: with
++                // variable fonts all weights of a family are often one file.
++                if let WebFontLoadInitiator::Stylesheet(initiator) = &state.initiator &&
++                    let Some(url) = url_source.url.url() &&
++                    let Some(new_template) = this.template_for_downloaded_font(
++                        &FontIdentifier::Web(url.clone().into()),
++                        &state.css_font_face_descriptors,
++                        Some(initiator.font_face_rule.clone()),
++                    )
++                {
++                    state.handle_web_font_load_success(new_template);
++                    return;
++                }
+                 RemoteWebFontDownloader::download(url_source, this, web_font_family_name, state)
+             },
+             Source::Local(ref local_family_name) => {
+@@ -1412,7 +1732,7 @@ impl RemoteWebFontDownloader {
+         // https://drafts.csswg.org/css-fonts/#font-fetching-requirements
+         let url = match url_source.url.url() {
+             Some(url) => url.clone(),
+-            None => return,
++            None => return font_context.process_next_web_font_source(state),
+         };
+ 
+         let webview_id = state.webview_id;
+@@ -1773,3 +2093,107 @@ fn font_face_rules_conflict(
          first_rule.font_weight == second_rule.font_weight &&
          first_rule.unicode_range == second_rule.unicode_range
  }
@@ -196,3 +1095,135 @@ index fdf47fd..425d70e 100644
      /// Produce a new [`ShapedTextSlice`] that includes all of the glyphs that `self`
      /// does except for the removable portion of the slice.
      pub fn without_removable_white_space(&self) -> Arc<Self> {
+diff --git a/lib.rs b/lib.rs
+index 7839346..744c36d 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -21,8 +21,8 @@ pub use font::{
+     LAST_RESORT_GLYPH_ADVANCE, PlatformFontMethods, ShapingFlags, ShapingOptions,
+ };
+ pub use font_context::{
+-    CspViolationHandler, FontContext, FontContextWebFontMethods, NetworkTimingHandler,
+-    WebFontDocumentContext,
++    CspViolationHandler, FontContext, FontContextWebFontMethods, FontFaceState,
++    NetworkTimingHandler, WebFontDocumentContext,
+ };
+ pub use font_store::FontTemplates;
+ pub use fonts_traits::*;
+diff --git a/platform/macos/font.rs b/platform/macos/font.rs
+index f6dbc61..d1e3ffc 100644
+--- a/platform/macos/font.rs
++++ b/platform/macos/font.rs
+@@ -396,6 +396,9 @@ impl PlatformFontMethods for PlatformFont {
+             zero_horizontal_advance,
+             ic_horizontal_advance,
+             space_advance,
++            column_advance: None,
++            widest_glyph: Au::zero(),
++            device_pixel_ratio: 0.,
+         };
+         debug!("Font metrics (@{pt_size} pt): {metrics:?}");
+         metrics
+diff --git a/platform/windows/font.rs b/platform/windows/font.rs
+index 6bf502f..ef7b06c 100644
+--- a/platform/windows/font.rs
++++ b/platform/windows/font.rs
+@@ -228,8 +228,32 @@ impl PlatformFontMethods for PlatformFont {
+         Some((glyph_metric.advanceWidth as f32 * self.scaled_du_to_px) as FractionalPixel)
+     }
+ 
++    fn exact_line_metrics(&self) -> Option<[f32; 3]> {
++        let metrics = self.face.metrics().metrics0();
++        Some(
++            [
++                f32::from(metrics.ascent),
++                f32::from(metrics.descent),
++                f32::from(metrics.lineGap),
++            ]
++            .map(|value| value * self.scaled_du_to_px),
++        )
++    }
++
+     fn metrics(&self) -> FontMetrics {
+-        let dm = self.face.metrics().metrics0();
++        let face_metrics = self.face.metrics();
++        let widest_glyph = match &face_metrics {
++            dwrote::FontMetrics::Metrics1(metrics) => {
++                i32::from(metrics.glyphBoxRight) - i32::from(metrics.glyphBoxLeft)
++            },
++            dwrote::FontMetrics::Metrics0(_) => 0,
++        };
++        let widest_glyph = Au::from_f32_px(widest_glyph as f32 * self.scaled_du_to_px);
++        let column_advance = self
++            .glyph_index('x')
++            .and_then(|index| self.glyph_h_advance(index))
++            .map(Au::from_f64_px);
++        let dm = face_metrics.metrics0();
+ 
+         let au_from_du = |du| -> Au { Au::from_f32_px(du as f32 * self.du_to_px) };
+         let au_from_du_s = |du| -> Au { Au::from_f32_px(du as f32 * self.scaled_du_to_px) };
+@@ -277,6 +301,9 @@ impl PlatformFontMethods for PlatformFont {
+             zero_horizontal_advance,
+             ic_horizontal_advance,
+             space_advance,
++            column_advance,
++            widest_glyph,
++            device_pixel_ratio: 0.,
+         };
+         debug!("Font metrics (@{} pt): {:?}", self.em_size * 12., metrics);
+         metrics
+diff --git a/platform/windows/font_list.rs b/platform/windows/font_list.rs
+index c640e93..6f867f0 100644
+--- a/platform/windows/font_list.rs
++++ b/platform/windows/font_list.rs
+@@ -16,6 +16,14 @@ use crate::{
+     FontTemplateDescriptor, LowercaseFontFamilyName,
+ };
+ 
++/// zro: names of families that Windows does not have, and those that stand in
++/// for them, in every browser on Windows.
++const FAMILY_ALIASES: [(&str, &str); 3] = [
++    ("Helvetica", "Arial"),
++    ("Times", "Times New Roman"),
++    ("Courier", "Courier New"),
++];
++
+ pub(crate) fn for_each_available_family<F>(mut callback: F)
+ where
+     F: FnMut(&str),
+@@ -26,6 +34,10 @@ where
+             callback(&family_name);
+         }
+     }
++    // `for_each_variation` prefers a family that has the name after all.
++    for (alias, _) in FAMILY_ALIASES {
++        callback(alias);
++    }
+ }
+ 
+ pub(crate) fn for_each_variation<F>(family_name: &str, mut callback: F)
+@@ -33,7 +45,14 @@ where
+     F: FnMut(FontTemplate),
+ {
+     let system_fc = FontCollection::system();
+-    if let Ok(Some(family)) = system_fc.font_family_by_name(family_name) {
++    let family = match system_fc.font_family_by_name(family_name) {
++        Ok(None) => FAMILY_ALIASES
++            .iter()
++            .find(|(alias, _)| alias.eq_ignore_ascii_case(family_name))
++            .and_then(|(_, family)| system_fc.font_family_by_name(family).ok().flatten()),
++        family => family.ok().flatten(),
++    };
++    if let Some(family) = family {
+         let count = family.get_font_count();
+         for i in 0..count {
+             let Ok(font) = family.font(i) else {
+@@ -344,7 +363,7 @@ pub(crate) fn default_system_generic_font_family(
+     match generic {
+         GenericFontFamily::None | GenericFontFamily::Serif => "Times New Roman",
+         GenericFontFamily::SansSerif => "Arial",
+-        GenericFontFamily::Monospace => "Courier New",
++        GenericFontFamily::Monospace => "Consolas",
+         GenericFontFamily::Cursive => "Comic Sans MS",
+         GenericFontFamily::Fantasy => "Impact",
+         GenericFontFamily::SystemUi => "Segoe UI",

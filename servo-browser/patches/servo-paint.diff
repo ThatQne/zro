@@ -82,7 +82,7 @@ index d8c298c..da96df6 100644
              let scroll_trees_memory_usage = self
                  .painters
 diff --git a/painter.rs b/painter.rs
-index 4a4ba11..22fd684 100644
+index 4a4ba11..3e9246f 100644
 --- a/painter.rs
 +++ b/painter.rs
 @@ -261,6 +261,26 @@ impl Painter {
@@ -112,7 +112,62 @@ index 4a4ba11..22fd684 100644
                  ..Default::default()
              },
              None,
-@@ -841,8 +861,15 @@ impl Painter {
+@@ -657,7 +677,7 @@ impl Painter {
+                 }
+                 Some(PropertyValue {
+                     key: webview_renderer.pinch_zoom_property_binding_key(),
+-                    value: webview_renderer.root_transform(),
++                    value: webview_renderer.pinch_zoom_transform(),
+                 })
+             })
+             .collect();
+@@ -699,22 +719,33 @@ impl Painter {
+                 continue;
+             };
+ 
+-            let transform = webview_renderer.root_transform();
+-            let property_binding = PropertyBinding::Binding(
+-                webview_renderer.pinch_zoom_property_binding_key(),
+-                transform,
++            // zro: pinch zoom and the scale of the page are reference frames of
++            // their own. WebRender rounds what it draws to device pixels, but
++            // takes a transform with a property binding to be the identity
++            // when it does. With the page's scale in there, everything on a
++            // display at 150% was rounded to CSS pixels: boxes were up to 0.75
++            // device pixels off and thin borders went missing.
++            let frame_kind = ReferenceFrameKind::Transform {
++                is_2d_scale_translation: true,
++                should_snap: true,
++                paired_with_perspective: false,
++            };
++            let pinch_zoom_reference_frame = builder.push_reference_frame(
++                LayoutPoint::zero(),
++                root_reference_frame,
++                TransformStyle::Flat,
++                PropertyBinding::Binding(
++                    webview_renderer.pinch_zoom_property_binding_key(),
++                    webview_renderer.pinch_zoom_transform(),
++                ),
++                frame_kind,
+             );
+-
+             let webview_reference_frame = builder.push_reference_frame(
+                 LayoutPoint::zero(),
+-                root_reference_frame,
++                pinch_zoom_reference_frame,
+                 TransformStyle::Flat,
+-                property_binding,
+-                ReferenceFrameKind::Transform {
+-                    is_2d_scale_translation: true,
+-                    should_snap: true,
+-                    paired_with_perspective: false,
+-                },
++                PropertyBinding::Value(webview_renderer.page_scale_transform()),
++                frame_kind,
+             );
+ 
+             let scaled_webview_rect = webview_renderer.rect /
+@@ -841,8 +872,15 @@ impl Painter {
      }
  
      pub(crate) fn report_memory(&self) -> MemoryReport {
@@ -130,7 +185,7 @@ index 4a4ba11..22fd684 100644
      }
  
      pub(crate) fn change_running_animations_state(
-@@ -1719,3 +1746,22 @@ impl SceneBuilderHooks for BoostWebRenderThread {
+@@ -1719,3 +1757,22 @@ impl SceneBuilderHooks for BoostWebRenderThread {
  
      fn deregister(&self) {}
  }
@@ -352,3 +407,36 @@ index 66ad199..56fcf95 100644
          (ExternalImageSource::NativeTexture(texture_id), size)
      }
  
+diff --git a/webview_renderer.rs b/webview_renderer.rs
+index dec67be..8fd82eb 100644
+--- a/webview_renderer.rs
++++ b/webview_renderer.rs
+@@ -1212,7 +1212,17 @@ impl WebViewRenderer {
+     /// Get the transform from page to device pixels of this [`WebViewRenderer`]
+     /// incorporating the device pixel ratio, page zoom, and pinch zoom.
+     pub(crate) fn root_transform(&self) -> LayoutTransform {
+-        let pinch_zoom_transform = self.pinch_zoom.transform().to_untyped();
++        self.page_scale_transform()
++            .then(&self.pinch_zoom_transform())
++    }
++
++    /// The part of [`Self::root_transform`] that is pinch zoom.
++    pub(crate) fn pinch_zoom_transform(&self) -> LayoutTransform {
++        LayoutTransform::from_untyped(&self.pinch_zoom.transform().to_untyped().to_3d())
++    }
++
++    /// The part of [`Self::root_transform`] that is not pinch zoom.
++    pub(crate) fn page_scale_transform(&self) -> LayoutTransform {
+         let device_pixels_per_page_pixel_not_including_pinch_zoom = self
+             .device_pixels_per_page_pixel_not_including_pinch_zoom()
+             .get();
+@@ -1222,9 +1232,6 @@ impl WebViewRenderer {
+             device_pixels_per_page_pixel_not_including_pinch_zoom,
+             1.0,
+         )
+-        .then(&LayoutTransform::from_untyped(
+-            &pinch_zoom_transform.to_3d(),
+-        ))
+     }
+ 
+     /// If the pipeline is in the current frame tree, find its parent [`PipelineId`] and

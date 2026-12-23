@@ -57,6 +57,11 @@ pub fn start() {
         .spawn(move || run(path.into(), &filter, Duration::from_secs(secs)));
 }
 
+/// Windows fails with ERROR_NOACCESS for a context not aligned to 16 bytes,
+/// which `CONTEXT` itself does not ask for.
+#[repr(C, align(16))]
+struct AlignedContext(CONTEXT);
+
 struct Target {
     handle: HANDLE,
     name: String,
@@ -250,8 +255,8 @@ fn run(path: std::path::PathBuf, filter: &str, duration: Duration) {
     let mut targets = HashMap::new();
     let mut modules = modules();
     let mut frames: Vec<u64> = Vec::with_capacity(FRAME_CAPACITY);
-    // (thread, first frame, frame count)
-    let mut samples: Vec<(u32, u32, u16)> = Vec::with_capacity(FRAME_CAPACITY / 8);
+    // (thread, first frame, frame count, milliseconds since the start)
+    let mut samples: Vec<(u32, u32, u16, u32)> = Vec::with_capacity(FRAME_CAPACITY / 8);
     let start = Instant::now();
     let mut refreshed = start - Duration::from_secs(1);
     let mut modules_refreshed = start;
@@ -272,22 +277,27 @@ fn run(path: std::path::PathBuf, filter: &str, duration: Duration) {
                 if SuspendThread(target.handle) == u32::MAX {
                     continue;
                 }
-                let mut context: CONTEXT = std::mem::zeroed();
+                let mut aligned: AlignedContext = std::mem::zeroed();
+                let context = &mut aligned.0;
                 context.ContextFlags = CONTEXT_FULL;
                 let first = frames.len();
-                if GetThreadContext(target.handle, &mut context) != 0 {
-                    walk(&mut context, &modules, &mut frames);
+                if GetThreadContext(target.handle, context) != 0 {
+                    walk(context, &modules, &mut frames);
                 }
                 ResumeThread(target.handle);
                 if frames.len() > first {
-                    samples.push((tid, first as u32, (frames.len() - first) as u16));
+                    let ms = start.elapsed().as_millis() as u32;
+                    samples.push((tid, first as u32, (frames.len() - first) as u16, ms));
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    // `ZRO_SAMPLE_TIMELINE=1` writes each sample by itself, in order, with its
+    // time in a fourth column.
+    let timeline = std::env::var_os("ZRO_SAMPLE_TIMELINE").is_some();
     let mut counts: HashMap<(u32, &[u64]), u32> = HashMap::new();
-    for &(tid, first, len) in &samples {
+    for &(tid, first, len, _) in samples.iter().filter(|_| !timeline) {
         let stack = &frames[first as usize..first as usize + len as usize];
         *counts.entry((tid, stack)).or_default() += 1;
     }
@@ -312,6 +322,12 @@ fn run(path: std::path::PathBuf, filter: &str, duration: Duration) {
         let name = targets.get(&tid).map_or("", |t| t.name.as_str());
         let stack: Vec<String> = stack.iter().map(|a| format!("{a:#x}")).collect();
         let _ = writeln!(file, "{count}\t{name}\t{}", stack.join(","));
+    }
+    for &(tid, first, len, ms) in samples.iter().filter(|_| timeline) {
+        let stack = &frames[first as usize..first as usize + len as usize];
+        let name = targets.get(&tid).map_or("", |t| t.name.as_str());
+        let stack: Vec<String> = stack.iter().map(|a| format!("{a:#x}")).collect();
+        let _ = writeln!(file, "1\t{name}\t{}\t{ms}", stack.join(","));
     }
     for target in targets.values() {
         unsafe { CloseHandle(target.handle) };
