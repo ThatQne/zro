@@ -229,3 +229,39 @@ test('overlay updates coalesce during IPC and closing sends the final empty regi
   assert.deepEqual(calls, [[rect], []]);
   finish();
 });
+
+test('YouTube video transitions recover stale playback once, leaving healthy pauses and ads alone', () => {
+  const code = readFileSync(resolve(root,'src-tauri/src/browser/youtube_navigation.js'),'utf8');
+  const events = {}, timers = new Set();
+  let reloads = 0, loaded = 'first', ad = false;
+  const location = new URL('https://www.youtube.com/watch?v=first');
+  location.reload = () => reloads++;
+  const video = {readyState:4, paused:true, currentTime:0};
+  const player = {getVideoData:()=>({video_id:loaded}),querySelector:()=>video,classList:{contains:()=>ad}};
+  const addEventListener = (name,cb)=>events[name]=cb;
+  const window = {navigation:{addEventListener}};
+  vm.runInNewContext(code,{location,URL,window,top:window,addEventListener,navigator:{onLine:true},
+    document:{getElementById:()=>player,querySelector:()=>null},
+    setTimeout:cb=>{timers.add(cb);return cb},clearTimeout:cb=>timers.delete(cb)});
+  const run = () => {for(const cb of timers) cb(); timers.clear()};
+  const change = id => {location.search='?v='+id;events.currententrychange();events['yt-navigate-finish']()};
+  change('first'); run(); assert.equal(reloads,0);
+  change('next'); run(); assert.equal(reloads,1);
+  change('next'); run(); assert.equal(reloads,1);
+  change('third'); loaded='third'; run(); assert.equal(reloads,1);
+  ad=true; change('fourth'); run(); assert.equal(reloads,1);
+  ad=false; change('fifth'); loaded='fifth'; video.readyState=0; run(); assert.equal(reloads,2);
+  change('sixth'); change('seventh'); events.pagehide(); run(); assert.equal(reloads,2);
+});
+
+test('Cloudflare verification uses native browser APIs only on the exact challenge host', () => {
+  const source = readFileSync(resolve(root,'src-tauri/src/browser/shields.rs'),'utf8')
+    .split('FARBLE_JS: &str = r#"')[1].split('"#;')[0];
+  function run(hostname) {
+    const navigator = {hardwareConcurrency:3};
+    vm.runInNewContext(source,{window:{},location:{hostname},navigator});
+    return navigator.hardwareConcurrency;
+  }
+  assert.equal(run('challenges.cloudflare.com'),3);
+  assert.equal(run('challenges.cloudflare.com.example.org'),8);
+});

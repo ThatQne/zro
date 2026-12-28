@@ -130,12 +130,15 @@ function schedule() {
   if (retry!==undefined) clearTimeout(retry);
   retry=undefined;
   if (!document.hidden && useDownloadsStore.getState().items.some(i=>i.state==="active")) {
-    retry=setTimeout(refreshDownloads,3000);
+    const settling = useDownloadsStore.getState().items.some(atEnd);
+    retry=setTimeout(refreshDownloads,settling ? 500 : 3000);
   }
 }
+const atEnd = (i: DownloadItem) => i.state==="active" && !i.paused &&
+  !!i.total && (i.received ?? 0) >= i.total;
 useDownloadsStore.subscribe((s,prev)=>{
   if (s.items!==prev.items && (s.items.length!==prev.items.length || s.latestId!==prev.latestId ||
-    s.items.some((it,n)=>it.state!==prev.items[n]?.state))) schedule();
+    s.items.some((it,n)=>it.state!==prev.items[n].state || atEnd(it)!==atEnd(prev.items[n])))) schedule();
 });
 document.addEventListener("visibilitychange",()=>{ if (!document.hidden) void refreshDownloads(); else schedule(); });
 void listen<DownloadEvent>("download-event",e=>onDownload(e.payload)).then(refreshDownloads);

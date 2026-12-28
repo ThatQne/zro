@@ -16,7 +16,7 @@ import { reportOverlay, trackOverlay } from "../store/overlays";
  * is running, then holds briefly after it lands so the result is readable.
  */
 
-const HOLD_AFTER_DONE_MS = 6000;
+const HOLD_AFTER_DONE_MS = 1400;
 
 function fmtBytes(n: number): string {
   if (!n || n < 0) return "";
@@ -59,7 +59,7 @@ export default function DownloadToast({ onOpenPanel, panelOpen }: { onOpenPanel:
   const state = latest?.state;
   useEffect(() => {
     if (id == null || state === "active") return;
-    const t = setTimeout(() => setExpired(true), HOLD_AFTER_DONE_MS);
+    const t = setTimeout(() => setExpired(true), state === "failed" ? 6000 : HOLD_AFTER_DONE_MS);
     return () => clearTimeout(t);
   }, [id, state]);
 
@@ -107,7 +107,7 @@ export default function DownloadToast({ onOpenPanel, panelOpen }: { onOpenPanel:
   const failed = latest.state === "failed";
   const pct =
     latest.total && latest.total > 0
-      ? Math.min(100, Math.round(((latest.received ?? 0) / latest.total) * 100))
+      ? Math.min(100, Math.floor(((latest.received ?? 0) / latest.total) * 100))
       : null;
 
   return (
@@ -166,6 +166,8 @@ export default function DownloadToast({ onOpenPanel, panelOpen }: { onOpenPanel:
                   ? `Downloaded${latest.total ? ` · ${fmtBytes(latest.total)}` : ""}`
                   : latest.paused
                   ? `Paused · ${fmtBytes(latest.received ?? 0)}${latest.total ? " of " + fmtBytes(latest.total) : ""}`
+                  : pct === 100
+                  ? "Finalizing…"
                   : pct != null
                   ? `${pct}% · ${fmtBytes(latest.received ?? 0)} of ${fmtBytes(latest.total ?? 0)}`
                   : `${fmtBytes(latest.received ?? 0)} downloaded`}

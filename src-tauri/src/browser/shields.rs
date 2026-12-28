@@ -88,6 +88,8 @@ const LIST_UA: &str =
 /// change), only enough to poison hashing.
 pub(crate) const FARBLE_JS: &str = r#"
 (function () {
+  // Let the verification frame use WebView2's native platform APIs.
+  if (location.hostname === 'challenges.cloudflare.com') return;
   try {
     var seed;
     try { seed = crypto.getRandomValues(new Uint32Array(1))[0]; }
@@ -302,6 +304,14 @@ fn host_of(u: &str) -> &str {
     host.split_once(':').map(|(h, _)| h).unwrap_or(host)
 }
 
+fn essential_resource(url: &str, source: &str, kind: &str) -> bool {
+    url.starts_with("https://challenges.cloudflare.com/")
+        || (kind == "script"
+            && source.starts_with("https://mail.google.com/")
+            && (url.starts_with("https://www.gstatic.com/_/scs/mail-static/")
+                || url.starts_with("https://ssl.gstatic.com/ui/v1/")))
+}
+
 /// True if this request should be dropped. Must be called on the main thread
 /// (the engine is thread-local there). Increments the blocked counter on a hit.
 #[cfg(windows)]
@@ -318,7 +328,8 @@ pub(crate) fn should_block(url: &str, source_url: &std::sync::Arc<str>, request_
     // Skipping the engine for them removes most per-request work from the
     // shared UI thread — the thread that also pumps the chrome — so a heavy
     // page load stops freezing the sidebar / URL bar.
-    if !source_url.is_empty() && host_of(url) == host_of(source_url) {
+    if essential_resource(url, source_url, request_type)
+        || (!source_url.is_empty() && host_of(url) == host_of(source_url)) {
         return false;
     }
     let key = (url.len() + source_url.len() + request_type.len() <= 4096).then(|| {
@@ -504,7 +515,11 @@ fn clean_navigation_query(url: &str) -> Option<String> {
     // and creates a fresh navigation. Let YouTube handle its own watch/share
     // URLs and redirects, preserving their full playback context. Memory can
     // still canonicalize its saved link keys separately.
-    if ["youtube.com", "youtu.be", "youtube-nocookie.com"]
+    // Keep account redirects and signed challenge URLs byte-for-byte intact.
+    if matches!(host, "mail.google.com" | "accounts.google.com" | "challenges.cloudflare.com")
+        || url.contains("/cdn-cgi/challenge-platform/")
+        || url.contains("__cf_chl_")
+        || ["youtube.com", "youtu.be", "youtube-nocookie.com"]
         .into_iter()
         .any(|domain| host == domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.')))
     {
@@ -652,8 +667,23 @@ mod tests {
     }
 
     #[test]
-    fn playback_navigation_keeps_youtube_queries_without_affecting_other_sites() {
+    fn compatibility_exceptions_are_scoped() {
+        let mail = "https://mail.google.com/mail/u/0/";
+        let script = "https://www.gstatic.com/_/scs/mail-static/_/js/k=gmail";
+        assert!(essential_resource(script, mail, "script"));
+        assert!(!essential_resource(script, mail, "ping"));
+        assert!(!essential_resource(script, "https://mail.google.com.example.org/", "script"));
+        assert!(essential_resource("https://challenges.cloudflare.com/turnstile/v0/api.js", mail, "script"));
+        assert!(!essential_resource("https://challenges.cloudflare.com.example.org/", mail, "script"));
+    }
+
+    #[test]
+    fn sensitive_navigation_keeps_queries_without_affecting_other_sites() {
         for target in [
+            "https://mail.google.com/mail/u/0/?utm_source=test#inbox",
+            "https://accounts.google.com/ServiceLogin?utm_source=test",
+            "https://example.com/?__cf_chl_tk=abc&utm_source=test",
+            "https://challenges.cloudflare.com/turnstile/v0/api.js?utm_source=test",
             "https://www.youtube.com/watch?v=abc123&list=PL1&index=3&pp=abc&start_radio=1&utm_source=test",
             "https://youtu.be/abc123?si=share&t=42",
             "https://music.youtube.com/watch?v=abc123&playnext=1&utm_source=test",

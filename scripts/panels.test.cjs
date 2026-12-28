@@ -17,7 +17,7 @@ function harness(name, invoke) {
   const page = { hidden:false, addEventListener: (key, cb) => { hooks[key] = cb; } };
   new Function('exports','require','document','window','setTimeout','clearTimeout',code)(
     api, key => mock[key], page, page,
-    fn => { timers.add(fn); return fn; }, fn => timers.delete(fn));
+    (fn,ms) => { const timer=Object.assign(()=>fn(),{ms}); timers.add(timer); return timer; }, fn => timers.delete(fn));
   return { ...api, hooks, timers };
 }
 
@@ -129,4 +129,18 @@ test('transfer finishing during initial snapshot triggers a fresh read and stops
   await tick();
   assert.deepEqual(useDownloadsStore.getState().items.map(i=>i.state),['done','done']);
   assert.equal(timers.size,0);
+});
+
+test('last byte schedules reconciliation without claiming completion',async()=>{
+  let row=item(1);
+  const {hooks,useDownloadsStore,timers}=harness('downloads',async()=>[row]);
+  await tick();
+  const before=[...timers][0];
+  hooks['download-event']({payload:{kind:'progress',path:row.path,received:100,total:100}});
+  assert.equal(useDownloadsStore.getState().items[0].state,'active');
+  assert.ok(!timers.has(before));
+  assert.equal([...timers][0].ms,500);
+  row={...row,state:'done'};
+  await [...timers][0]();
+  assert.equal(useDownloadsStore.getState().items[0].state,'done');
 });
