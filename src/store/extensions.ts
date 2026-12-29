@@ -7,6 +7,7 @@ import { tauriStorage } from "./tauriStorage";
 
 export interface Extension {
   id: string;
+  store_id?: string | null;
   name: string;
   enabled: boolean;
   version: string;
@@ -32,7 +33,7 @@ interface ExtStore {
 
   refresh: () => Promise<void>;
   reload: (extId: string) => Promise<void>;
-  installCrx: (extId: string) => Promise<void>;
+  installCrx: (extId: string, store?: "chrome" | "edge") => Promise<void>;
   installUnpacked: () => Promise<void>;
   remove: (extId: string) => Promise<void>;
   setEnabled: (extId: string, enabled: boolean) => Promise<void>;
@@ -121,11 +122,11 @@ export const useExtStore = create<ExtStore>()(
         }
       },
 
-      installCrx: async (extId) => {
+      installCrx: async (extId, store = "chrome") => {
         const profile = currentProfile();
         set({ loading: true, error: null });
         try {
-          await invoke<Extension>("install_crx_extension", { extId, profile });
+          await invoke<Extension>("install_crx_extension", { extId, profile, store });
           await get().refresh();
         } catch (e) {
           if (profile !== currentProfile()) return;

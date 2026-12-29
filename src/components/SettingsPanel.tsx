@@ -1,3 +1,4 @@
+import { extensionListing } from "../store/extensionListing";
 import { useEffect, useState, type ReactNode } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -115,11 +116,34 @@ function ExtensionsSection() {
   const { items, pinned, icons, loading, error, reloading, reload, installCrx, installUnpacked, remove, setEnabled, togglePin } = useExtStore();
   const activeUrl = useBrowserStore(s => s.tabs.find(t => t.id === s.activeTabId)?.url);
   const createTab = useBrowserStore(s => s.createTab);
-  const storeId = activeUrl?.match(/^https:\/\/(?:chromewebstore\.google\.com|chrome\.google\.com\/webstore)\/detail\/(?:[^/]+\/)?([a-p]{32})(?:[/?#]|$)/)?.[1];
+  const listing = extensionListing(activeUrl);
+  const installed = listing && items.some(x => x.id === listing.id || x.store_id === listing.id);
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState("");
+  useEffect(() => setSaveMessage(""), [activeUrl]);
+  async function saveFirefox(slug: string) {
+    setSaving(true);
+    setSaveMessage("");
+    try {
+      await invoke("download_firefox_extension", {slug});
+      setSaveMessage("Saved to Downloads");
+    } catch (e) { setSaveMessage(String(e)); }
+    finally { setSaving(false); }
+  }
   return <>
+    {listing && <div style={{overflowWrap:"anywhere",fontSize:12,marginBottom:8}}>
+      <strong>{listing.name}</strong>
+      {listing.store === "firefox" ?
+        <p>Firefox XPI files can be saved for Firefox. Zro installs Chrome and Edge extensions.</p> :
+        <p>{listing.store === "chrome" ? "Chrome Web Store" : "Microsoft Edge Add-ons"} · {listing.id}<br/>
+          Only install extensions you trust. They may read or change data on websites you visit.</p>}
+    </div>}
+    {saveMessage && <div role="status">{saveMessage}</div>}
     <div className="zp-line">
-      {storeId ? <button className="zp-btn primary zp-grow" disabled={loading || items.some(x => x.id === storeId)}
-        onClick={() => installCrx(storeId).catch(()=>{})}>{items.some(x => x.id === storeId) ? "Installed" : "Install extension"}</button>
+      {listing?.store === "firefox" ? <button className="zp-btn primary zp-grow" disabled={saving}
+        onClick={() => void saveFirefox(listing.id)}>{saving ? "Saving…" : "Save XPI"}</button>
+        : listing ? <button className="zp-btn primary zp-grow" disabled={loading || installed}
+          onClick={() => installCrx(listing.id, listing.store).catch(()=>{})}>{installed ? "Installed" : loading ? "Working…" : "Install extension"}</button>
         : <button className="zp-btn zp-grow" onClick={() => createTab("https://chromewebstore.google.com/")}><Globe size={15}/>Web Store</button>}
       <button className="zp-btn zp-grow" disabled={loading} onClick={() => installUnpacked().catch(()=>{})}><FolderOpen size={15}/>Load folder</button>
     </div>

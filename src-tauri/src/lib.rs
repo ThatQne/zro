@@ -249,6 +249,7 @@ pub fn run_desktop(lab: Option<DesktopLab>) {
             browser::reveal_password,
             browser::verify_identity,
             browser::install_crx_extension,
+            browser::download_firefox_extension,
             browser::install_unpacked_extension,
             browser::list_extensions,
             browser::reload_extension,

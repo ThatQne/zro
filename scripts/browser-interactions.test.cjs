@@ -265,3 +265,43 @@ test('Cloudflare verification uses native browser APIs only on the exact challen
   assert.equal(run('challenges.cloudflare.com'),3);
   assert.equal(run('challenges.cloudflare.com.example.org'),8);
 });
+
+test('extension review derives packages only from official store listing URLs', () => {
+  const exports = {};
+  vm.runInNewContext(ts.transpileModule(readFileSync(resolve(root,'src/store/extensionListing.ts'),'utf8'),
+    {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{exports,URL});
+  const parse = exports.extensionListing;
+  const id = 'afenbjoagijnedghjbidpbkhdmbobaid';
+  const nevos = 'https://chromewebstore.google.com/detail/nevos-trading-extension/'+id+'?pli=1';
+  assert.equal(parse(nevos).id,id);
+  assert.equal(parse(nevos).store,'chrome');
+  assert.equal(parse('https://chrome.google.com/webstore/detail/'+id).store,'chrome');
+  assert.equal(parse('https://microsoftedge.microsoft.com/addons/detail/ublock/'+id).store,'edge');
+  assert.equal(parse('https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/').id,'ublock-origin');
+  for (const bad of [nevos.replace('https:', 'http:'),nevos.replace('.com/', '.com.evil.test/'),
+    nevos.replace(id,'z'.repeat(32)),nevos.replace('detail','search'),
+    'https://addons.mozilla.org/firefox/addon/foo%2fbar/', 'https://addons.mozilla.org/firefox/addon/test/reviews/'])
+    assert.equal(parse(bad),undefined);
+});
+
+test('store Add buttons can only request review, never installation',()=>{
+  const source=readFileSync(resolve(root,'src-tauri/src/browser/store_buttons.js'),'utf8');
+  for(const [hostname,pathname,label] of [
+    ['chromewebstore.google.com','/detail/nevos/id','Add to Chrome'],
+    ['addons.mozilla.org','/en-US/firefox/addon/example/','Add to Firefox'],
+    ['microsoftedge.microsoft.com','/addons/detail/name/id','Get']]){
+    const sent=[], handlers={};
+    const window={chrome:{webview:{postMessage:m=>sent.push(JSON.parse(m))}}};
+    vm.runInNewContext(source,{window,top:window,location:{hostname,pathname},addEventListener:(k,v)=>handlers[k]=v});
+    const button={matches:()=>true,innerText:label};
+    const event={isTrusted:true,type:'click',button:0,composedPath:()=>[button],preventDefault(){},stopImmediatePropagation(){}};
+    handlers.click({...event,isTrusted:false});
+    handlers.click({...event,ctrlKey:true});
+    assert.equal(sent.length,0);
+    handlers.click(event);
+    assert.deepEqual(sent,[{type:'zro-extension-review'}]);
+    button.disabled=true;
+    handlers.pointerup({...event,type:'pointerup'});
+    assert.equal(sent.length,2);
+  }
+});

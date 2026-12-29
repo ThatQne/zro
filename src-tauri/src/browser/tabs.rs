@@ -830,7 +830,12 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                     if args.TryGetWebMessageAsString(&mut message).is_ok() {
                         let text = take_pwstr(message);
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if value["type"] == "zro-media" {
+                            if value["type"] == "zro-extension-review" {
+                                if let Some(id) = super::tab_of_label(&app_links, &message_label) {
+                                    let _ = app_links.emit("extension-review", id);
+                                }
+                                return Ok(());
+                            } else if value["type"] == "zro-media" {
                                 let Some(playing) = value["playing"].as_bool() else { return Ok(()) };
                                 let id = {
                                     let state = app_links.state::<Mutex<BrowserState>>();
@@ -1718,6 +1723,7 @@ fn spawn_webview(
         .on_download(move |_wv, event| handle_download(&app_dl, event))
         .initialization_script(PERF_INIT_SCRIPT)
         .initialization_script(include_str!("youtube_navigation.js"))
+        .initialization_script(include_str!("store_buttons.js"))
         .initialization_script(include_str!("roblox_catalog.js"))
         .initialization_script(include_str!("media_activity.js"))
         .on_page_load(move |wv, payload| {

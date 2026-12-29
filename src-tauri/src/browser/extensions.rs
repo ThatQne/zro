@@ -13,6 +13,7 @@ use super::downloads::CHROME_UA;
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ExtensionInfo {
     pub id: String,
+    pub store_id: Option<String>,
     pub name: String,
     pub enabled: bool,
     pub version: String,
@@ -625,6 +626,7 @@ async fn install_folder(app: &ExtensionHost, folder: &Path) -> Result<ExtensionI
     );
     let _ = app.app.emit("extensions-changed", ());
     Ok(ExtensionInfo {
+        store_id: (!unpacked).then(|| store_id_from_folder(folder)).flatten(),
         id,
         name: display_name,
         enabled: true,
@@ -650,6 +652,7 @@ async fn existing_extension(app: &ExtensionHost, ext_id: &str) -> Option<Extensi
     })?;
     let meta = reg.iter().find(|m| m.id == id);
     Some(ExtensionInfo {
+        store_id: Some(ext_id.to_owned()),
         name: meta
             .map(|m| m.name.clone())
             .filter(|n| !n.trim().is_empty())
@@ -671,22 +674,38 @@ fn is_webstore_id(s: &str) -> bool {
     s.len() == 32 && s.chars().all(|c| ('a'..='p').contains(&c))
 }
 
+// Without a manifest key WebView2 assigns a path-derived runtime ID. Keep
+// that ID for API calls, and match the original store listing by directory.
+fn store_id_from_folder(folder: &Path) -> Option<String> {
+    let id = folder.file_name()?.to_str()?;
+    is_webstore_id(id).then(|| id.to_owned())
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
 
-/// Fetch the current CRX for a Web Store id (Chrome UA — Google's endpoint
-/// serves any client with a valid prodversion). Returns the raw CRX bytes.
-async fn download_crx(ext_id: &str) -> Result<Vec<u8>, String> {
-    let url = format!(
-        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=126.0.6478.127&acceptformat=crx3&x=id%3D{ext_id}%26uc"
-    );
+fn store_url(store: &str, id: &str) -> Result<String, String> {
+    match store {
+        "chrome" if is_webstore_id(id) => Ok(format!(
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=150.0.0.0&acceptformat=crx3&x=id%3D{id}%26uc"
+        )),
+        "edge" if is_webstore_id(id) => Ok(format!(
+            "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&x=id%3D{id}%26installsource%3Dondemand%26uc"
+        )),
+        "firefox" if (1..=100).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+            Ok(format!("https://addons.mozilla.org/firefox/downloads/latest/{id}/latest.xpi")),
+        _ => Err("Invalid extension store or identifier".into()),
+    }
+}
+
+async fn store_package(url: &str) -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
         .user_agent(CHROME_UA)
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let mut resp = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return Err(format!("CRX fetch failed: HTTP {}", resp.status()));
+        return Err(format!("Extension download failed: HTTP {}", resp.status()));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
@@ -695,12 +714,31 @@ async fn download_crx(ext_id: &str) -> Result<Vec<u8>, String> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    // An unknown/unpublished id gets a 200 OK HTML error page, not an HTTP
-    // error — give a real reason instead of the raw CRX-parse failure.
-    if !bytes.starts_with(b"Cr24") {
-        return Err("not available on the Chrome Web Store".into());
-    }
     Ok(bytes)
+}
+
+// Firefox packages are downloads only. Never unpack them into WebView2.
+#[tauri::command]
+pub async fn download_firefox_extension(app: AppHandle, slug: String) -> Result<(), String> {
+    use std::io::Write;
+    let url = store_url("firefox", &slug)?;
+    let bytes = store_package(&url).await?;
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    let name = format!("firefox-{slug}.xpi");
+    let path = super::downloads::unique_download_path(
+        &dir, &name, &app.state::<super::Downloads>().items.lock().unwrap(),
+    );
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+            .map_err(|_| "Mozilla did not return an XPI package".to_owned())?;
+        zip.by_name("manifest.json").map_err(|_| "Missing extension manifest".to_owned())?;
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.persist_noclobber(&path).map_err(|e| e.to_string())?;
+        Ok::<_, String>(path)
+    }).await.map_err(|e| e.to_string())??;
+    super::downloads::record_completed(&app, url, &saved);
+    Ok(())
 }
 
 /// Download the CRX for a Web Store extension id and install it.
@@ -709,6 +747,7 @@ pub async fn install_crx_extension(
     app: AppHandle,
     profile: Option<String>,
     ext_id: String,
+    store: Option<String>,
 ) -> Result<ExtensionInfo, String> {
     let app = ExtensionHost::new(app, profile)?;
     if !is_webstore_id(&ext_id) {
@@ -717,7 +756,14 @@ pub async fn install_crx_extension(
     if let Some(info) = existing_extension(&app, &ext_id).await {
         return Ok(info);
     }
-    let bytes = download_crx(&ext_id).await?;
+    let source = store.as_deref().unwrap_or("chrome");
+    if !matches!(source, "chrome" | "edge") {
+        return Err("Only Chrome and Edge packages can be installed".into());
+    }
+    let bytes = store_package(&store_url(source, &ext_id)?).await?;
+    if !bytes.starts_with(b"Cr24") {
+        return Err("The store did not return a CRX package for this extension".into());
+    }
     let dest = extensions_dir(&app)?.join(&ext_id);
     if dest.exists() {
         return Err("An extension folder already exists. Reload the installed extension or check its source folder.".into());
@@ -810,6 +856,8 @@ pub async fn list_extensions(
         .map(|(id, name, enabled)| {
             let meta = reg.iter().find(|m| m.id == id);
             ExtensionInfo {
+                store_id: meta.filter(|m| !is_unpacked_folder(&app, &m.folder))
+                    .and_then(|m| store_id_from_folder(Path::new(&m.folder))),
                 name: meta
                     .map(|m| m.name.clone())
                     .filter(|n| !n.trim().is_empty())
@@ -1157,6 +1205,41 @@ pub async fn open_extension_popup(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn store_identifiers_are_constrained() {
+        let nevos = "afenbjoagijnedghjbidpbkhdmbobaid";
+        assert_eq!(store_id_from_folder(&Path::new("extensions").join(nevos)).as_deref(), Some(nevos));
+        assert!(store_url("chrome", "afenbjoagijnedghjbidpbkhdmbobaid").is_ok());
+        assert!(store_url("edge", "not-a-crx").is_err());
+        assert!(store_url("firefox", "../foo").is_err());
+        assert!(store_url("firefox", "a?next=https://example.org").is_err());
+        assert!(store_url("other", "afenbjoagijnedghjbidpbkhdmbobaid").is_err());
+    }
+
+    #[test]
+    #[ignore = "downloads public packages without installing or executing them"]
+    fn live_store_packages() {
+        tauri::async_runtime::block_on(async {
+            for (store, id) in [
+                ("chrome", "afenbjoagijnedghjbidpbkhdmbobaid"),
+                ("edge", "odfafepnkmbhccpbejgmiehpchacaeak"),
+                ("firefox", "ublock-origin"),
+            ] {
+                let bytes = store_package(&store_url(store, id).unwrap()).await.unwrap();
+                let tmp = tempfile::tempdir().unwrap();
+                let manifest = if store == "firefox" {
+                    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+                    serde_json::from_reader::<_, serde_json::Value>(archive.by_name("manifest.json").unwrap()).unwrap()
+                } else {
+                    unpack_crx(&bytes, tmp.path()).unwrap();
+                    serde_json::from_slice(&std::fs::read(tmp.path().join("manifest.json")).unwrap()).unwrap()
+                };
+                println!("{store}: {} {}", manifest["name"], manifest["version"]);
+                assert!(manifest["manifest_version"].is_number());
+            }
+        });
+    }
 
     #[test]
     fn resolves_action_options_and_icon_paths() {

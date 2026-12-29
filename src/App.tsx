@@ -10,6 +10,7 @@ import { Puzzle } from "lucide-react";
 import { RENDERER_LAB, READER_HOME, useBrowserStore, activeFolderId, searchUrl } from "./store/tabs";
 import { useDownloadsStore } from "./store/downloads";
 import { launchExtension, useExtStore } from "./store/extensions";
+import { extensionListing } from "./store/extensionListing";
 import { trackOverlay } from "./store/overlays";
 import Sidebar from "./components/Sidebar";
 import UrlBar from "./components/UrlBar";
@@ -41,6 +42,7 @@ export default function App() {
   const { createTab, goBack, goForward, reload, initEvents } = useBrowserStore.getState();
   const reader = useBrowserStore(s => RENDERER_LAB ? s.tabs.find(t => t.id === s.activeTabId && t.reader) : undefined);
   const empty = useBrowserStore(s => !s.tabs.length);
+  const listing = extensionListing(useBrowserStore(s => s.tabs.find(t => t.id === s.activeTabId)?.url));
   const isIncognito = useBrowserStore(s => s.isIncognito);
   const settings = useBrowserStore(s => s.settings);
 
@@ -337,7 +339,14 @@ export default function App() {
   useEffect(() => {
     const open = () => { setSettingsPage({page:"Extensions"}); setPanel("settings"); };
     window.addEventListener("zro:manage-extensions", open);
-    return () => window.removeEventListener("zro:manage-extensions", open);
+    const stop = listen<string>("extension-review", ({payload}) => {
+      const s = useBrowserStore.getState();
+      if (s.activeTabId === payload && extensionListing(s.tabs.find(t => t.id === payload)?.url)) open();
+    });
+    return () => {
+      window.removeEventListener("zro:manage-extensions", open);
+      void stop.then(unlisten => unlisten());
+    };
   }, []);
 
   // Maximize detection
@@ -448,6 +457,10 @@ export default function App() {
           }}>{reader ? "Live ↗" : "Rust"}</button>}
 
         <div className="flex gap-0.5 no-drag">
+          {listing && !reader && <button className="no-drag flex items-center gap-1 px-2 rounded text-xs whitespace-nowrap bg-blue-600 text-white hover:bg-blue-500"
+            onClick={() => { setSettingsPage({page:"Extensions"}); setPanel("settings"); }}>
+            <Puzzle size={13}/>{listing.store === "firefox" ? "Download XPI" : "Add to Zro"}
+          </button>}
           <PinnedExtensions />
           {isPinned("shield") && (
             <ShieldBtn onClick={() => togglePanel("shield")} active={panel === "shield"} />

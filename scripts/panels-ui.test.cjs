@@ -70,6 +70,11 @@ test('production panels and tab reorder with simulated native events', async t =
       rows=>rows.filter(r=>r.scrollWidth>r.clientWidth+1).map(r=>r.innerText.slice(0,70))),[], name+' overflows');
   };
   const bar = page.getByPlaceholder('Search or enter URL');
+  await click('Add to Zro');
+  await page.getByRole('button',{name:'Install extension',exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.calls.includes('install_crx_extension')), false);
+  await page.keyboard.press('Escape');
+  await page.locator('aside.zp').waitFor({state:'hidden'});
   await bar.click();
   await page.waitForTimeout(60);
   for (const key of 'exam') {

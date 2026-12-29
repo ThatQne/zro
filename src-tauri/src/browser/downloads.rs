@@ -100,7 +100,7 @@ fn epoch_ms() -> u64 {
 }
 
 /// Pick a non-colliding path in the user's Downloads folder ("name (2).ext").
-fn unique_download_path(
+pub(super) fn unique_download_path(
     dir: &std::path::Path,
     filename: &str,
     items: &[DownloadInfo],
