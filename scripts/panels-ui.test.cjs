@@ -26,10 +26,12 @@ test('production panels and tab reorder with simulated native events', async t =
       state,started_at:Date.now()-60000*n,total:10_000_000,received:3_500_000,reason:state==='failed'?'Network unavailable':null}));
     window.calls=[];
     let id=0;
+    const callbacks = new Map();
+    window.nativeEvents = {};
     window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};
     window.__TAURI_INTERNALS__={
       metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},
-      transformCallback:()=>++id,unregisterCallback(){},
+      transformCallback:cb=>{callbacks.set(++id,cb);return id;},unregisterCallback(key){callbacks.delete(key);},
       async invoke(cmd,args={}){
         window.calls.push(cmd);
         switch(cmd){
@@ -45,7 +47,7 @@ test('production panels and tab reorder with simulated native events', async t =
           case 'list_downloads':return downloads;
           case 'export_backup':window.backup=args.data;return true;
           case 'import_backup':return window.backup;
-          case 'plugin:event|listen':return ++id;
+          case 'plugin:event|listen':window.nativeEvents[args.event]=callbacks.get(args.handler);return ++id;
           case 'plugin:app|version':return '0.0.0-test';
           case 'log_js':console.log(args.msg);break;
           case 'get_page_meta':return null;
@@ -70,9 +72,13 @@ test('production panels and tab reorder with simulated native events', async t =
       rows=>rows.filter(r=>r.scrollWidth>r.clientWidth+1).map(r=>r.innerText.slice(0,70))),[], name+' overflows');
   };
   const bar = page.getByPlaceholder('Search or enter URL');
-  await click('Add to Zro');
+  assert.equal(await page.getByRole('button',{name:'Add to Zro',exact:true}).count(),0);
+  await page.waitForFunction(()=>window.nativeEvents['extension-review']);
+  await page.evaluate(()=>window.nativeEvents['extension-review']({payload:{id:'tab-0',
+    url:'https://chromewebstore.google.com/detail/sample/'+'a'.repeat(32)}}));
+  await page.waitForFunction(()=>window.calls.includes('install_crx_extension'));
   await page.getByRole('button',{name:'Install extension',exact:true}).waitFor();
-  assert.equal(await page.evaluate(()=>window.calls.includes('install_crx_extension')), false);
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c==='install_crx_extension').length),1);
   await page.keyboard.press('Escape');
   await page.locator('aside.zp').waitFor({state:'hidden'});
   await bar.click();
@@ -134,7 +140,7 @@ test('production panels and tab reorder with simulated native events', async t =
   await page.getByTitle('Pause',{exact:true}).click();
   await page.getByTitle('Resume',{exact:true}).click();
   await page.getByTitle('Remove from list',{exact:true}).last().click();
-  assert.equal(await page.evaluate(()=>window.calls.some(c=>/install.*extension|delete_download/.test(c))),false);
+  assert.deepEqual(await page.evaluate(()=>window.calls.filter(c=>/install.*extension|delete_download/.test(c))),['install_crx_extension']);
   await click('Close Downloads');
   await page.getByTitle('Stats',{exact:true}).click();
   await page.getByText('Browser memory',{exact:true}).waitFor();

@@ -1,16 +1,18 @@
-// Store pages expect a browser-specific installation API. Only ask Zro to
-// open its review UI. No package identifier or permission comes from the DOM.
-(() => {
+// Forward real clicks on store buttons to Zro. The native host checks the
+// sender URL and the per-WebView token captured at document creation.
+(token => {
   if (window !== top || !window.chrome?.webview) return;
   const host = location.hostname;
   const chromeStore = host === "chromewebstore.google.com" || host === "chrome.google.com";
   const edge = host === "microsoftedge.microsoft.com";
   const firefox = host === "addons.mozilla.org";
   if (!chromeStore && !edge && !firefox) return;
+  const post = window.chrome.webview.postMessage.bind(window.chrome.webview);
+  const composedPath = Function.call.bind(Event.prototype.composedPath);
   function review(event) {
     if (!event.isTrusted || event.button !== 0 || event.ctrlKey || event.metaKey ||
         event.altKey || event.shiftKey) return;
-    const button = event.composedPath().find(el => el.matches?.('button,a,[role="button"]'));
+    const button = composedPath(event).find(el => el.matches?.('button,a,[role="button"]'));
     if (!button || (event.type === "pointerup") !== !!button.disabled) return;
     const label = (button.innerText || button.getAttribute("aria-label") || "").trim();
     const path = location.pathname;
@@ -20,8 +22,8 @@
     if (!add) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    window.chrome.webview.postMessage(JSON.stringify({type:"zro-extension-review"}));
+    post('{"type":"zro-extension-review","token":"' + token + '"}');
   }
   addEventListener("click", review, true);
   addEventListener("pointerup", review, true);
-})();
+})

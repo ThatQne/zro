@@ -803,7 +803,7 @@ pub async fn suspend_tab(
 /// event time (warm spares change owners after creation; unadopted spares
 /// resolve to None and stay silent).
 #[cfg(windows)]
-fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
+fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str, store_token: String) {
     use webview2_com::take_pwstr;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Profile6, ICoreWebView2_13, ICoreWebView2_18, ICoreWebView2_8,
@@ -831,8 +831,18 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                         let text = take_pwstr(message);
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
                             if value["type"] == "zro-extension-review" {
+                                if value["token"].as_str() != Some(store_token.as_str()) {
+                                    return Ok(());
+                                }
+                                let mut source = PWSTR::null();
+                                args.Source(&mut source)?;
+                                let source = take_pwstr(source);
+                                let Some(core) = sender else { return Ok(()); };
+                                let mut top = PWSTR::null();
+                                core.Source(&mut top)?;
+                                if take_pwstr(top) != source { return Ok(()); }
                                 if let Some(id) = super::tab_of_label(&app_links, &message_label) {
-                                    let _ = app_links.emit("extension-review", id);
+                                    let _ = app_links.emit("extension-review", serde_json::json!({ "id": id, "url": source }));
                                 }
                                 return Ok(());
                             } else if value["type"] == "zro-media" {
@@ -953,11 +963,7 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                     BytesReceivedChangedEventHandler, DownloadStartingEventHandler,
                     StateChangedEventHandler,
                 };
-                use webview2_com::Microsoft::Web::WebView2::Win32::{
-                    ICoreWebView2_4, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
-                    COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
-                    COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
-                };
+                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_4;
                 if let Ok(wv4) = core.cast::<ICoreWebView2_4>() {
                     let app_dl = app.clone();
                     let mut tok_dl = std::mem::zeroed();
@@ -967,6 +973,10 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                             let mut cancelled = BOOL::default();
                             if args.Cancel(&mut cancelled).is_ok() && cancelled.as_bool() { return Ok(()); }
                             let Ok(op) = args.DownloadOperation() else { return Ok(()) };
+                            let mut destination = PWSTR::null();
+                            args.ResultFilePath(&mut destination)?;
+                            let path = take_pwstr(destination);
+                            let Some(id) = super::downloads::id_for_path(&app_dl, &path) else { return Ok(()); };
                             let last_progress = std::cell::Cell::new(None::<std::time::Instant>);
                             let app_p = app_dl.clone();
                             let mut tok_b = std::mem::zeroed();
@@ -983,17 +993,12 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                                     let _ = op.TotalBytesToReceive(&mut total);
                                     let mut pu = PWSTR::null();
                                     let uri = if op.Uri(&mut pu).is_ok() { take_pwstr(pu) } else { String::new() };
-                                    // Path, not just URL: a redirected download
-                                    // reports a different final URL, and the old
-                                    // url-or-newest-active matching sprayed one
-                                    // download's bytes onto another row.
-                                    let mut pp = PWSTR::null();
-                                    let path = if op.ResultFilePath(&mut pp).is_ok() { take_pwstr(pp) } else { String::new() };
                                     let _ = app_p.emit(
                                         "download-event",
                                         serde_json::json!({
                                             "kind": "progress",
                                             "uri": uri,
+                                            "id": id,
                                             "path": path,
                                             "received": received,
                                             "total": total,
@@ -1007,70 +1012,17 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
                             // handler alive for that lifetime (a few bytes per file).
                             // COM event registration retains the handler.
 
-                            // Completion, from the horse's mouth. Tauri's
-                            // DownloadEvent::Finished only carries a URL, and the
-                            // matcher fell back to "newest active row" when it
-                            // didn't match — so with two downloads running, one
-                            // finishing settled the WRONG row and left the other
-                            // stuck on "downloading" and un-clearable. The
-                            // operation knows its own ResultFilePath, which is
-                            // unique per download, so it settles exactly its row.
                             let app_s = app_dl.clone();
                             let mut tok_s = std::mem::zeroed();
-                            let state_h = StateChangedEventHandler::create(Box::new(
-                                move |sender, _| {
-                                    let Some(op) = sender else { return Ok(()) };
-                                    let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
-                                    if op.State(&mut st).is_err() {
-                                        return Ok(());
-                                    }
-                                    if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-                                        return Ok(()); // paused/resumed — still live
-                                    }
-                                    let mut pp = PWSTR::null();
-                                    let path = if op.ResultFilePath(&mut pp).is_ok() {
-                                        take_pwstr(pp)
-                                    } else {
-                                        String::new()
-                                    };
-                                    if path.is_empty() {
-                                        return Ok(());
-                                    }
-                                    let ok = st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
-                                    let reason = if ok {
-                                        None
-                                    } else {
-                                        let mut r = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                                        let _ = op.InterruptReason(&mut r);
-                                        Some(format!("interrupted ({})", r.0))
-                                    };
-                                    if let Some(id) =
-                                        crate::browser::downloads::id_for_path(&app_s, &path)
-                                    {
-                                        crate::browser::downloads::forget_op(id);
-                                    }
-                                    crate::browser::downloads::finish_by_path(
-                                        &app_s, &path, ok, reason,
-                                    );
-                                    Ok(())
-                                },
-                            ));
-                            let _ = op.add_StateChanged(&state_h, &mut tok_s);
-
-                            // Hand the live operation to the control commands
-                            // (cancel/pause/resume). Resolved by destination
-                            // path — by now wry's Requested hook has already
-                            // rewritten it to our unique Downloads-folder path.
-                            let mut pp = PWSTR::null();
-                            if op.ResultFilePath(&mut pp).is_ok() {
-                                let path = take_pwstr(pp);
-                                if let Some(id) =
-                                    crate::browser::downloads::id_for_path(&app_dl, &path)
-                                {
-                                    crate::browser::downloads::remember_op(id, op.clone());
+                            let state_h = StateChangedEventHandler::create(Box::new(move |sender, _| {
+                                if let Some(op) = sender {
+                                    super::downloads::settle_operation(&app_s, id, &op);
                                 }
-                            }
-                            crate::browser::downloads::settle_operation(&app_dl, &op);
+                                Ok(())
+                            }));
+                            let _ = op.add_StateChanged(&state_h, &mut tok_s);
+                            super::downloads::remember_op(id, op.clone());
+                            super::downloads::settle_operation(&app_dl, id, &op);
                             Ok(())
                         },
                     ));
@@ -1586,7 +1538,7 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str) {
 }
 
 #[cfg(not(windows))]
-fn configure_webview(_app: &AppHandle, _wv: &tauri::Webview, _id: &str) {}
+fn configure_webview(_app: &AppHandle, _wv: &tauri::Webview, _id: &str, _store_token: String) {}
 
 // ── Commands ──────────────────────────────────────────────────────────────────
 
@@ -1659,6 +1611,7 @@ fn spawn_webview(
     } else {
         WebviewUrl::External(parsed)
     };
+    let store_token = uuid::Uuid::new_v4().to_string();
     let mut builder = WebviewBuilder::new(&label, initial_url)
         // Dark render surface: no white flash between navigations, and the
         // repaint lag during live window resize blends into the dark UI
@@ -1723,7 +1676,7 @@ fn spawn_webview(
         .on_download(move |_wv, event| handle_download(&app_dl, event))
         .initialization_script(PERF_INIT_SCRIPT)
         .initialization_script(include_str!("youtube_navigation.js"))
-        .initialization_script(include_str!("store_buttons.js"))
+        .initialization_script(format!("{}({store_token:?});", include_str!("store_buttons.js").trim()))
         .initialization_script(include_str!("roblox_catalog.js"))
         .initialization_script(include_str!("media_activity.js"))
         .on_page_load(move |wv, payload| {
@@ -1843,7 +1796,7 @@ fn spawn_webview(
             e.to_string()
         })?;
 
-    configure_webview(app, &wv, &label);
+    configure_webview(app, &wv, &label, store_token);
     Ok(wv)
 }
 

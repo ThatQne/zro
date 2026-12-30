@@ -24,31 +24,17 @@ pub struct Downloads {
     pub counter: std::sync::atomic::AtomicU64,
 }
 
-/// Settle a download by its destination PATH.
-///
-/// The old completion path matched on URL and, failing that, fell back to
-/// "whatever active row started most recently" — so with two downloads in
-/// flight the finish of one marked the OTHER done and left the first stuck on
-/// "downloading" forever, un-clearable. The destination path is unique per
-/// download (see unique_download_path), so it identifies the row exactly.
-pub(crate) fn finish_by_path(app: &AppHandle, path: &str, success: bool, reason: Option<String>) {
-    let dls = app.state::<Downloads>();
-    let info = {
-        let mut items = dls.items.lock().unwrap();
-        items
-            .iter_mut()
-            .find(|i| same_path(&i.path, path) && i.state == "active")
-            .map(|item| {
-                item.state = if success { "done" } else { "failed" }.into();
-                item.reason = reason;
-                item.clone()
-            })
-    };
+/// Settle the row bound to the native operation at DownloadStarting.
+pub(crate) fn finish_by_id(app: &AppHandle, id: u64, success: bool, reason: Option<String>) {
+    let info = app.state::<Downloads>().items.lock().unwrap().iter_mut()
+        .find(|item| item.id == id && item.state == "active")
+        .map(|item| {
+            item.state = if success { "done" } else { "failed" }.into();
+            item.reason = reason;
+            item.clone()
+        });
     if let Some(info) = info {
-        let _ = app.emit(
-            "download-event",
-            serde_json::json!({ "kind": "finished", "item": info }),
-        );
+        let _ = app.emit("download-event", serde_json::json!({ "kind": "finished", "item": info }));
     }
 }
 
@@ -59,13 +45,19 @@ pub(crate) fn id_for_path(app: &AppHandle, path: &str) -> Option<u64> {
     let items = dls.items.lock().unwrap();
     items
         .iter()
-        .find(|i| same_path(&i.path, path))
+        .find(|i| i.state == "active" && same_path(&i.path, path))
         .map(|i| i.id)
 }
 
 fn same_path(a: &str, b: &str) -> bool {
-    a.replace('/', "\\")
-        .eq_ignore_ascii_case(&b.replace('/', "\\"))
+    fn normalized(path: &str) -> String {
+        let path = path.replace('/', "\\").to_ascii_lowercase();
+        if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+            return format!(r"\\{unc}");
+        }
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+    }
+    normalized(a) == normalized(b)
 }
 
 fn completion_index(
@@ -420,10 +412,10 @@ pub async fn list_downloads(app: AppHandle) -> Result<Vec<DownloadInfo>, String>
         app.run_on_main_thread(move || {
             // A callback can be missed while a page/window is being torn down.
             // Reconcile against the actual operation, never bytes == total.
-            let ops = DL_OPS.with(|m| m.borrow().values().cloned().collect::<Vec<_>>());
-            for op in ops {
+            let ops = DL_OPS.with(|m| m.borrow().iter().map(|(&id, op)| (id, op.clone())).collect::<Vec<_>>());
+            for (id, op) in ops {
                 unsafe {
-                    settle_operation(&a, &op);
+                    settle_operation(&a, id, &op);
                 }
             }
             let _ = tx.send(());
@@ -437,6 +429,7 @@ pub async fn list_downloads(app: AppHandle) -> Result<Vec<DownloadInfo>, String>
 #[cfg(windows)]
 pub(crate) unsafe fn settle_operation(
     app: &AppHandle,
+    id: u64,
     op: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
 ) {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -444,12 +437,6 @@ pub(crate) unsafe fn settle_operation(
     if op.State(&mut state).is_err() || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
         return;
     }
-    let mut p = windows_core::PWSTR::null();
-    if op.ResultFilePath(&mut p).is_err() {
-        return;
-    }
-    let path = p.to_string().unwrap_or_default();
-    windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
     let ok = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
     let reason = if ok {
         None
@@ -458,10 +445,8 @@ pub(crate) unsafe fn settle_operation(
         let _ = op.InterruptReason(&mut r);
         Some(format!("interrupted ({})", r.0))
     };
-    finish_by_path(app, &path, ok, reason);
-    if let Some(id) = id_for_path(app, &path) {
-        forget_op(id);
-    }
+    finish_by_id(app, id, ok, reason);
+    forget_op(id);
 }
 
 // ── Live download control (cancel / pause / resume) ──────────────────────────
@@ -530,11 +515,7 @@ pub async fn control_download(app: AppHandle, id: u64, action: String) -> Result
                 }.map_err(|e| e.to_string());
             });
             if result.is_ok() && action == "cancel" {
-                let path = app2.state::<Downloads>().items.lock().unwrap()
-                    .iter().find(|i| i.id == id && i.state == "active").map(|i| i.path.clone());
-                if let Some(path) = path {
-                    finish_by_path(&app2, &path, false, Some("Cancelled".into()));
-                }
+                finish_by_id(&app2, id, false, Some("Cancelled".into()));
                 forget_op(id);
             }
             let _ = tx.send(result);
@@ -714,6 +695,8 @@ mod tests {
             Some(0)
         );
         assert_eq!(completion_index(&items, "https://cdn/a", None), None);
+        assert!(same_path(r"\\?\C:\Downloads\a.zip", "c:/downloads/a.zip"));
+        assert!(same_path(r"\\?\UNC\server\share\a.zip", r"\\server\share\a.zip"));
         assert_eq!(
             completion_index(
                 &items,

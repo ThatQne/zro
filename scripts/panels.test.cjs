@@ -107,6 +107,8 @@ test('same-URL downloads match paths; failed commands and late progress cannot f
   event({...progress,path:'c:/downloads/2'});
   event({...progress,path:item(2).path,received:40});
   assert.equal(get().items[0].received,100);
+  event({...progress,id:1,path:item(2).path,received:75});
+  assert.equal(get().items.find(i=>i.id===1).received,75);
   await get().control(2,'pause');
   assert.ok(!get().items[0].paused);
   event({kind:'finished',item:{...item(2),state:'done'}});

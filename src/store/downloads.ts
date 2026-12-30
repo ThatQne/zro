@@ -67,14 +67,14 @@ export const useDownloadsStore = create<DownloadsStore>()((set,get) => ({
 }));
 
 interface DownloadEvent {
-  kind:string; item?:DownloadItem; uri?:string; path?:string; received?:number; total?:number;
+  kind:string; id?:number; item?:DownloadItem; uri?:string; path?:string; received?:number; total?:number;
 }
 function order(a:DownloadItem,b:DownloadItem) { return b.started_at-a.started_at || b.id-a.id; }
 function onDownload(p:DownloadEvent) {
   if (p.kind === "progress") {
     useDownloadsStore.setState(s=>{
       const path = p.path?.replace(/\//g, "\\").toLowerCase();
-      const active = s.items.filter(i=>i.state==="active" && (path ?
+      const active = s.items.filter(i=>i.state==="active" && (p.id !== undefined ? i.id === p.id : path ?
         i.path.replace(/\//g, "\\").toLowerCase()===path : !!p.uri && i.url===p.uri));
       if (active.length!==1) return s;
       const it = active[0], now = performance.now(), rec = Math.max(0,p.received??0);

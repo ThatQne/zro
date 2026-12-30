@@ -284,7 +284,7 @@ test('extension review derives packages only from official store listing URLs', 
     assert.equal(parse(bad),undefined);
 });
 
-test('store Add buttons can only request review, never installation',()=>{
+test('store Add buttons forward only trusted clicks through the captured bridge',()=>{
   const source=readFileSync(resolve(root,'src-tauri/src/browser/store_buttons.js'),'utf8');
   for(const [hostname,pathname,label] of [
     ['chromewebstore.google.com','/detail/nevos/id','Add to Chrome'],
@@ -292,14 +292,15 @@ test('store Add buttons can only request review, never installation',()=>{
     ['microsoftedge.microsoft.com','/addons/detail/name/id','Get']]){
     const sent=[], handlers={};
     const window={chrome:{webview:{postMessage:m=>sent.push(JSON.parse(m))}}};
-    vm.runInNewContext(source,{window,top:window,location:{hostname,pathname},addEventListener:(k,v)=>handlers[k]=v});
+    class Event { composedPath() { return this.path; } }
+    vm.runInNewContext(source.trim()+'("test-token")',{Event,window,top:window,location:{hostname,pathname},addEventListener:(k,v)=>handlers[k]=v});
     const button={matches:()=>true,innerText:label};
-    const event={isTrusted:true,type:'click',button:0,composedPath:()=>[button],preventDefault(){},stopImmediatePropagation(){}};
+    const event={isTrusted:true,type:'click',button:0,path:[button],preventDefault(){},stopImmediatePropagation(){}};
     handlers.click({...event,isTrusted:false});
     handlers.click({...event,ctrlKey:true});
     assert.equal(sent.length,0);
     handlers.click(event);
-    assert.deepEqual(sent,[{type:'zro-extension-review'}]);
+    assert.deepEqual(sent,[{type:'zro-extension-review',token:'test-token'}]);
     button.disabled=true;
     handlers.pointerup({...event,type:'pointerup'});
     assert.equal(sent.length,2);
