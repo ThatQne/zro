@@ -803,6 +803,39 @@ pub async fn suspend_tab(
 /// event time (warm spares change owners after creation; unadopted spares
 /// resolve to None and stay silent).
 #[cfg(windows)]
+fn update_request_filters(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    state: &std::sync::atomic::AtomicU8,
+    reason: u8,
+    paused: bool,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows_core::HSTRING;
+
+    let previous = if paused { state.fetch_or(reason, Relaxed) } else { state.fetch_and(!reason, Relaxed) };
+    let next = if paused { previous | reason } else { previous & !reason };
+    for (context, reasons) in [
+        (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, 1),
+        (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, 3),
+        (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, 3),
+        (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET, 1),
+        (COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING, 1),
+    ] {
+        let was_enabled = previous & reasons == 0;
+        let enabled = next & reasons == 0;
+        if was_enabled != enabled {
+            let pattern = HSTRING::from("*");
+            if enabled {
+                let _ = unsafe { core.AddWebResourceRequestedFilter(&pattern, context) };
+            } else {
+                let _ = unsafe { core.RemoveWebResourceRequestedFilter(&pattern, context) };
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str, store_token: String) {
     use webview2_com::take_pwstr;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -1161,6 +1194,11 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str, store_token
                 let _ = core.add_WebResourceRequested(&wr_handler, &mut tok_wr);
             }
 
+            // Both navigation and audio can suppress WebView2 request filters.
+            // Keep their state together so stopping audio cannot reattach
+            // filters while Gmail is using its native transport.
+            let request_filter_state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+
             // Shields pillars 3+4: HTTPS upgrade + tracking-param stripping.
             // At navigation start, rewrite the target (http→https, drop utm_*/
             // fbclid/… ) and, if it changed, cancel + re-navigate to the clean
@@ -1174,9 +1212,10 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str, store_token
                 let mut tok_ns = std::mem::zeroed();
                 let navigation_app = app.clone();
                 let navigation_label = id.clone();
+                let navigation_filters = request_filter_state.clone();
                 let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let ns_handler = NavigationStartingEventHandler::create(Box::new(
-                    move |_sender, args| {
+                    move |sender, args| {
                         let Some(args) = args else { return Ok(()) };
                         let serial = generation.fetch_add(1, Ordering::SeqCst)+1;
                         let mut uri = PWSTR::null();
@@ -1184,6 +1223,12 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str, store_token
                             return Ok(());
                         }
                         let url = take_pwstr(uri);
+                        if let Some(core) = sender {
+                            let gmail = url::Url::parse(&url).is_ok_and(|url| {
+                                url.scheme() == "https" && url.host_str() == Some("mail.google.com")
+                            });
+                            update_request_filters(&core, &navigation_filters, 2, gmail);
+                        }
                         // The bundled page is served by Tauri's local protocol,
                         // not an internet host. Never rewrite that protocol.
                         if super::new_tab::is_document_url(&url) {
@@ -1356,12 +1401,9 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str, store_token
                 // that thread is starved (a game pegging the CPU), the
                 // deferred chunks arrive late and the audio underruns. The
                 // two narrow CRX filters stay; blocking resumes on stop.
-                let filters_paused =
-                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-
                 let app_a = app.clone();
                 let id_a = id.clone();
-                let paused_a = filters_paused.clone();
+                let audio_filters = request_filter_state.clone();
                 let mut tok_a = std::mem::zeroed();
                 let audio_handler = IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
                     move |sender, _| {
@@ -1372,37 +1414,7 @@ fn configure_webview(app: &AppHandle, wv: &tauri::Webview, id: &str, store_token
                                 .and_then(|w| w.IsDocumentPlayingAudio(&mut playing))
                                 .is_ok();
                             if known {
-                                use webview2_com::Microsoft::Web::WebView2::Win32::{
-                                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
-                                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
-                                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
-                                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
-                                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
-                                };
-                                use windows_core::HSTRING;
-                                let pause = playing.as_bool();
-                                let was = paused_a.swap(pause, std::sync::atomic::Ordering::SeqCst);
-                                if pause != was {
-                                    for ctx in [
-                                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
-                                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
-                                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
-                                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
-                                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
-                                    ] {
-                                        if pause {
-                                            let _ = core.RemoveWebResourceRequestedFilter(
-                                                &HSTRING::from("*"),
-                                                ctx,
-                                            );
-                                        } else {
-                                            let _ = core.AddWebResourceRequestedFilter(
-                                                &HSTRING::from("*"),
-                                                ctx,
-                                            );
-                                        }
-                                    }
-                                }
+                                update_request_filters(core, &audio_filters, 1, playing.as_bool());
                             }
                         }
                         // Any audio START/STOP means media was active this

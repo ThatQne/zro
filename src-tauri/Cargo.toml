@@ -1,6 +1,6 @@
 [package]
 name = "zro"
-version = "0.1.22"
+version = "0.1.23"
 description = "zro browser"
 authors = ["ThatQne"]
 edition = "2021"
